@@ -413,6 +413,33 @@ fn vulkan_framebuffer_list_reports_the_per_gpu_cache_only_mode() {
     }
 }
 
+/// The R470 `FB_GET_INFO_V2` block (412 bytes) holds 51 entries: a larger count is refused, not read past the block.
+#[test]
+fn r470_fb_info_v2_refuses_a_count_past_its_block() {
+    let mut gpu = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    gpu.facts().bars = Some(PciBars {
+        bar0: 0,
+        bar0_size: 16 << 20,
+        bar1: 0,
+        bar1_size: 16 << 30,
+        bar2: 0,
+        bar2_size: 0,
+    });
+    gpu.facts().vram_total_bytes = 16 << 30;
+    for (count, expected) in [(51u32, status::OK), (52, status::INVALID_ARGUMENT)] {
+        let mut params = std::vec![0u8; 412];
+        params[..4].copy_from_slice(&count.to_le_bytes());
+        for entry in params[4..].as_chunks_mut::<8>().0.iter_mut() {
+            entry[..4].copy_from_slice(&7u32.to_le_bytes());
+        }
+        assert_eq!(
+            gpu.control(CMD_FB_INFO_V2, &mut params),
+            expected.0,
+            "count {count}"
+        );
+    }
+}
+
 #[test]
 fn vulkan_bus_capability_list_uses_the_gpu_va_width_in_both_layouts() {
     let mut node = Box::new(Node::new());
@@ -43826,6 +43853,22 @@ fn passthru_virtualization_mode_matches_580_rm() {
     assert_eq!(word(&params, 0), 1); // NV0080_CTRL_GPU_VIRTUALIZATION_MODE_PASSTHROUGH
     assert_eq!(params[4], 0); // isGridBuild = false
     assert_eq!(&params[5..8], &[0xff, 0xff, 0xff]);
+
+    // R470 sends the 4-byte block with no isGridBuild byte: the mode word is written and nothing past it.
+    let mut short = [0xffu8; 4];
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [cl, dev],
+            CMD_VIRTUALIZATION_MODE,
+            &mut short,
+            &mut [],
+        ),
+        0
+    );
+    assert_eq!(word(&short, 0), 1);
 }
 
 #[test]

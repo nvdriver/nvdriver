@@ -3999,7 +3999,12 @@ pub fn forward_escape(
             // GSP-RM RPC failure (including `level > 2`); under 620.73.04+ (`table_nice == false`)
             // `kfifoValidateInterleaveLevelAccess_IMPL` returns INVALID_ARGUMENT for `level > 2` and propagates
             // RPC errors via `NV_CHECK_OK_OR_RETURN`. See `gsp_route::pre`.
-            let st = if matches!(cmd, 0xa06c_0107 | 0xa06f_0109) && params.len() >= 4 {
+            let st = if gsp_abi() == GspAbiVersion::R580
+                && nv_rs_core::rmapi::r470_compat::is_untranslated_r470_control(cmd, params.len())
+            {
+                // An R470 block is shorter than the one 580 GSP-RM reads. See `gsp_route::pre`.
+                nv_rs_core::rmapi::status::NOT_SUPPORTED
+            } else if matches!(cmd, 0xa06c_0107 | 0xa06f_0109) && params.len() >= 4 {
                 let req_level = idx::u32(params, 0);
                 let table_nice = nv_rs_core::gpu_nice::interleave_table_requires_nice(cmd);
                 if req_level > 2 {
@@ -4232,7 +4237,12 @@ pub fn forward_escape(
             let parent = idx::u32(top, 4);
             let object = idx::u32(top, 8);
             let class = idx::u32(top, 12);
-            let status_off = if top.len() >= 0x30 { 40 } else { 28 };
+            let status_off = match top.len() {
+                0x20 => 28,
+                0x28 => 36,
+                _ if top.len() >= 0x30 => 40,
+                _ => return None,
+            };
             let st = if class == 0x0000 || class == 0x0041 {
                 session
                     .engine
@@ -4249,6 +4259,15 @@ pub fn forward_escape(
                     )
                     .unwrap_or_else(|e| e)
             } else {
+                // Refuse R470 304-byte channel alloc blocks on GSP-RM forwarding until
+                // layout translation exists; GSP-RM expects the 368-byte R580 layout.
+                if nv_rs_core::rmapi::r620_translate::is_channel_alloc_class(class)
+                    && params.len() == nv_rs_core::rmapi::r470_compat::CHANNEL_ALLOC_SIZE
+                {
+                    let st = nv_rs_core::rmapi::status::NOT_SUPPORTED;
+                    idx::put_u32(top, status_off, st.0);
+                    return Some(st);
+                }
                 #[cfg(not(nv_rs_edu_guest))]
                 if !ws.legacy_objects.has_slot_for(client, object) {
                     let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;

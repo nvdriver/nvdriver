@@ -23910,10 +23910,11 @@ unsafe fn execute(
         #[cfg(not(nv_rs_edu_guest))]
         if value == 0 && escape == 0x2b && top.len() >= 0x20 {
             let class = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
-            let st = if top.len() >= 0x30 {
-                u32::from_le_bytes([top[40], top[41], top[42], top[43]])
-            } else {
-                u32::from_le_bytes([top[28], top[29], top[30], top[31]])
+            let st = match nv_rs_core::rmapi::node::status_offset(escape, top.len()) {
+                Some(off) if off + 4 <= top.len() => {
+                    u32::from_le_bytes([top[off], top[off + 1], top[off + 2], top[off + 3]])
+                }
+                _ => u32::MAX,
             };
             if st == 0 {
                 let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);

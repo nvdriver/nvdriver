@@ -2690,10 +2690,14 @@ impl<A: RmAlloc> Default for Table<A> {
     }
 }
 
-/// `NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS` (3 bytes): bEnable, bSkipSubmit, bSkipEnable.
+/// `NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS` (3 bytes): bEnable, bSkipSubmit, bSkipEnable. The R470
+/// block is 2 bytes with no bSkipEnable, which reads as false.
 fn schedule_param_values(params: &[u8]) -> Option<(bool, bool, bool)> {
-    let bytes = params.first_chunk::<3>()?;
-    Some((bytes[0] != 0, bytes[1] != 0, bytes[2] != 0))
+    let [enable, skip_submit, rest @ ..] = params else {
+        return None;
+    };
+    let skip_enable = rest.first().is_some_and(|byte| *byte != 0);
+    Some((*enable != 0, *skip_submit != 0, skip_enable))
 }
 
 fn word(params: &[u8], offset: usize) -> u32 {
@@ -8295,6 +8299,14 @@ mod unit_tests {
     use super::*;
     use crate::rmapi::memory::NoOs;
 
+    #[test]
+    fn gpfifo_schedule_accepts_r470_two_byte_block() {
+        assert_eq!(schedule_param_values(&[1, 0]), Some((true, false, false)));
+        assert_eq!(schedule_param_values(&[1, 1, 1]), Some((true, true, true)));
+        assert_eq!(schedule_param_values(&[1]), None);
+        assert_eq!(schedule_param_values(&[]), None);
+    }
+
     struct DummyResolver;
     impl Resolver for DummyResolver {
         fn space(&self, _: u32, _: u32) -> Result<SpaceInfo, NvStatus> {
@@ -8437,7 +8449,7 @@ mod unit_tests {
         let mut os = NoOs;
         let resolver = DummyResolver;
         assert_eq!(
-            table.schedule(&mut engine, &resolver, 1, 2, &[0u8; 2]),
+            table.schedule(&mut engine, &resolver, 1, 2, &[0u8; 1]),
             status::INVALID_PARAM_STRUCT
         );
         assert_eq!(

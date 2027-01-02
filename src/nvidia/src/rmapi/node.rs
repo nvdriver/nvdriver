@@ -452,6 +452,7 @@ pub fn status_offset(escape: u32, size: usize) -> Option<usize> {
         (escape::RM_FREE, 0x10) => Some(12),
         (escape::RM_CONTROL, 0x20) => Some(28),
         (escape::RM_ALLOC, 0x20) => Some(28),
+        (escape::RM_ALLOC, 0x28) => Some(36),
         (escape::RM_ALLOC, 0x30) => Some(40),
         (escape::RM_CONFIG_GET, 0x14) => Some(0x10),
         (escape::RM_CONFIG_SET, 0x18) => Some(0x14),
@@ -1251,7 +1252,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         // caller), or a GPU whose objects the native server builds, keeps the
                         // table's R580 size. Under the 615 interface the table size is already
                         // 376 and nothing is translated.
-                        let len = if len as usize == r620_translate::SIZE_580_CHANNEL_ALLOC
+                        let len = if top.len() == 0x28
+                            && len as usize == r620_translate::SIZE_580_CHANNEL_ALLOC
+                            && r620_translate::is_channel_alloc_class(class)
+                        {
+                            // R470 `NV_CHANNELGPFIFO_ALLOCATION_PARAMETERS` is 304 B (0x130)
+                            // without the R580 confidential-compute IV/nonce tail.
+                            crate::rmapi::r470_compat::CHANNEL_ALLOC_SIZE as u32
+                        } else if len as usize == r620_translate::SIZE_580_CHANNEL_ALLOC
                             && r620_translate::is_channel_alloc_class(class)
                             && self.userspace_from_r610_for_caller(
                                 file_owner,
@@ -5593,13 +5601,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let result: NvStatus = match escape {
             escape::RM_ALLOC => {
-                let legacy = top.len() == 0x20;
+                let flags = match top.len() {
+                    0x20 => 0,             // NVOS21 has no flags field.
+                    0x28 => word(top, 32), // R470 NVOS64 (before paramsSize was added at +32).
+                    _ => word(top, 36),    // 535+/580 NVOS64 (paramsSize at +32, flags at +36).
+                };
                 let mut request = Alloc {
                     root: word(top, 0),
                     parent: word(top, 4),
                     new: word(top, 8),
                     class,
-                    flags: if legacy { 0 } else { word(top, 36) },
+                    flags,
                 };
                 // rmapiFixupAllocParams: an Event-class request gets its source handle,
                 // and possibly another class and parent, before the server sees it.
@@ -11466,5 +11478,47 @@ mod version_negotiation_tests {
         assert_eq!(node.classes.events.generation, gen_before_os_only + 1);
         assert!(find_os_record(&node, client_os_only, 99).is_none());
         assert!(find_os_record(&node, client_live, 88).is_some());
+    }
+
+    #[test]
+    fn r470_rm_alloc_0x28_dispatches_without_panic() {
+        assert_eq!(status_offset(escape::RM_ALLOC, 0x28), Some(36));
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        let mut top = [0u8; 0x28];
+        // Class 0x41 (NV01_ROOT_CLIENT) on control node: runs cleanly and replaces the
+        // nonzero sentinel at +36 with status::OK while registering the new root handle.
+        set_word(&mut top, 0x0c, 0x41);
+        set_word(&mut top, 36, 0xdead_beef);
+        let call = Call {
+            caller: caller_for(1),
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut writes = UserWrites::default();
+        let rc = node.execute_with_file_owner(&call, 1, &mut top, &mut [], &mut writes);
+        assert_eq!(rc, 0);
+        assert_eq!(word(&top, 36), status::OK.0);
+        let root = word(&top, 8);
+        assert_ne!(root, 0);
+        assert!(node.server.client_exists(root));
+    }
+
+    #[test]
+    fn r470_channel_alloc_0x28_copies_304_bytes() {
+        // R470 0x28-byte NVOS64 block for a channel class: ask for the 304-byte R470 layout,
+        // not the 368-byte R580 one, so the copy matches what the caller sent.
+        let node: ControlNode<0, 0> = ControlNode::new();
+        let mut top = [0u8; 0x28];
+        set_word(&mut top, 0x0c, 0xc36f);
+        top[16] = 1;
+        let call = Call {
+            caller: caller_for(1),
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let Step::Copy { address, len } = node.prepare(&call, &mut top) else {
+            panic!("channel alloc asks for no copy");
+        };
+        assert_eq!((address, len), (1, 304));
     }
 }

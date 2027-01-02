@@ -694,11 +694,20 @@ pub fn control_size_accepted(
     }
 }
 
-/// Whether `size` is the R620, R610 or R595 size of `cmd` (accepted next to the 580 table size).
+/// Returns the R470 (`470.256.02`) parameter size for controls whose struct grew
+/// between R470 and R580 (`0x0000_0214` `NV0000_CTRL_CMD_GPU_GET_PROBED_IDS`: 256 B
+/// without the R580 `gpuFlags[32]` tail).
+pub const fn r470_resized_control(cmd: u32) -> Option<u32> {
+    super::r470_compat::resized_control(cmd)
+}
+
+/// Whether `size` is the R620, R610, R595, or R470 size of `cmd` (accepted next to the 580 table size).
 pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
     matches!(r620_resized_control(cmd), Some(s) if s == size)
         || matches!(r610_resized_control(cmd), Some(s) if s == size)
         || matches!(r595_resized_control(cmd), Some(s) if s == size)
+        // The shared matcher admits R470 layouts without a release check (stock divergence SD-5551).
+        || matches!(r470_resized_control(cmd), Some(s) if s == size)
 }
 
 /// Controls that 580.178.04 exports PRIVILEGED (`RMCTRL_FLAGS_PRIVILEGED`, 0x4) and 615.71.09 and later export
@@ -2472,7 +2481,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             // are never read as R580 fields.
             let r620_channel = expected == r620_translate::SIZE_580_CHANNEL_ALLOC
                 && params.len() == r620_translate::SIZE_620_CHANNEL_ALLOC;
-            if !r620_channel {
+            let r470_channel = super::r470_compat::is_channel_alloc_size(expected, params.len());
+            if !r620_channel && !r470_channel {
                 return status::INVALID_ARGUMENT;
             }
         }

@@ -210,13 +210,13 @@ const fn alloc_any_node(class: u32) -> bool {
 /// `NV_ESC_RM_ALLOC`.
 pub fn route(escape: u32, size: usize, control_node: bool, class: u32) -> Route {
     if escape == RM_ALLOC {
-        if size != 0x20 && size != 0x30 {
+        if size != 0x20 && size != 0x28 && size != 0x30 {
             return Route::Fail(status::INVALID_ARGUMENT);
         }
-        let target = Target::Thunk(if size == 0x30 {
-            ALLOC_THUNK_NVOS64
-        } else {
+        let target = Target::Thunk(if size == 0x20 {
             ALLOC_THUNK_NVOS21
+        } else {
+            ALLOC_THUNK_NVOS64
         });
         if is_client_class(class) {
             return if control_node {
@@ -276,8 +276,15 @@ mod tests {
             Route::Fail(status::INVALID_ARGUMENT)
         );
         assert_eq!(
-            route(RM_ALLOC, 0x28, true, 0),
+            route(RM_ALLOC, 0x24, true, 0),
             Route::Fail(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            route(RM_ALLOC, 0x28, true, 0),
+            Route::Accept {
+                target: Target::Thunk(646),
+                class: 0x41
+            }
         );
         assert_eq!(
             route(RM_FREE, 0x10, false, 0),

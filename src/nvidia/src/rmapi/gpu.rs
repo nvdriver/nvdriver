@@ -5484,9 +5484,11 @@ fn gp100_doubled_clock_khz(gpu: &GpuFacts, domain: u32) -> Option<u32> {
 
 /// The two fields `deviceCtrlCmdGpuGetVirtualizationMode_IMPL` stores (620.85.02 `device_ctrl.c:220-280`): `isGridBuild`
 /// (+4, `os_is_grid_supported()`) and `virtualizationMode` (+0). The padding at +5..+8 keeps the caller's bytes: stock
-/// copies the whole block in and back out.
+/// copies the whole block in and back out. The R470 block is 4 bytes and has no `isGridBuild`, so the byte is written only when it exists.
 pub fn put_virtualization_mode(params: &mut [u8], mode: u32, grid_supported: bool) {
-    params[4] = u8::from(grid_supported);
+    if let Some(grid) = params.get_mut(4) {
+        *grid = u8::from(grid_supported);
+    }
     put(params, 0, mode);
 }
 
@@ -6607,7 +6609,8 @@ fn fb_info_v2_with_arch_heap_opt(
     params: &mut [u8],
 ) -> NvStatus {
     let count = get(params, 0) as usize;
-    if count == 0 || count > 128 {
+    // The R470 block (412 bytes) holds 51 entries, fewer than the 128 of the 580 one.
+    if count == 0 || count > 128 || count > params.len().saturating_sub(4) / 8 {
         return status::INVALID_ARGUMENT;
     }
     let info = fb_info_kib(

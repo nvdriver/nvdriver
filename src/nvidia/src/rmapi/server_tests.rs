@@ -3772,6 +3772,16 @@ fn refused_outside_rm(flags: u32) -> bool {
     flags & 0x80 != 0 || flags & 0x8c == 0
 }
 
+/// The R470 `0x0000_0214` probed-IDs block (256 B) is admitted next to the 580 table size, and no other size of it is.
+#[test]
+fn r470_probed_ids_size_is_admitted() {
+    use crate::rmapi::server::{r470_resized_control, resized_control_matches};
+    assert_eq!(r470_resized_control(0x0000_0214), Some(256));
+    assert!(resized_control_matches(0x0000_0214, 256));
+    assert!(!resized_control_matches(0x0000_0214, 255));
+    assert!(!resized_control_matches(0x0000_0214, 257));
+}
+
 /// `r620_refused_resized_control` is complete and exact against the closed tables: every control refused to callers
 /// outside RM in the 580.178.04 table and in an R620 profile's table, whose size differs between them, is listed with
 /// that profile's size, and every listed control is such a control in every R620 profile.

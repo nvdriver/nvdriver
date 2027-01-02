@@ -6047,9 +6047,11 @@ pub(crate) fn pre_for_file(
         wr(top, 28, virtualization_mode_gsp(g, client, object, grid_supported, params)?);
         return Some(0);
     }
-    // the R620 translations target 580 GSP-RM; 615 GSP-RM takes the 615 interface's own sizes
+    // the R620 translations target 580 GSP-RM; 615 GSP-RM takes the 615 interface's own sizes. R470 sizes with no
+    // translation are refused here too, before GSP-RM reads a shorter block than its table.
     if !g.gmc() {
         if nv_rs_core::rmapi::r620_translate::is_unsupported_r620_control_on_580(cmd, params.len())
+            || nv_rs_core::rmapi::r470_compat::is_untranslated_r470_control(cmd, params.len())
         {
             wr(top, 28, ST_NOT_SUPPORTED);
             return Some(0);
@@ -7852,7 +7854,12 @@ pub(crate) fn post(
             }
         }
         0x2b if top.len() >= 0x20 => {
-            let st_off = if top.len() >= 0x30 { 40 } else { 28 };
+            let st_off = match top.len() {
+                0x20 => 28,
+                0x28 => 36,
+                _ if top.len() >= 0x30 => 40,
+                _ => return,
+            };
             if rd(top, st_off) != 0 {
                 return;
             }
@@ -22466,6 +22473,14 @@ mod tests {
                     let mut params = [0xa5u8; 340];
                     assert_eq!(ask(&mut node, object, cmd, &mut params[..len]), (None, 0));
                     assert_eq!(params, [0xa5; 340]);
+                }
+                // R470 sizes without a translation are refused here, not sent short or left to the native provider.
+                for (object, cmd, len) in [(dev, 0x0080_0289, 4), (sub, 0x2080_012f, 904), (sub, 0x2080_1303, 412)] {
+                    let mut params = [0u8; 904];
+                    wr(&mut params, 0, 1);
+                    let sent = params;
+                    assert_eq!(ask(&mut node, object, cmd, &mut params[..len]), (Some(0), ST_NOT_SUPPORTED));
+                    assert_eq!(params, sent);
                 }
                 let g = ga10x::get(gpu).unwrap();
                 let mut engines = [0x5au8; 340];

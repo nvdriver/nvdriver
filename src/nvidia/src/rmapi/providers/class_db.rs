@@ -841,4 +841,11 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn kepler_omits_0xc369_fault_buffer() {
+        let gk104 = [0x0e0, 4, 0xa1];
+        assert_eq!(map_class_for_arch(gk104, 0xc361), None);
+        assert_eq!(map_class_for_arch(gk104, 0xc369), None);
+    }
 }
