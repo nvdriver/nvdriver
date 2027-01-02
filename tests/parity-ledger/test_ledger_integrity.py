@@ -3,7 +3,7 @@
 
 Fails if:
 - reports/parity_ledger_580.json is missing any of the 13 required domains,
-- any operation has status MISSING or PARTIAL,
+- any operation other than the known NVKMS fliplock gap has status MISSING or PARTIAL,
 - any PORTED row loses its op_id/name/subsystem/binary_handler/rust_impl/oracle_test
   or points to a nonexistent repository file,
 - any INTENTIONALLY_EXCLUDED row lacks a justification note,
@@ -99,6 +99,26 @@ class RelocatedNvKmsTableTest(unittest.TestCase):
                 path=self.fixture(pathlib.Path(t),prefix)
                 self.assertEqual(mod.nvkms_param_sizes(path),[8+i*4 for i in range(66)])
 
+    def test_nvkms_size_match_alone_does_not_verify_a_handler(self):
+        mod = self.load_generator()
+        sizes = [0] * 66
+        sizes[59:61] = [20, 328]
+        with tempfile.TemporaryDirectory() as t:
+            root = pathlib.Path(t)
+            (root / "nvidia-modeset.ko").touch()
+            with mock.patch.object(mod, "nvkms_param_sizes", return_value=sizes), \
+                 mock.patch.object(mod, "ROOT", root):
+                (root / "kernel-open/nvidia-modeset").mkdir(parents=True)
+                (root / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c").write_text(
+                    "[59] = 20, [60] = 328,\n"
+                )
+                rows = mod.audit_nvkms(root, root)
+        self.assertEqual(rows[59]["id"], "59:NVKMS_IOCTL_NOTIFY_VBLANK")
+        self.assertEqual(rows[60]["id"], "60:NVKMS_IOCTL_SET_FLIPLOCK_GROUP")
+        self.assertEqual(rows[60]["status"], "PARTIAL")
+        self.assertIsNone(rows[60]["verification"])
+        self.assertNotIn("deviceHandle validated", rows[60]["note"])
+
     def test_wrong_table_size_and_section_are_rejected(self):
         import tempfile
         mod=self.load_generator()
@@ -161,13 +181,15 @@ class ParityLedgerIntegrityTest(unittest.TestCase):
             self.assertIn(dom, by_domain, f"Missing required domain {dom}")
             self.assertGreater(len(by_domain[dom]), 0, f"Domain {dom} is empty")
 
-    def test_zero_missing_and_zero_partial(self) -> None:
+    def test_only_known_partial_and_no_missing(self) -> None:
         bad = [
-            (e["domain"], e.get("op_id") or e.get("id"), e["status"])
+            (e["domain"], e["id"], e["status"])
             for e in self.entries
             if e["status"] in ("MISSING", "PARTIAL")
         ]
-        self.assertEqual(bad, [], f"Found MISSING/PARTIAL operations: {bad[:10]}")
+        self.assertEqual(bad, [
+            ("nvkms_ioctls", "60:NVKMS_IOCTL_SET_FLIPLOCK_GROUP", "PARTIAL"),
+        ])
 
     def test_ported_rows_have_complete_schema_and_existing_files(self) -> None:
         checked_paths: set[str] = set()
@@ -226,8 +248,6 @@ class ParityLedgerIntegrityTest(unittest.TestCase):
 
         self.assertEqual(self.data["summary"], recomputed_summary)
         self.assertEqual(self.data["totals"], recomputed_totals)
-        self.assertEqual(recomputed_totals["MISSING"], 0)
-        self.assertEqual(recomputed_totals["PARTIAL"], 0)
         self.assertIn("## Subsystem Ownership Map", self.md)
         for owner in ("morebrackets", "brauliobo", "ChrisMythos", "LIghtJUNction", "gdevenyi", "PiercingXX", "ehartford"):
             self.assertIn(owner, self.md, f"Ownership map missing @{owner}")
