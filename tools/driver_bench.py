@@ -1746,9 +1746,20 @@ def field_report_tables(original, runs, min_effect, context, comparison):
     return comparison, note
 
 
+def load_capture(path):
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path}: invalid UTF-8: {exc.reason}") from exc
+    try:
+        return loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
 def write_sharing_report(args):
     sources = [path for path in (args.a, args.b) if path is not None]
-    original = [loads(path.read_text()) for path in sources]
+    original = [load_capture(path) for path in sources]
     for run in original:
         validate(run)
     cases = {*TEST_HELP, "identity", "llm_cuda", "llm_vulkan"}
@@ -1962,7 +1973,7 @@ def main(argv=None):
             print("Reload plan checked. PCI bindings and active references are checked separately at unload.")
             return 0
         if args.mode == "compare":
-            print(compare(loads(args.a.read_text()), loads(args.b.read_text()), args.min_effect), end="")
+            print(compare(load_capture(args.a), load_capture(args.b), args.min_effect), end="")
             return 0
         if args.mode == "report":
             write_sharing_report(args)
