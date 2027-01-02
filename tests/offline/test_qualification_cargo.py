@@ -22,6 +22,32 @@ def _run(cmd, *, check=False, timeout=SUBPROCESS_TIMEOUT, **kwargs):
     return subprocess.run(cmd, check=check, timeout=timeout, **kwargs)
 
 
+def toolchain_channel(text):
+    # Read the repository's simple [toolchain] table without a TOML dependency.
+    # Lines inside multiline strings are skipped, so their text never reads as a table or key.
+    in_table = False
+    string_end = None
+    for line in text.splitlines():
+        if string_end:
+            if string_end in line:
+                string_end = None
+            continue
+        if re.match(r"[ \t]*\[[ \t]*toolchain[ \t]*\][ \t]*(?:#.*)?$", line):
+            in_table = True
+            continue
+        if re.match(r"[ \t]*\[", line):
+            in_table = False
+        if in_table:
+            channel = re.match(r"""[ \t]*channel[ \t]*=[ \t]*(?:"([^"\n]+)"|'([^'\n]+)')[ \t]*(?:#.*)?$""", line)
+            if channel:
+                return channel.group(1) or channel.group(2)
+        for end in ('"""', "'''"):
+            if line.count(end) % 2:
+                string_end = end
+                break
+    raise ValueError("rust-toolchain.toml: expected a channel in [toolchain]")
+
+
 def setUpModule():
     # The fixtures run cargo in temporary checkouts outside the repository, where its
     # rust-toolchain.toml does not apply. On a rustup host without a default toolchain cargo
@@ -30,13 +56,30 @@ def setUpModule():
     _saved_toolchain = os.environ.get("RUSTUP_TOOLCHAIN")
     if _saved_toolchain is None:
         # not tomllib: it needs Python 3.11, and the offline tests support 3.10
-        channel = re.search(r'^channel\s*=\s*"([^"]+)"', (REPO / "rust-toolchain.toml").read_text(), re.M).group(1)
+        channel = toolchain_channel((REPO / "rust-toolchain.toml").read_text())
         os.environ["RUSTUP_TOOLCHAIN"] = channel
 
 
 def tearDownModule():
     if _saved_toolchain is None:
         os.environ.pop("RUSTUP_TOOLCHAIN", None)
+
+
+class ToolchainChannelTests(unittest.TestCase):
+    def test_reads_channel_from_toolchain_table(self):
+        self.assertEqual(toolchain_channel('[toolchain]\nchannel = "1.80.0"\n'), "1.80.0")
+        self.assertEqual(toolchain_channel("[ toolchain ]  # pin\n  channel='1.80.0' # note\n"), "1.80.0")
+        self.assertEqual(toolchain_channel('[package]\nchannel = "x"\n[toolchain]\nchannel = "1.80"\n'), "1.80")
+
+    def test_ignores_toolchain_text_inside_multiline_string(self):
+        text = 'description = """\n[toolchain]\nchannel = "bogus"\n"""\n[toolchain]\nchannel = "1.80"\n'
+        self.assertEqual(toolchain_channel(text), "1.80")
+        with self.assertRaisesRegex(ValueError, "toolchain"):
+            toolchain_channel('[toolchain]\nnote = """\nchannel = "bad"\n"""\n')
+
+    def test_missing_channel_raises(self):
+        with self.assertRaisesRegex(ValueError, "toolchain"):
+            toolchain_channel('[package]\nchannel = "x"\n')
 
 
 @unittest.skipUnless(all(shutil.which(t) for t in ("cargo", "rustc", "git")),
