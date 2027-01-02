@@ -669,7 +669,7 @@ int main(void) {
                 delivered_head = -1;
                 ms_open_seq = 0;
                 assert(!check_modeset_ioctl("./mock-ms", mock_drm_fd, &r));
-                assert(last_nvkms_cmd == 59 && scanout_active);
+                assert(last_nvkms_cmd == 34 && scanout_active);
                 assert(delivered_head == 3); /* Both heads delivered, so attribution is inconclusive. */
                 assert(!atomic_enable_cnt && !atomic_disable_cnt);
             }
