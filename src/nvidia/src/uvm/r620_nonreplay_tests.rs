@@ -717,6 +717,88 @@ fn a_kill_for_a_channel_rm_no_longer_has_is_never_sent() {
 }
 
 #[test]
+fn two_failing_reports_do_not_starve_the_middle_channel() {
+    let mut t = table();
+    let mut d = driver(false);
+    for i in 0..3 {
+        let inst = INST + i * 0x1000;
+        if i != 0 {
+            assert!(t.insert(TOKEN + i, entry(inst, 2, 9 + i as u32), false));
+        }
+        let w = ce_packet(inst, 0x1000, 2, 0, 0x20);
+        let _ = service_one(&mut d, &mut t, &CTX, &w);
+    }
+    for token in [TOKEN + 2, TOKEN + 1, TOKEN, TOKEN + 2, TOKEN] {
+        let report = d.kq.pop_valid(&t, |_| true).unwrap();
+        assert_eq!(report.token, token);
+        if token != TOKEN + 1 {
+            assert!(d.kq.requeue(&t, &report));
+        }
+    }
+    assert_eq!(d.kq.len(), 2);
+}
+
+/// A kill whose report failed is queued again behind the others, with its packet, while its channel stays marked; once
+/// the channel left the table it is dropped.
+#[test]
+fn a_failed_kill_is_queued_again_until_its_channel_leaves() {
+    let mut t = table();
+    let other = (u64::from(CLIENT) << 32) | 0x5c00_0020;
+    assert!(t.insert(other, entry(INST + 0x1000, 3, 9), false));
+    let mut d = driver(false);
+    let w = ce_packet(INST + 0x1000, 0x1000, 2, 0, 0x20);
+    let _ = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+    let _ = service_one(&mut d, &mut t, &CTX, &w);
+    let failed = d.kq.pop_valid(&t, |_| true).unwrap();
+    assert_eq!((failed.token, failed.retried), (other, false));
+    assert!(d.kq.requeue(&t, &failed));
+    assert_eq!(d.kq.len(), 2);
+    assert!(t.killed(0) && t.killed(1));
+    let next = d.kq.pop_valid(&t, |_| true).unwrap();
+    assert_eq!((next.token, next.retried), (TOKEN, false));
+    let again = d.kq.pop_valid(&t, |_| true).unwrap();
+    assert_eq!((again.token, again.retried), (other, true));
+    assert_eq!(again.packet, w);
+    // alone in the queue
+    assert!(d.kq.requeue(&t, &again));
+    assert_eq!(d.kq.pop_valid(&t, |_| true), Some(again));
+    assert!(t.remove(other).is_some());
+    assert!(!d.kq.requeue(&t, &again));
+    assert!(d.kq.is_empty());
+    assert_eq!(d.kq.stale, 1);
+}
+
+/// Packets unread when a channel enters name whoever had its instance block before.
+#[test]
+fn a_packet_from_before_the_registration_is_stale() {
+    let mut m = Mem::new(4);
+    queue_init(&mut m, 4);
+    assert_eq!(unread(&mut m, 4), Some(0));
+    m.header[QUEUE_GET / 8] = 3;
+    m.header[QUEUE_PUT / 8] = 1;
+    assert_eq!(unread(&mut m, 4), Some(2));
+    m.header[QUEUE_PUT / 8] = 4;
+    assert_eq!(unread(&mut m, 4), None);
+
+    let w = ce_packet(INST, 0x1000, 2, 0, 0x20);
+    let mut t = table();
+    assert!(!is_stale(&t, &CTX, &w, 0));
+    // released with packets 0..7 queued, and the block is another channel's
+    assert!(t.remove(TOKEN).is_some());
+    assert!(!is_stale(&t, &CTX, &w, 0), "unknown, not stale");
+    t.set_packet_cut(7);
+    assert!(t.insert(TOKEN + 1, entry(INST + 0x1000, 2, 8), false));
+    assert!(t.insert(TOKEN, entry(INST, 2, 9), false));
+    assert!(is_stale(&t, &CTX, &w, 6));
+    assert!(!is_stale(&t, &CTX, &w, 7));
+    // a later cut is for later channels only, and the mark follows its entry through a swap-remove
+    t.set_packet_cut(20);
+    assert!(t.remove(TOKEN + 1).is_some());
+    assert!(is_stale(&t, &CTX, &w, 6));
+    assert!(!is_stale(&t, &CTX, &w, 7));
+}
+
+#[test]
 fn a_runlist_finds_its_first_engine_s_bases() {
     let bases = [
         RunlistBases {

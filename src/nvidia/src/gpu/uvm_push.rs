@@ -91,6 +91,10 @@ pub mod host {
     pub const SEM_PAYLOAD_HI: u32 = 0x68;
     pub const SEM_EXECUTE: u32 = 0x6c;
     pub const WFI: u32 = 0x78;
+    /// `NVC46F_CLEAR_FAULTED` (`clc46f.h:254-260`, `uvm_turing_host.c:73-94`).
+    pub const CLEAR_FAULTED: u32 = 0x84;
+    pub const CLEAR_FAULTED_HANDLE_MAX: u32 = 0x7fff_ffff;
+    pub const CLEAR_FAULTED_TYPE_ENG_FAULTED: u32 = 1 << 31;
 
     /// MEM_OP_A: TLB_INVALIDATE_SYSMEMBAR 11:11, TARGET_ADDR_LO 31:12, INVALIDATION_SIZE 5:0, CANCEL_MMU_ENGINE_ID
     /// 6:0 (clc46f.h:119-127); INVAL_SCOPE 7:6 NON_LINK_TLBS (clc56f.h:123-127).
@@ -1007,6 +1011,17 @@ impl<S: Sink> Push<S> {
                 ],
             )
         })
+    }
+
+    /// `uvm_hal_turing_host_clear_faulted_channel_method` (stock 580 `uvm_turing_host.c:73-94`,
+    /// `clc46f.h:254-260`): clears a Turing channel's non-replayable `ENG_FAULTED` (CE) or
+    /// `PBDMA_FAULTED` (HOST) bit using the RM work-submit handle.
+    pub fn clear_faulted_turing(&mut self, handle: u32, eng_faulted: bool) -> Result<()> {
+        if handle > host::CLEAR_FAULTED_HANDLE_MAX {
+            return Err(PushError::Invalid);
+        }
+        let val = handle | (u32::from(eng_faulted) << 31);
+        self.atomic(|p| p.methods(SUBCHANNEL_HOST, host::CLEAR_FAULTED, &[val]))
     }
 }
 

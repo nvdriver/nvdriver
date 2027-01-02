@@ -67,6 +67,9 @@ static void atomic64_set(atomic64_t *v, s64 value) { v->counter = value; }
 #define BIT(n) (1UL << (n))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#ifndef IS_ENABLED
+#define IS_ENABLED(x) 0
+#endif
 #define EINTR 4
 #define EINVAL 22
 #define ENOMEM 12

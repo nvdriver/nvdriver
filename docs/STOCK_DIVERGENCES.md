@@ -2466,18 +2466,25 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   neither the page tree nor the mm.
   A default build has no HMM (SD-5247) and keeps no mm (SD-5225): no address is pageable there, so every such fault
   fails in the HMM pass and is cancelled at its next round.
+  On idle ticks the fault poll worker checks `nv_rs_uvm_r620_sysmem_has_valid()` without taking `nv_rs_uvm_lock` or
+  doing BAR0 MMIO, backs off to 25 ms when no valid sysmem fault entry is present (with a periodic sweep every 16
+  ticks, woken immediately on legacy IRQ or new work via `mod_delayed_work`), and logs serviced batches at `pr_debug`.
+  The non-replayable shadow buffer of a GPU in mode 3 is a pass of its own (`uvm_r620::poll_nr`) after the replayable
+  one: it reads the page trees, so it runs only when the worker's try of `nv_rs_uvm_lock` succeeds, and otherwise its
+  packets wait for the next poll.
 - **Why:** the BAR0 window is the RM API node's; `nv_rs_uvm_lock` covers every UVM ioctl and ranks above the fault
   service mutex (stock takes its VA space lock after the ISR lock, uvm_gpu_replayable_faults.c:2069-2071), so the
   pass cannot wait for it and leaves the VA-space lookup to the HMM pass; one mutex keeps the instance table and the
   slots simple.
 - **Stock's likely reason:** its bottom halves run per GPU on their own work items.
-- **Suspect it when:** one GPU's replayable faults are serviced late while another GPU's pass waits for a push; pageable
-  faults stay deferred while UVM ioctls keep `nv_rs_uvm_lock` busy; a mode 3 fault outside HMM is cancelled one replay
-  late, or (its answer released with a channel, or dropped after its faults stopped coming) one HMM round later; a VA
+- **Suspect it when:** the first fault after an idle period is serviced up to 25 ms late; non-replayable faults wait
+  while UVM ioctls keep `nv_rs_uvm_lock` busy; one GPU's replayable faults are serviced late while another GPU's pass
+  waits for a push; pageable faults stay deferred while UVM ioctls keep `nv_rs_uvm_lock` busy; a mode 3 fault outside
+  HMM is cancelled one replay late, or (its answer released with a channel, or dropped after its faults stopped coming) one HMM round later; a VA
   space with many faulting pages has them served a quarter of the table at a time; RM API calls stall behind the fault
   worker on a GPU whose USERD is in video memory, or while it cancels a confirmed HMM failure (then also that process's
   `mmap_lock` writers), or such a GPU's faults, mode 3 too, wait while UVM ioctls keep `nv_rs_uvm_lock` busy.
-- **Code:** `src/nvidia/kernel/uvm_r620.rs` (module doc, comment `stock divergence SD-175`; `poll`);
+- **Code:** `src/nvidia/kernel/uvm_r620.rs` (module doc, comment `stock divergence SD-175`; `poll`, `poll_nr`);
   `src/nvidia/kernel/uvm_node.rs` (`r620_hmm_fault`, `r620_hmm_cancelled`, `r620_hmm_pass_ended`,
   `r620_hmm_channel_released`, `forget_hmm_pages_of`, `nv_rs_uvm_hmm_next`, `nv_rs_uvm_hmm_unmapped`,
   `nv_rs_uvm_hmm_recheck`, `nv_rs_uvm_hmm_cancel_denied`);
@@ -2486,6 +2493,26 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_fault_work_fn`, `nv_rs_uvm_r620_fault_mutex`,
   `nv_rs_uvm_hmm_deferred_mutex`, `nv_rs_uvm_hmm_deny`).
 - **Status:** open.
+
+### SD-5137: a failed kill report of a non-replayable fault is sent again, and stale shadow packets are told by number
+
+- **Stock:** `schedule_kill_channel` and `kill_channel_delayed` (620.73.04 `uvm_gpu_non_replayable_faults.c:549-603`)
+  retain the user channel while its kill is queued, so RM cannot reuse its instance block, and send one
+  REPORT_NON_REPLAYABLE_FAULT in the channel's life (`kill_channel.scheduled` is never cleared).
+- **nvdriver:** keeps no RM reference. A queued kill is dropped when its channel leaves the instance table, and the
+  channel is checked in RM's records before each report. A report that GSP-RM refuses or does not answer is queued again
+  and sent every second until it succeeds or the channel goes; only its first failure is logged. Each registration
+  records how many shadow packets were queued before it, and an older packet that names its instance block is dropped.
+- **Why:** the packet is gone from the shadow queue and the stopped channel raises no new fault, so a lost report would
+  leave it stopped. Draining the queue at a channel's release would need `nv_rs_uvm_lock`.
+- **Stock's likely reason:** Guess: the retained channel makes both the repeat and the stale packet check unnecessary.
+- **Suspect it when:** a channel is stopped up to a second late after a fatal copy-engine or PBDMA fault; one channel is
+  reported to GSP-RM more than once; or a new channel is killed for a fault of an old one (a packet that GSP-RM queues
+  only after the instance block was registered again is not recognised; whether GSP-RM can do that is not established).
+- **Code:** `src/nvidia/kernel/uvm_r620.rs` (`nv_rs_uvm_r620_drain_kills`, `requeue_failed_kill`, `with_table`,
+  `nr_pass`); `src/nvidia/src/uvm/r620_nonreplay.rs` (`KillQueue::requeue`, `is_stale`);
+  `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_r620_kill_work_fn`).
+- **Status:** open; not run on hardware.
 
 ### SD-252: the UVM device has no `nvidia-uvm-tools` minor, and a failure to make it does not stop the load
 

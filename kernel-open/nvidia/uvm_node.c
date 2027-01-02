@@ -43,6 +43,7 @@
 #include <linux/compat.h>
 #endif
 #include "gpu_bridge.h"
+#include "nv_rs_nongpl.h"
 #include "gpu_owner.h"
 #include "dmabuf_p2p.h"
 #include "entry_gate.h"
@@ -109,9 +110,13 @@ extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
 extern void nv_rs_uvm_lost_trees_stopped(u32 gpu_id);
 extern bool nv_rs_uvm_gpu_has_va_space(u32 gpu_id);
 extern bool nv_rs_uvm_drain_deferred_frees(void);
+extern bool nv_rs_uvm_r620_sysmem_has_valid(void);
 /* the R620 replayable buffers whose pushes need no BAR0 window, without the RM API node lock or nv_rs_uvm_lock
  * (uvm_r620.rs) */
 extern u32 nv_rs_uvm_service_r620(void);
+/* the same GPUs' non-replayable shadow buffers, under nv_rs_uvm_lock (uvm_r620.rs) */
+extern u32 nv_rs_uvm_service_r620_nr(void);
+extern bool nv_rs_uvm_r620_drain_kills(void);
 extern u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_out,
                                                u32 *replays_out,
                                                u32 *cancelled_gpu_id_out,
@@ -180,6 +185,17 @@ static inline void nv_rs_uvm_put_device(struct device *dev)
         kobject_put(&dev->kobj);
 #else
         put_device(dev);
+#endif
+    }
+}
+
+static inline void nv_rs_uvm_get_device(struct device *dev)
+{
+    if (dev) {
+#ifdef KBUILD_MODNAME
+        kobject_get(&dev->kobj);
+#else
+        get_device(dev);
 #endif
     }
 }
@@ -396,6 +412,9 @@ void nv_rs_uvm_hmm_deferred_unlock(void)
 }
 /* Set at module exit: the worker is never queued again, whatever is unregistered after. */
 static bool nv_rs_uvm_fault_poll_closed;
+/* Tracks whether the R620 fault poll worker is sleeping in its 25 ms idle backoff so
+ * wake callers can preempt it back to 1 jiffy only when needed. */
+static atomic_t nv_rs_uvm_r620_sleeping = ATOMIC_INIT(0);
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_uvm_fault_work, nv_rs_uvm_fault_work_fn);
 static const struct file_operations nv_rs_uvm_fops;
@@ -466,6 +485,7 @@ static void nv_rs_uvm_hmm_deny(void);
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 {
     int active = atomic_read(&nv_rs_uvm_fault_poll_active);
+    bool r620_idle = false;
     u32 pass;
     (void)work;
     if (!active)
@@ -566,20 +586,42 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
     }
     /* The R620 buffers whose pushes need no BAR0 window, with the RM API node lock dropped: a pass may wait for its
      * pushes (4 s each at most) without holding up RM API callers. A GPU in mode 3 needs no nv_rs_uvm_lock either:
-     * its pageable faults are deferred to nv_rs_uvm_hmm_pass below, which decides under that lock (stock divergence
-     * SD-175). */
+     * its pageable faults are deferred to nv_rs_uvm_hmm_pass below, which decides under that lock. Only the
+     * non-replayable shadow buffers are read under nv_rs_uvm_lock, tried here: while it is busy their packets wait for
+     * the next round (stock divergence SD-175). */
     if (atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_R620) {
-        u32 raw = nv_rs_uvm_service_r620();
+        static u32 r620_idle_ticks;
+        bool has_valid = nv_rs_uvm_r620_sysmem_has_valid();
+        u32 raw = 0;
 
-        if (raw > 0)
-            pr_debug("nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=0 replays=0\n", raw);
+        if (has_valid || (++r620_idle_ticks & 15u) == 0u) {
+            raw = nv_rs_uvm_service_r620();
+            if (mutex_trylock(&nv_rs_uvm_lock)) {
+                raw += nv_rs_uvm_service_r620_nr();
+                mutex_unlock(&nv_rs_uvm_lock);
+            }
+            if (raw > 0)
+                pr_debug("nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=0 replays=0\n", raw);
+        }
+        r620_idle = !has_valid && raw == 0;
     }
     if (atomic_read(&nv_rs_uvm_fault_poll_active)) {
         nv_rs_uvm_hmm_pass();
         nv_rs_uvm_hmm_deny();
     }
-    if (atomic_read(&nv_rs_uvm_fault_poll_active))
+    active = atomic_read(&nv_rs_uvm_fault_poll_active);
+    if (!active)
+        return;
+    if (r620_idle && active == NV_RS_UVM_FAULT_POLL_R620) {
+        atomic_set(&nv_rs_uvm_r620_sleeping, 1);
+        smp_mb();
+        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, msecs_to_jiffies(25));
+        if (nv_rs_uvm_r620_sysmem_has_valid() && atomic_xchg(&nv_rs_uvm_r620_sleeping, 0) != 0)
+            nv_rs_mod_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
+    } else {
+        atomic_set(&nv_rs_uvm_r620_sleeping, 0);
         queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
+    }
 }
 
 /* Caller holds `nv_rs_uvm_fault_poll_mutex`. The worker is queued while a reason is set and cancelled (waiting for
@@ -587,16 +629,19 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 static void nv_rs_uvm_fault_poll_set_locked(void)
 {
     if (nv_rs_uvm_fault_poll_closed) {
+        atomic_set(&nv_rs_uvm_r620_sleeping, 0);
         atomic_set(&nv_rs_uvm_fault_poll_active, 0);
         cancel_delayed_work_sync(&nv_rs_uvm_fault_work);
         atomic_set(&nv_rs_uvm_fault_poll_active, 0);
         return;
     }
+    atomic_set(&nv_rs_uvm_r620_sleeping, 0);
     if (!atomic_read(&nv_rs_uvm_fault_poll_active))
         cancel_delayed_work_sync(&nv_rs_uvm_fault_work);
-    /* An IRQ can publish work while cancel_delayed_work_sync waits. */
+    /* An IRQ can publish work while cancel_delayed_work_sync waits; use mod_delayed_work
+     * so a sleeping 25 ms R620 timer is preempted immediately to delay 1. */
     if (atomic_read(&nv_rs_uvm_fault_poll_active))
-        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
+        nv_rs_mod_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
 }
 
 static void nv_rs_uvm_fault_poll_want(int reason)
@@ -613,8 +658,9 @@ void nv_rs_uvm_fault_poll_start(void)
 {
     spin_lock(&nv_rs_uvm_fault_poll_irq_lock);
     if (!nv_rs_uvm_fault_poll_closed) {
+        atomic_set(&nv_rs_uvm_r620_sleeping, 0);
         atomic_or(NV_RS_UVM_FAULT_POLL_LEGACY, &nv_rs_uvm_fault_poll_active);
-        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 0);
+        nv_rs_mod_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 0);
     }
     spin_unlock(&nv_rs_uvm_fault_poll_irq_lock);
 }
@@ -680,6 +726,35 @@ void nv_rs_uvm_fault_poll_r620_abandon(void)
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
+/* Non-replayable fault kill worker: sends REPORT_NON_REPLAYABLE_FAULT RPCs under nv_rs_rmapi_node_lock, and comes
+ * again for the failed ones (stock divergence SD-5137). A delayed work, as queue_delayed_work and
+ * cancel_delayed_work_sync need no EXPORT_SYMBOL_GPL symbol, unlike cancel_work_sync (stock divergence SD-5225). */
+#define NV_RS_UVM_R620_KILL_RETRY_MS 1000u
+static void nv_rs_uvm_r620_kill_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_uvm_r620_kill_work, nv_rs_uvm_r620_kill_work_fn);
+
+static void nv_rs_uvm_r620_kill_work_fn(struct work_struct *work)
+{
+    bool retry;
+
+    (void)work;
+    nv_rs_rmapi_node_lock();
+    retry = nv_rs_uvm_r620_drain_kills();
+    nv_rs_rmapi_node_unlock();
+    /* keeps the delay of a kill queued meanwhile */
+    if (retry && !READ_ONCE(nv_rs_uvm_fault_poll_closed))
+        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_r620_kill_work,
+                           msecs_to_jiffies(NV_RS_UVM_R620_KILL_RETRY_MS));
+}
+
+/* A new kill does not wait for the retry of an older one. */
+void nv_rs_uvm_r620_schedule_kill_work(void);
+void nv_rs_uvm_r620_schedule_kill_work(void)
+{
+    if (!READ_ONCE(nv_rs_uvm_fault_poll_closed))
+        nv_rs_mod_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_r620_kill_work, 0);
+}
+
 /* Module exit: the worker stops whatever still wants it. */
 static void nv_rs_uvm_fault_poll_shutdown(void)
 {
@@ -689,6 +764,8 @@ static void nv_rs_uvm_fault_poll_shutdown(void)
     spin_unlock(&nv_rs_uvm_fault_poll_irq_lock);
     nv_rs_uvm_fault_poll_set_locked();
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
+    /* Cancel after dropping nv_rs_uvm_fault_poll_mutex to avoid inverting with nv_rs_rmapi_node_lock. */
+    cancel_delayed_work_sync(&nv_rs_uvm_r620_kill_work);
 }
 
 /* Mirrors `UvmCpuDmaRecord` in `src/nvidia/src/rmapi/alloc_registry.rs`. */
@@ -1028,6 +1105,147 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     put_page(page);
     nv_rs_uvm_put_device(dev);
     return rc == 1 ? existing : 0;
+}
+
+/* Batched DMA lookup + map + insert for up to 64 pages: takes nv_rs_uvm_cpu_dma_lock twice
+ * instead of 2*count times and retains the device reference once per batch. */
+int nv_rs_uvm_cpu_to_dma_batch(u32 gpu_id, void *const *cpus, u64 *dmas_out, u32 count);
+int nv_rs_uvm_cpu_to_dma_batch(u32 gpu_id, void *const *cpus, u64 *dmas_out, u32 count)
+{
+    struct device *dev;
+    u64 mapped_mask = 0;
+    u32 i, misses = 0;
+    int err = 0;
+
+    if (!cpus || !dmas_out || !count || count > 64u)
+        return -EINVAL;
+    for (i = 0; i < count; i++) {
+        dmas_out[i] = 0;
+        if (!cpus[i])
+            return -EINVAL;
+    }
+
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    for (i = 0; i < count; i++) {
+        if (!nv_rs_uvm_dma_find(cpus[i], gpu_id, &dmas_out[i]))
+            misses++;
+    }
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+    if (!misses)
+        return 0;
+
+    dev = nv_rs_uvm_dev_get(gpu_id);
+    if (!dev) {
+        for (i = 0; i < count; i++) {
+            if (!dmas_out[i])
+                dmas_out[i] = (u64)PFN_PHYS(page_to_pfn(virt_to_page(cpus[i])));
+        }
+        return 0;
+    }
+
+    for (i = 0; i < count; i++) {
+        struct page *page;
+        dma_addr_t dma;
+
+        if (dmas_out[i])
+            continue;
+        page = virt_to_page(cpus[i]);
+        /* Reject pages swiotlb would bounce: nothing syncs a bounce copy between CPU and GPU
+         * (same rule as nv_rs_uvm_cpu_to_dma). The physical limit only applies without a
+         * translating IOMMU, which allocates IOVAs under the mask. */
+        if (is_swiotlb_force_bounce(dev) ||
+            (!nv_rs_dev_has_translating_iommu(dev) &&
+             !nv_rs_uvm_dma_maps_directly(dev, (u64)PFN_PHYS(page_to_pfn(page))))) {
+            err = -ENOMEM;
+            goto err_unmap;
+        }
+        get_page(page);
+        dma = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        if (dma_mapping_error(dev, dma)) {
+            put_page(page);
+            err = -ENOMEM;
+            goto err_unmap;
+        }
+        dmas_out[i] = (u64)dma;
+        mapped_mask |= (1ULL << i);
+    }
+
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    for (i = 0; i < count; i++) {
+        struct page *page;
+        u64 dma, existing = 0;
+        int rc;
+
+        if (!(mapped_mask & (1ULL << i)))
+            continue;
+        dma = dmas_out[i];
+        page = virt_to_page(cpus[i]);
+        nv_rs_uvm_get_device(dev);
+        rc = nv_rs_uvm_dma_insert(cpus[i], page, gpu_id, dev, dma, &existing);
+        if (rc == 0)
+            continue;
+        mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+        dma_unmap_page(dev, (dma_addr_t)dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        put_page(page);
+        nv_rs_uvm_put_device(dev);
+        if (rc == 1) {
+            dmas_out[i] = existing;
+        } else {
+            dmas_out[i] = 0;
+            err = -ENOMEM;
+        }
+        mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    }
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+    nv_rs_uvm_put_device(dev);
+    return err;
+
+err_unmap:
+    for (i = 0; i < count; i++) {
+        if (!(mapped_mask & (1ULL << i)))
+            continue;
+        dma_unmap_page(dev, (dma_addr_t)dmas_out[i], PAGE_SIZE, DMA_BIDIRECTIONAL);
+        put_page(virt_to_page(cpus[i]));
+        dmas_out[i] = 0;
+    }
+    nv_rs_uvm_put_device(dev);
+    return err;
+}
+
+/* Batched DMA unmap + free_page for up to 64 pages. */
+void nv_rs_uvm_free_pt_pages_batch(void *const *cpus, u32 count);
+void nv_rs_uvm_free_pt_pages_batch(void *const *cpus, u32 count)
+{
+    struct nv_rs_uvm_cpu_dma_record recs[8];
+    u32 i;
+
+    if (!cpus || !count)
+        return;
+    for (i = 0; i < count; ) {
+        u32 n = 0, j;
+
+        mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+        while (i < count && n < ARRAY_SIZE(recs)) {
+            if (!cpus[i]) {
+                i++;
+                continue;
+            }
+            if (nv_rs_uvm_dma_pop_cpu(cpus[i], &recs[n]))
+                n++;
+            else
+                i++;
+        }
+        mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+        for (j = 0; j < n; j++) {
+            dma_unmap_page(recs[j].dev, (dma_addr_t)recs[j].dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+            put_page(recs[j].page);
+            nv_rs_uvm_put_device(recs[j].dev);
+        }
+    }
+    for (i = 0; i < count; i++) {
+        if (cpus[i])
+            free_page((unsigned long)cpus[i]);
+    }
 }
 
 /* Read-only batch of already mapped pages, never creates a DMA mapping.

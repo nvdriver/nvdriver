@@ -284,13 +284,16 @@ pub const PATHS: &[Path] = &[
     },
     Path {
         name: "kill work (nv_rs_uvm_r620_kill_work: REPORT_NON_REPLAYABLE_FAULT for a fatal non-replayable fault, the \
-               channel checked in the instance table and RM's channel records under the service mutex first)",
+               channel checked in the instance table and RM's channel records under the service mutex first, a failed \
+               report queued again under it)",
         servicer: false,
         steps: &[
             Take(RmapiNode),
             Take(FaultService),
             Drop(FaultService),
             Rpc,
+            Take(FaultService),
+            Drop(FaultService),
             Drop(RmapiNode),
         ],
     },
@@ -660,6 +663,18 @@ pub const PATHS: &[Path] = &[
                uvm_r620::poll_without_rm_lock under the fault service mutex, #2071 step 2c)",
         servicer: false,
         steps: &[Take(FaultService), Push, Push, Drop(FaultService)],
+    },
+    Path {
+        name: "fault poll worker, R620 non-replayable pass (nv_rs_uvm_service_r620_nr -> uvm_r620::poll_nr -> nr_pass: \
+               the page trees are read under nv_rs_uvm_lock, only tried)",
+        servicer: false,
+        steps: &[
+            TryTake(Uvm),
+            Take(FaultService),
+            Push,
+            Drop(FaultService),
+            Drop(Uvm),
+        ],
     },
     // ---- managed plan S7: hardware fault-buffer interrupt delivery (`uvm_r620_fault_irq=1`) ----
     Path {

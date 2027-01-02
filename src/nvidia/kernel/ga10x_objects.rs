@@ -4698,6 +4698,24 @@ pub(crate) fn uvm_instance(
     Some((entry, gr))
 }
 
+/// Checks whether the RM channel identified by `(token, aperture, inst_ptr, chid)` is still live
+/// (used by the non-replayable kill worker before issuing `REPORT_NON_REPLAYABLE_FAULT`).
+pub(crate) fn uvm_channel_alive(
+    g: &Ga10xGpu,
+    token: u64,
+    aperture: nv_rs_core::uvm::r620_faults::Aperture,
+    inst_ptr: u64,
+    chid: u32,
+) -> bool {
+    let client = (token >> 32) as u32;
+    let handle = token as u32;
+    let Some(c) = g.objs.chan(client, handle) else {
+        return false;
+    };
+    let ch = g.objs.chan[c];
+    ch.chid == chid && ch.inst == inst_ptr && inst_aperture(g) == aperture
+}
+
 /// The binding: PROMOTE_CTX with each buffer's GPU VA (bInitialize 0, bNonmapped 0) on the client's subdevice, as
 /// NVIDIA's UVM `BindChannelResources` did (hChanClient = the channel's client, hObject = the channel).
 #[inline(never)]

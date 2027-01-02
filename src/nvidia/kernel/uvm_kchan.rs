@@ -464,6 +464,22 @@ pub(crate) fn tear_down(g: &mut Ga10xGpu) {
 }
 
 #[cfg(test)]
+pub(crate) fn with_ready_port_for_test<R>(gpu_id: u32, f: impl FnOnce() -> R) -> R {
+    struct PortGuard(u32);
+    impl Drop for PortGuard {
+        fn drop(&mut self) {
+            retire_port(self.0);
+        }
+    }
+
+    let port = claim_port(gpu_id).expect("a free port");
+    let _guard = PortGuard(gpu_id);
+    port.port.ready.store(true, Ordering::Release);
+    drop(port);
+    f()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

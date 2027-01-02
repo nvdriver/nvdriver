@@ -78,6 +78,7 @@ MOCK_HEADERS: dict[str, str] = {
         #define READ_ONCE(x) (*(volatile __typeof__(x) *)&(x))
         #define WRITE_ONCE(x, v) (*(volatile __typeof__(x) *)&(x) = (v))
         #define smp_wmb() __sync_synchronize()
+        #define smp_mb() __sync_synchronize()
         #define min(a, b) ((a) < (b) ? (a) : (b))
         #define max(a, b) ((a) > (b) ? (a) : (b))
         #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
@@ -262,6 +263,11 @@ MOCK_HEADERS: dict[str, str] = {
         }
         static inline void atomic_andnot(int i, atomic_t *v) {
             WRITE_ONCE(v->counter, READ_ONCE(v->counter) & ~i);
+        }
+        static inline int atomic_xchg(atomic_t *v, int i) {
+            int old = READ_ONCE(v->counter);
+            WRITE_ONCE(v->counter, i);
+            return old;
         }
         static inline s64 atomic64_read(const atomic64_t *v) { return READ_ONCE(v->counter); }
         static inline void atomic64_set(atomic64_t *v, s64 i) { WRITE_ONCE(v->counter, i); }
@@ -545,6 +551,10 @@ MOCK_HEADERS: dict[str, str] = {
             bool r620_saw_mutex_locked;
             bool r620_saw_rmapi_locked;
             u32 r620_return_raw;
+            int r620_nr_calls;
+            bool r620_nr_saw_mutex_locked;
+            bool r620_nr_saw_rmapi_locked;
+            bool r620_kill_retry;
             int drain_deferred_frees_calls;
             bool drain_deferred_frees_rc;
             int queue_backing_reclaim_calls;
@@ -790,6 +800,7 @@ MOCK_HEADERS: dict[str, str] = {
         void get_page(struct page *page);
         void put_page(struct page *page);
 
+        struct device *get_device(struct device *dev);
         void put_device(struct device *dev);
         int dev_to_node(struct device *dev);
         bool dev_is_pci(struct device *dev);
@@ -807,6 +818,7 @@ MOCK_HEADERS: dict[str, str] = {
         bool schedule_work(struct work_struct *work);
         bool queue_work(struct workqueue_struct *wq, struct work_struct *work);
         bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay);
+        bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay);
         bool cancel_work_sync(struct work_struct *work);
         bool cancel_delayed_work_sync(struct delayed_work *dwork);
         bool flush_work(struct work_struct *work);
@@ -1286,6 +1298,14 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
 
     /* ---- Device & DMA ---- */
+    struct device *get_device(struct device *dev)
+    {
+        if (dev) {
+            dev->refs++;
+            M.total_dev_refs++;
+        }
+        return dev;
+    }
     void put_device(struct device *dev)
     {
         if (!dev)
@@ -1411,6 +1431,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
         if (delay == 0 && dwork)
             M.last_queued_work = &dwork->work;
         return true;
+    }
+    bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay)
+    {
+        return queue_delayed_work(wq, dwork, delay);
     }
     bool cancel_work_sync(struct work_struct *work)
     {
@@ -1910,12 +1934,28 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)retry;
         M.queue_backing_reclaim_calls++;
     }
+    bool nv_rs_uvm_r620_sysmem_has_valid(void)
+    {
+        return true;
+    }
     u32 nv_rs_uvm_service_r620(void)
     {
         M.r620_calls++;
         M.r620_saw_mutex_locked = (M.active_mutex_locks != 0);
         M.r620_saw_rmapi_locked = (M.rmapi_node_locked != 0);
         return M.r620_return_raw;
+    }
+    u32 nv_rs_uvm_service_r620_nr(void)
+    {
+        M.r620_nr_calls++;
+        M.r620_nr_saw_mutex_locked = (M.active_mutex_locks != 0);
+        M.r620_nr_saw_rmapi_locked = (M.rmapi_node_locked != 0);
+        return 0;
+    }
+    bool nv_rs_uvm_r620_drain_kills(void)
+    {
+        assert(M.rmapi_node_locked != 0);
+        return M.r620_kill_retry;
     }
     u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_out,
                                             u32 *replays_out, u32 *cancelled_gpu_id_out,
@@ -2459,6 +2499,8 @@ TEST_HARNESS_C = textwrap.dedent(
     extern void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr, u32 entries);
     extern u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr);
     extern u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
+    extern int nv_rs_uvm_cpu_to_dma_batch(u32 gpu_id, void *const *cpus, u64 *dmas_out, u32 count);
+    extern void nv_rs_uvm_r620_schedule_kill_work(void);
     extern int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dma, u32 count);
     extern void nv_rs_uvm_fault_poll_start(void);
     extern void nv_rs_uvm_fault_poll_stop(void);
@@ -2550,6 +2592,10 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.r620_calls == 1);
         assert(M.r620_saw_mutex_locked == false);
         assert(M.r620_saw_rmapi_locked == false);
+        /* The non-replayable pass follows under the UVM lock alone */
+        assert(M.r620_nr_calls == 1);
+        assert(M.r620_nr_saw_mutex_locked == true);
+        assert(M.r620_nr_saw_rmapi_locked == false);
         assert(M.queue_delayed_calls == q_before + 1);
 
         /* R620 abandon drops last reference WITHOUT calling cancel_delayed_work_sync */
@@ -2613,6 +2659,18 @@ TEST_HARNESS_C = textwrap.dedent(
         /* R620 fault lock/unlock balance */
         nv_rs_uvm_r620_fault_lock();
         nv_rs_uvm_r620_fault_unlock();
+
+        /* The kill work queues itself again while a report failed, and not once none is left */
+        q_before = M.queue_delayed_calls;
+        nv_rs_uvm_r620_schedule_kill_work();
+        assert(M.queue_delayed_calls == q_before + 1);
+        struct delayed_work *kill_work = M.last_delayed_work;
+        M.r620_kill_retry = true;
+        kill_work->work.func(&kill_work->work);
+        assert(M.queue_delayed_calls == q_before + 2 && M.last_delayed_work == kill_work);
+        M.r620_kill_retry = false;
+        kill_work->work.func(&kill_work->work);
+        assert(M.queue_delayed_calls == q_before + 2);
 
         /* Shutdown on node exit stops worker, cancels drain work, and prevents subsequent start/r620 */
         M.last_cancelled_work = NULL;
@@ -2960,6 +3018,29 @@ TEST_HARNESS_C = textwrap.dedent(
         nv_rs_uvm_free_pt_page(p_bounce);
         assert(dev.refs == 0);
         dev.translating_iommu = false;
+        /* Batch helper applies the same swiotlb/direct-DMA rejection rules and unwinds earlier mappings */
+        {
+            void *p_b2 = NULL;
+            u64 b2_phys = 0;
+            u64 dmas_b[1] = { 0 };
+            assert(nv_rs_uvm_alloc_pt_page(&b2_phys, &p_b2) == 0);
+            void *cpus_b[1] = { p_b2 };
+            maps_before = M.dma_map_calls;
+            dev.swiotlb_force = true;
+            assert(nv_rs_uvm_cpu_to_dma_batch(1, cpus_b, dmas_b, 1) == -ENOMEM);
+            assert(dmas_b[0] == 0 && M.dma_map_calls == maps_before && dev.refs == 0);
+            dev.swiotlb_force = false;
+            dev.bus_dma_limit = b2_phys - 1;
+            assert(nv_rs_uvm_cpu_to_dma_batch(1, cpus_b, dmas_b, 1) == -ENOMEM);
+            assert(dmas_b[0] == 0 && M.dma_map_calls == maps_before && dev.refs == 0);
+            dev.translating_iommu = true;
+            assert(nv_rs_uvm_cpu_to_dma_batch(1, cpus_b, dmas_b, 1) == 0);
+            assert(dmas_b[0] != 0 && M.dma_map_calls == maps_before + 1 && dev.refs == 1);
+            nv_rs_uvm_free_pt_page(p_b2);
+            assert(dev.refs == 0);
+            dev.translating_iommu = false;
+            dev.bus_dma_limit = 0;
+        }
         dev.bus_dma_limit = 0;
 
         /* Multi-batch retire (>16 entries) */

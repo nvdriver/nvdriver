@@ -1319,6 +1319,7 @@ u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle) { return (u32)handle; }
 long nv_rs_test_pid_refs(void) { return test_pid_refs; }
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
 void nv_rs_uvm_fault_poll_r620(bool on) { (void)on; }
+void nv_rs_uvm_r620_schedule_kill_work(void) {}
 static _Thread_local bool fail_next_uvm_procfs_add;
 static _Thread_local bool skip_uvm_procfs_add;
 static _Thread_local u32 uvm_procfs_add_calls;

@@ -241,14 +241,17 @@ fn read_validated_header(q: &mut impl QueueMem, capacity: u32) -> Option<(u64, u
 /// `circularQueueIsEmpty_IMPL` (queue.c:136-141), `nvGpuOpsHasPendingNonReplayableFaults` (nv_gpu_ops.c:9950-9958),
 /// distinguishing header corruption from an empty queue with the same header checks as [`pop`].
 pub fn pending(q: &mut impl QueueMem, capacity: u32) -> PendingState {
-    let Some((cap, get, put)) = read_validated_header(q, capacity) else {
-        return PendingState::Corrupt;
-    };
-    if count(get, put, cap) == 0 {
-        PendingState::Empty
-    } else {
-        PendingState::Pending
+    match unread(q, capacity) {
+        None => PendingState::Corrupt,
+        Some(0) => PendingState::Empty,
+        Some(_) => PendingState::Pending,
     }
+}
+
+/// How many packets the queue holds unread; `None` when its header is corrupt.
+pub fn unread(q: &mut impl QueueMem, capacity: u32) -> Option<u64> {
+    let (cap, get, put) = read_validated_header(q, capacity)?;
+    Some(count(get, put, cap))
 }
 
 /// `circularQueuePopAndCopyNonManaged_IMPL` (queue.c:241-264): the entry at GET copied out when the queue is not
@@ -421,6 +424,18 @@ pub const fn fault_serviceable(f: &Fault) -> bool {
         )
 }
 
+/// Whether packet number `seq` of the queue (`w`) was queued before the channel that now has its instance block was
+/// registered ([`InstanceTable::set_packet_cut`]): it names a released channel, and servicing it would kill the new one.
+pub fn is_stale(table: &InstanceTable, ctx: &DecodeCtx, w: &[u32; 8], seq: u64) -> bool {
+    let f = decode(w, ctx);
+    table
+        .entries()
+        .iter()
+        .position(|e| e.aperture == f.inst_aperture && e.inst_ptr == f.inst_ptr)
+        .and_then(|i| table.first_packet_at(i))
+        .is_some_and(|first| seq < first)
+}
+
 /// `service_fault_once` (uvm_gpu_non_replayable_faults.c:707-837) for the packet `w`, in mode 3: the fault decoded
 /// (`parse_fault_entry_common`, the same format as a replayable fault, uvm_turing_fault_buffer.c:440-448; fatal when
 /// `fault_type >= UVM_FAULT_TYPE_FATAL`, :240), its VA space looked up in `table` and its channel found there by
@@ -525,6 +540,8 @@ pub struct Kill {
     pub chid: u32,
     pub generation: u64,
     pub packet: [u32; 8],
+    /// Its report failed before and it was queued again ([`KillQueue::requeue`]).
+    pub retried: bool,
 }
 
 /// The fatal non-replayable faults waiting for the kill work (stock: each channel's `kill_channel_q_item` on the
@@ -537,6 +554,8 @@ pub struct Kill {
 pub struct KillQueue {
     pub items: [Kill; KILL_QUEUE],
     pub len: u32,
+    /// First logical item in the ring. Retries enter here and reports leave from the opposite end.
+    head: usize,
     /// Kills not queued because the queue was full (since the kill work last took one).
     pub dropped: u32,
     /// Cumulative kills not queued because the queue was full (since [`KillQueue::reset`]).
@@ -560,8 +579,10 @@ impl KillQueue {
             chid: 0,
             generation: 0,
             packet: [0; 8],
+            retried: false,
         }; KILL_QUEUE],
         len: 0,
+        head: 0,
         dropped: 0,
         dropped_total: 0,
         stale: 0,
@@ -577,19 +598,31 @@ impl KillQueue {
 
     pub fn clear(&mut self) {
         self.len = 0;
+        self.head = 0;
     }
 
     /// Resets the queue and its per-registration counters.
     pub fn reset(&mut self) {
-        self.len = 0;
+        self.clear();
         self.dropped = 0;
         self.dropped_total = 0;
         self.stale = 0;
     }
 
+    fn index(&self, offset: usize) -> usize {
+        (self.head + offset) % KILL_QUEUE
+    }
+
+    /// The next queued report before checking its channel's liveness.
+    pub fn next_report(&self) -> Option<&Kill> {
+        self.len()
+            .checked_sub(1)
+            .map(|i| &self.items[self.index(i)])
+    }
+
     fn has_exact(&self, ch: &NrChannel) -> bool {
-        let n = self.len();
-        self.items[..n].iter().any(|k| {
+        (0..self.len()).any(|i| {
+            let k = &self.items[self.index(i)];
             k.generation == ch.generation
                 && k.token == ch.token
                 && k.aperture == ch.aperture
@@ -607,42 +640,47 @@ impl KillQueue {
         if self.has_exact(ch) {
             return true;
         }
-        let mut n = self.len();
-        if n >= KILL_QUEUE {
-            let mut write = 0usize;
-            let mut gone = 0u32;
-            for i in 0..n {
-                let k = self.items[i];
-                let superseded = k.generation != ch.generation
-                    && (k.token == ch.token
-                        || (k.aperture == ch.aperture && k.inst_ptr == ch.inst_ptr));
-                if superseded {
-                    gone += 1;
-                } else {
-                    if write != i {
-                        self.items[write] = k;
-                    }
-                    write += 1;
-                }
-            }
-            if gone > 0 {
-                self.len = write as u32;
-                self.stale = self.stale.saturating_add(u64::from(gone));
-                n = write;
-            }
+        if self.len() >= KILL_QUEUE {
+            self.retain(|k| {
+                k.generation == ch.generation
+                    || (k.token != ch.token
+                        && (k.aperture != ch.aperture || k.inst_ptr != ch.inst_ptr))
+            });
         }
+        let n = self.len();
         if n >= KILL_QUEUE {
             self.dropped = self.dropped.saturating_add(1);
             self.dropped_total = self.dropped_total.saturating_add(1);
             return false;
         }
-        let slot = &mut self.items[n];
+        let index = self.index(n);
+        let slot = &mut self.items[index];
         slot.token = ch.token;
         slot.aperture = ch.aperture;
         slot.inst_ptr = ch.inst_ptr;
         slot.chid = ch.chid;
         slot.generation = ch.generation;
         slot.packet = *packet;
+        slot.retried = false;
+        self.len = (n + 1) as u32;
+        true
+    }
+
+    /// Queues `k` again after its report failed, where [`Self::pop_valid`] takes it last, so the other kills are
+    /// reported first. False: its channel registration is no longer live in `table` (counted as stale), or the queue is
+    /// full.
+    pub fn requeue(&mut self, table: &InstanceTable, k: &Kill) -> bool {
+        if !table.holds(k.token, k.aperture, k.inst_ptr, k.chid, k.generation) {
+            self.stale = self.stale.saturating_add(1);
+            return false;
+        }
+        let n = self.len();
+        if n >= KILL_QUEUE {
+            return false;
+        }
+        self.head = self.index(KILL_QUEUE - 1);
+        self.items[self.head] = *k;
+        self.items[self.head].retried = true;
         self.len = (n + 1) as u32;
         true
     }
@@ -668,14 +706,19 @@ impl KillQueue {
     /// their original relative order so [`Self::pop_valid`] preserves LIFO ordering among valid kills. Returns how
     /// many stale entries were purged.
     pub fn purge(&mut self, table: &InstanceTable) -> u32 {
+        self.retain(|k| table.holds(k.token, k.aperture, k.inst_ptr, k.chid, k.generation))
+    }
+
+    fn retain(&mut self, keep: impl Fn(&Kill) -> bool) -> u32 {
         let n = self.len();
         let mut write = 0usize;
         let mut gone = 0u32;
         for i in 0..n {
-            let k = self.items[i];
-            if table.holds(k.token, k.aperture, k.inst_ptr, k.chid, k.generation) {
+            let k = self.items[self.index(i)];
+            if keep(&k) {
                 if write != i {
-                    self.items[write] = k;
+                    let dst = self.index(write);
+                    self.items[dst] = k;
                 }
                 write += 1;
             } else {
@@ -695,10 +738,8 @@ impl KillQueue {
         table: &InstanceTable,
         mut alive: impl FnMut(&Kill) -> bool,
     ) -> Option<Kill> {
-        while !self.is_empty() {
-            let n = self.len() - 1;
-            let k = self.items[n];
-            self.len = n as u32;
+        while let Some(k) = self.next_report().copied() {
+            self.len -= 1;
             if table.holds(k.token, k.aperture, k.inst_ptr, k.chid, k.generation) && alive(&k) {
                 return Some(k);
             }

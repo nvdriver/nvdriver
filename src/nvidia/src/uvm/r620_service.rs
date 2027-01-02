@@ -382,6 +382,11 @@ pub struct InstanceTable {
     /// `(token, aperture, inst_ptr, chid)` tuple after channel teardown and re-registration.
     pub generations: [u64; INSTANCE_TABLE_ENTRIES],
     next_generation: u64,
+    /// The first packet of the non-replayable shadow queue (counted from the queue's registration) that can name this
+    /// registration: [`Self::set_packet_cut`]'s value when it entered. An earlier packet names a channel that had the
+    /// instance block before.
+    first_packets: [u64; INSTANCE_TABLE_ENTRIES],
+    packet_cut: u64,
     pub len: u32,
 }
 
@@ -394,6 +399,8 @@ impl Default for InstanceTable {
             killed: [false; INSTANCE_TABLE_ENTRIES],
             generations: [0; INSTANCE_TABLE_ENTRIES],
             next_generation: 0,
+            first_packets: [0; INSTANCE_TABLE_ENTRIES],
+            packet_cut: 0,
             len: 0,
         }
     }
@@ -412,7 +419,19 @@ impl InstanceTable {
         self.gr[i] = self.gr[last];
         self.killed[i] = self.killed[last];
         self.generations[i] = self.generations[last];
+        self.first_packets[i] = self.first_packets[last];
         self.len -= 1;
+    }
+
+    /// The channels entered from now on own no non-replayable packet before number `cut` (the packets read so far plus
+    /// the unread ones).
+    pub fn set_packet_cut(&mut self, cut: u64) {
+        self.packet_cut = cut;
+    }
+
+    /// The first non-replayable packet that can name live entry `i`.
+    pub fn first_packet_at(&self, i: usize) -> Option<u64> {
+        (i < self.entries().len()).then(|| self.first_packets[i])
     }
 
     /// The token of live entry `i`.
@@ -473,6 +492,28 @@ impl InstanceTable {
         }
     }
 
+    /// Clears the kill mark of the live registration `(token, aperture, inst_ptr, chid, generation)`, so a later
+    /// fatal fault on it can queue a kill again (after its failed report could not be queued again). Does nothing when
+    /// the registration is no longer live.
+    pub fn clear_killed_for(
+        &mut self,
+        token: u64,
+        aperture: Aperture,
+        inst_ptr: u64,
+        chid: u32,
+        generation: u64,
+    ) {
+        if !self.holds(token, aperture, inst_ptr, chid, generation) {
+            return;
+        }
+        if let Some(i) = self.tokens[..self.entries().len()]
+            .iter()
+            .position(|&t| t == token)
+        {
+            self.killed[i] = false;
+        }
+    }
+
     /// Whether [`Self::insert`] of `token` with `entry` replaces live entry `i`.
     fn replaces(&self, i: usize, token: u64, entry: &InstanceEntry) -> bool {
         let e = &self.entries[i];
@@ -511,6 +552,7 @@ impl InstanceTable {
         self.gr[n] = gr;
         self.killed[n] = false;
         self.generations[n] = self.next_generation;
+        self.first_packets[n] = self.packet_cut;
         self.len += 1;
         true
     }

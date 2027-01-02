@@ -421,6 +421,26 @@ fn end_of_push_release_uses_a_sys_membar() {
 }
 
 #[test]
+fn clear_faulted_turing_encodes_pbdma_eng_and_rejects_overflow_handle() {
+    let hdr = method_inc(SUBCHANNEL_HOST, host::CLEAR_FAULTED, 1);
+    assert_eq!(
+        run(0, |p| p.clear_faulted_turing(0x0001_0007, false)).0,
+        [hdr, 0x0001_0007]
+    );
+    assert_eq!(
+        run(0, |p| p.clear_faulted_turing(0x0001_0007, true)).0,
+        [hdr, 0x8001_0007]
+    );
+    let mut words = [0u32; 4];
+    let mut p = Push::new(words.as_mut_slice(), 4, 0);
+    assert_eq!(
+        p.clear_faulted_turing(0x8000_0000, false),
+        Err(PushError::Invalid)
+    );
+    assert_eq!(p.dwords(), 0);
+}
+
+#[test]
 fn wfi_membar_matches_stock_and_rolls_back_atomically() {
     assert_eq!(
         run(0, |p| p.wfi_membar(Membar::None)).0,

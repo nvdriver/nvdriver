@@ -56,7 +56,13 @@ static inline void mock_atomic_andnot(int v, atomic_t *a)
 #define atomic_set(a, v) (*(a) = (v))
 #define atomic_or(v, a) mock_atomic_or((v), (a))
 #define atomic_andnot(v, a) (assert(!in_worker || node_locked), mock_atomic_andnot((v), (a)))
+#define atomic_xchg(a, v) ({ int __old = *(a); *(a) = (v); __old; })
+#define smp_mb() __sync_synchronize()
+#define msecs_to_jiffies(ms) ((unsigned long)(ms))
+#define NV_RS_SYSTEM_DFL_WQ NULL
 #define ATOMIC_INIT(v) (v)
+static atomic_t nv_rs_uvm_r620_sleeping = ATOMIC_INIT(0);
+static unsigned long last_delay;
 static int nv_rs_uvm_fault_work, nv_rs_uvm_fault_legacy_mutex, nv_rs_uvm_fault_poll_mutex, nv_rs_uvm_lock;
 static u32 nv_rs_uvm_fault_poll_r620_count;
 static bool nv_rs_uvm_fault_poll_closed, node_locked, queued;
@@ -68,7 +74,10 @@ static bool in_worker;
 #define DEFINE_SPINLOCK(n) int n
 #define spin_lock(l) assert((*(l))++ == 0)
 #define spin_unlock(l) assert((*(l))-- == 1)
-#define queue_delayed_work(wq, work, delay) (queued = true)
+/* Like the kernel, queueing already-pending work keeps its delay; mod_delayed_work always resets it. */
+#define queue_delayed_work(wq, work, delay) ((queued ? (void)0 : (last_delay = (delay))), queued = true)
+#define mod_delayed_work(wq, work, delay) (last_delay = (delay), queued = true)
+#define nv_rs_mod_delayed_work(wq, work, delay) mod_delayed_work(wq, work, delay)
 #define cancel_delayed_work_sync(work) (queued = false)
 #define pr_info(...) ((void)0)
 #define pr_debug(...) ((void)0)
@@ -128,6 +137,8 @@ static void nv_rs_rmapi_requeue_replayable_cancelled(u32 gpu, u64 inst, u64 va)
 static bool nv_rs_rmapi_has_ready_cancelled(void) { assert(node_locked); return cancels != 0; }
 static u32 nv_rs_uvm_service_r620(void) { return 0; }
 static bool nv_rs_rmapi_owes_take_backfill(void) { assert(node_locked); return owed_passes != 0; }
+static u32 nv_rs_uvm_service_r620_nr(void) { return 0; }
+static bool nv_rs_uvm_r620_sysmem_has_valid(void) { return false; }
 static void nv_rs_uvm_hmm_pass(void) {}
 static void nv_rs_uvm_hmm_deny(void) {}
 /* CODE */
@@ -232,6 +243,24 @@ int main(void)
     assert(interleave_clear_mask == 0);
     assert(nv_rs_uvm_fault_poll_active == 0 && queued);
     queued = false;
+    /* A new reason while R620 sleeps preempts the 25 ms timer to delay 1 via mod_delayed_work. */
+    nv_rs_uvm_fault_poll_r620(true);
+    tick();
+    assert(queued && last_delay == 25 && nv_rs_uvm_r620_sleeping == 1);
+    nv_rs_uvm_fault_poll_cancels();
+    assert(queued && last_delay == 1 && nv_rs_uvm_r620_sleeping == 0);
+    nv_rs_uvm_fault_poll_r620(false);
+    queued = false;
+
+    /* A legacy IRQ while R620 sleeps also preempts the 25 ms timer immediately to delay 0. */
+    nv_rs_uvm_fault_poll_r620(true);
+    tick();
+    assert(queued && last_delay == 25 && nv_rs_uvm_r620_sleeping == 1);
+    nv_rs_uvm_fault_poll_start();
+    assert(queued && last_delay == 0 && nv_rs_uvm_r620_sleeping == 0);
+    nv_rs_uvm_fault_poll_r620(false);
+    queued = false;
+    nv_rs_uvm_fault_poll_active = 0;
 
     /* A cancelled replayable fault still reaches Xid 31 after the ring is idle. */
     nv_rs_uvm_fault_poll_start();
