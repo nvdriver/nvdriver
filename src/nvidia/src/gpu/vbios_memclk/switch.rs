@@ -62,6 +62,10 @@ pub enum Step {
 /// What the driver knows that is not in the VBIOS and not in a register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
+    /// Stock has a display object for the card: the display engine is on (0x21c04 bit 0 is 0) and the board uses it. A
+    /// monitor is not needed. Tesla M10, P4 and P40 and a laptop board without display outputs have none.
+    /// These are the steps for a card that shows no picture: with an active display head stock adds steps (SD-5505).
+    pub display: bool,
     /// The frame buffer partitions that are on.
     pub fbp_mask: u32,
     /// The training patterns were loaded since the last switch.
@@ -206,6 +210,9 @@ struct Builder<'a> {
     /// Clock table header: byte 6 bit 2 is the pulse of 0x100750, byte 7 the voltage settle time.
     pulse: bool,
     settle_us: u32,
+    /// Clock table header, bytes 8 to 11: the bits of 0x..824 that stay on while the memory voltage changes. Only laptop
+    /// boards have one.
+    pads_kept: u32,
     /// The DRAM PLL gives the present clock.
     from_dram: bool,
 }
@@ -259,6 +266,11 @@ pub fn memory_switch_steps<R: FnMut(u32) -> Option<u32>>(
     let header6 = image.u8(source.clock.at + 6).map_err(Refusal::Image)?;
     let header7 = image.u8(source.clock.at + 7).map_err(Refusal::Image)?;
 
+    let pads_kept = match source.clock.header_size {
+        12.. => image.u32(source.clock.at + 8).map_err(Refusal::Image)?,
+        _ => 0,
+    };
+
     // The script of the clock at load keeps its slot. Above all rows is the row that a clock of 0 ends at.
     let load = match state.load_mhz {
         0 => u32::MAX,
@@ -290,6 +302,7 @@ pub fn memory_switch_steps<R: FnMut(u32) -> Option<u32>>(
         early_348: pascal_micron && !source.config.gddr5x && d0 >> 20 & 0xf == 5,
         pulse: header6 & 4 != 0,
         settle_us: header7.into(),
+        pads_kept,
         from_dram: false,
     };
     builder.not_recorded(info.mr1_high_shift());
@@ -605,10 +618,10 @@ impl Builder<'_> {
         self.start_framebuffer(bit11);
     }
 
-    /// A memory voltage line. `true` if it changes.
-    fn line(&mut self, line: Option<Word>, settle_ns: u32) -> bool {
+    /// A memory voltage line.
+    fn line(&mut self, line: Option<Word>, settle_ns: u32) {
         let Some(line) = line else {
-            return false;
+            return;
         };
         let old = self.now(line.address);
         let value = old & !line.mask | line.value;
@@ -621,7 +634,6 @@ impl Builder<'_> {
             }
         }
         self.keep(line.address, value);
-        value != old
     }
 
     /// The two MR1 values of stock `_nv044286rm`: the one before self refresh and the final one. Also the present one.
@@ -647,7 +659,7 @@ impl Builder<'_> {
     /// Stops the frame buffer. Gives bit 11 of 0x..200 for the start.
     fn stop_framebuffer(&mut self) -> u32 {
         use Step::{Op0b, Op20, Op22, Op34};
-        self.steps(match self.maxwell() {
+        self.steps(match self.state.display {
             true => &[
                 Op0b(0x62_c040),
                 Op22(0xa),
@@ -762,6 +774,8 @@ impl Builder<'_> {
     }
 
     fn switch_clock(&mut self) {
+        let divider = self.old(0x13_2040) & 0x1_0000 != 0;
+        self.refuse_if(divider, No::ReferenceDivider);
         let dram = self.dram();
         if self.from_dram {
             if !dram {
@@ -786,10 +800,25 @@ impl Builder<'_> {
     }
 
     fn voltage(&mut self) {
-        if self.line(self.source.lines[0], 0) {
+        let line = self.source.lines[0];
+        let changes = line.is_some_and(|line| self.now(line.address) & line.mask != line.value);
+        if changes {
+            // Stock `_nv045229rm`, and the way back in `_nv020814rm`.
+            let pads = match self.pads_kept {
+                0 => None,
+                kept => {
+                    let (control, value) = (self.old(0xe00), self.now(0x824));
+                    self.writes(&[(0xe00, control | 1), (0x824, value & kept)]);
+                    Some([(0x824, value), (0xe00, control)])
+                }
+            };
+            self.line(line, 0);
             self.refuse_if(self.settle_us == 0, No::SettleDefault);
             let ns = self.settle_us * 1000;
             self.step(Step::Delay { ns });
+            if let Some(pads) = pads {
+                self.writes(&pads);
+            }
         }
         if self.pulse {
             // Stock `_nv045557rm`.
@@ -1098,7 +1127,9 @@ impl Builder<'_> {
         self.edits(&[(0x250, 0x3f0), (0x24c, 0x7f00_0000)]);
         self.unflagged(0x224, 0x1f_0000, 0);
         self.edits(&[(0x224, 0x1f_0000)]);
-        if !maxwell {
+        if maxwell {
+            self.edits(&[(0xec4, 0x41e_0f07)]);
+        } else {
             self.edits(&[(0x1f30, 0xe00), (0xec8, 0x20)]);
         }
         if self.gddr5x() && self.fast() {
@@ -1164,7 +1195,7 @@ impl Builder<'_> {
         let old = self.old(0x338);
         let mut value = old & !0xc00;
         if self.dram() {
-            if !self.maxwell() && self.own.strap[8] & 0x10 != 0 && self.state.trained {
+            if self.own.strap[8] & 0x10 != 0 && self.state.trained {
                 self.load_patterns();
             }
             // The words have bits 11:10 set above the clock limit of the memory.
@@ -1185,11 +1216,11 @@ impl Builder<'_> {
         }
     }
 
-    /// The first switch after a load of training patterns (stock `_nv044393rm`, `_nv044264rm`). Stock does not call them on
-    /// GM107.
+    /// The first switch after a load of training patterns (stock `_nv044393rm`, `_nv044264rm`). On GM107 only the first: a
+    /// later switch to a higher clock does not load them again (`_nv044392rm` is empty).
     fn load_patterns(&mut self) {
         let above = u64::from(self.state.last_train_khz) * 101 / 100;
-        if u64::from(self.mhz) * 1000 <= above {
+        if !self.maxwell() && u64::from(self.mhz) * 1000 <= above {
             return;
         }
         self.refuse_if(self.kind() != 2, No::TrainingKind);
@@ -1329,8 +1360,9 @@ impl Builder<'_> {
             self.training_control(value & 0x3f9f_ffff | 0x108_0000);
         }
         self.step(Step::Op20 { stop: false });
-        if self.maxwell() {
+        if self.state.display {
             self.step(Step::Op34(0xd));
+            // Stock `_nv035165rm`, for four display heads. All these chips have four.
             self.write(0x62_c000, 0x0f0f_0f00);
         } else {
             self.step(Step::Op34(0xb));

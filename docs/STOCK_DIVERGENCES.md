@@ -7295,12 +7295,13 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 
 ### SD-5505: the steps of a memory clock switch are refused where no compared script of stock shows them
 
-- **Stock:** 580.178.04 builds a PMU script for each memory clock switch. It has more parts than the 1,268 scripts that
+- **Stock:** 580.178.04 builds a PMU script for each memory clock switch. It has more parts than the 1,543 scripts that
   were compared: for example other values of some strap bytes, a vendor sequence, a registry override of the training,
-  and EDC on more types of board.
+  EDC on more types of board, and waits for the display heads that show a picture (`_nv056276rm`).
 - **nvdriver:** `memory_switch_steps` gives a reason (`SwitchRefusal`) and no step when a board, a register or the state
   needs such a part. With `UnflaggedBits` it also refuses a register that holds another value than stock writes, in a
   field that no row of the board uses. What stock does in that case is not known.
+  It does not know if a display head is active: the steps are those of stock for a card that shows no picture.
 - **Why:** a wrong step in a memory clock switch can stop the card, and these parts have no comparison with stock.
 - **Stock's likely reason:** stock supports all boards.
 - **Suspect it when:** a caller gets a `SwitchRefusal` for a switch that stock can do.

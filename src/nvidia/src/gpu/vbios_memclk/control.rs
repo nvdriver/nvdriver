@@ -299,7 +299,7 @@ static COPIED: [Copied; 38] = [
     (ALL,    Strap,  0x01, 0, 1, true,  Keep,   0x614, 8),
     (ALL,    Strap,  0x01, 1, 1, true,  Keep,   0x610, 8),
     (ALL,    Strap,  0x01, 2, 1, false, Invert, 0x808, 21),
-    (M,      Strap,  0x01, 2, 1, true,  Invert, 0x808, 29),
+    (M,      Strap,  0x01, 2, 1, false, Invert, 0x808, 29),
     (ALL,    Strap,  0x01, 3, 1, true,  Invert, 0x200, 12),
     (ALL,    Strap,  0x01, 4, 1, true,  Keep,   0x10_0770, 2),
     (ALL,    Strap,  0x01, 5, 1, true,  Invert, 0x330, 7),

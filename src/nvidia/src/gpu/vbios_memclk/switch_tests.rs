@@ -114,12 +114,13 @@ fn boards() -> Vec<Recorded> {
                     retrain_once: number() != 0,
                     slot_at_load: number(),
                     load_mhz: number(),
+                    display: number() != 0,
                     train_config_dll: 0,
                     train_config_data: 0,
                     stop_delay_us: 0,
                     fast_l2: FAST_L2,
                 };
-                let name = rest.splitn(8, ' ').last().expect(line);
+                let name = rest.splitn(9, ' ').last().expect(line);
                 let (regs, steps) = (BTreeMap::new(), Vec::new());
                 board.cases.push(Case {
                     mhz,
@@ -341,7 +342,7 @@ fn the_steps_are_those_of_stock() {
             cases += 1;
         }
     }
-    assert_eq!(cases, 2 * 14);
+    assert_eq!(cases, 2 * 17);
 }
 
 /// `run_in` checks that no register is asked twice. A register that the reader does not have, early or late in the
@@ -477,6 +478,7 @@ fn refused_word_and_register_room() {
         early_348: false,
         pulse: false,
         settle_us: 0,
+        pads_kept: 0,
         from_dram: false,
     };
     for index in 0..MAX_REGISTERS as u32 {
@@ -586,6 +588,10 @@ fn refused_reference_divider() {
         setup.target().strap[byte] |= bit;
         assert_eq!(setup.refusal(), SwitchRefusal::ReferenceDivider);
     }
+    // The present clock uses it.
+    let mut setup = down();
+    *setup.reg(0x13_2040) |= 0x1_0000;
+    assert_eq!(setup.refusal(), SwitchRefusal::ReferenceDivider);
 }
 
 #[test]
