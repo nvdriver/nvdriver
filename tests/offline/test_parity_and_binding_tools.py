@@ -117,6 +117,23 @@ class DualGpuParityTests(unittest.TestCase):
         self.assertIn("4752001a 00000000", filtered)
         self.assertIn("unbound", filtered)
 
+    def test_unload_note_of_an_earlier_run_does_not_count_when_the_log_is_out_of_order(self) -> None:
+        # CPUs stamp their lines before they store them, so the last line can have an older stamp than the one above.
+        bdf = "0000:b3:00.0"
+        before = "\n".join([
+            f"[  100.000900] nvidia_rs: {bdf} 4752001a 00000000",
+            "[  100.000850] audit: line of another CPU",
+        ])
+        since = dual_gpu_parity.last_dmesg_timestamp(before)
+        self.assertEqual(dual_gpu_parity.filter_dmesg_since(before, since, bdf), "")
+        after = f"{before}\n[  200.000000] nvidia_rs: {bdf} teardown stopped early"
+        filtered = dual_gpu_parity.filter_dmesg_since(after, since, bdf)
+        self.assertIn("teardown stopped early", filtered)
+        self.assertFalse(dual_gpu_parity.unload_confirmed(filtered, bdf, "4752001a"))
+        clean = f"{after}\n[  201.000000] nvidia_rs: {bdf} 4752001a 00000000"
+        filtered = dual_gpu_parity.filter_dmesg_since(clean, since, bdf)
+        self.assertTrue(dual_gpu_parity.unload_confirmed(filtered, bdf, "4752001a"))
+
     def test_parse_last_json_skips_trailing_braced_noise(self) -> None:
         stdout = "\n".join([
             "starting test",

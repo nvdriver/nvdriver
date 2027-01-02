@@ -236,11 +236,9 @@ DMESG_TS_RE = re.compile(r"^\[\s*([0-9]+\.[0-9]+)\]")
 
 
 def last_dmesg_timestamp(dmesg_text: str) -> float:
-    for line in reversed(dmesg_text.splitlines()):
-        m = DMESG_TS_RE.match(line)
-        if m:
-            return float(m.group(1))
-    return 0.0
+    """The newest stamp in the log. The last line can have an older one: each CPU stamps its lines before storing them."""
+    stamps = (DMESG_TS_RE.match(line) for line in dmesg_text.splitlines())
+    return max((float(m.group(1)) for m in stamps if m), default=0.0)
 
 
 def filter_dmesg_since(dmesg_text: str, since_ts: float, bdf: str) -> str:
