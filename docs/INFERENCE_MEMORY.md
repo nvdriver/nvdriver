@@ -88,7 +88,8 @@ CC=clang-18 sh tools/test_kernel_unit.sh prepare_external_replace_keeps_aligned_
 The VRAM cases check that an aligned replacement can keep a large leaf
 and that a misaligned replacement preserves the old mapping if table
 allocation fails. The DMA test rejects a gap even when the endpoints match.
-Check that each named test runs. A filter matching zero tests can exit successfully.
+The script stops if a name matches no test. `cargo test` does not: check that
+its named test runs, because a filter matching zero tests exits successfully.
 
 For an authorized [hardware comparison](GPU_BRINGUP_GUIDE.md), use the
 [matched capture protocol](PERFORMANCE_EVIDENCE.md) on the same GPU. Hold

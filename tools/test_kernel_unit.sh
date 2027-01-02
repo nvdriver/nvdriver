@@ -23,6 +23,28 @@ cc=${CC:-cc}
     -C link-arg="$out/dma.o" -C link-arg="$out/kernel-unit.o" -C link-arg=-lpthread -o "$out/kernel-tests"
 
 if [ "$#" -gt 0 ]; then
+    # The test binary runs nothing and exits 0 for a name it does not know, so every name must select a test first,
+    # under the same --exact, --ignored and --skip as the run.
+    set -f # names and options are split below, never expanded
+    opts='' prev=''
+    : >"$out/names"
+    for arg; do
+        case "$prev" in
+        --skip) opts="$opts --skip=$arg" prev=; continue ;;
+        --color|--format|--logfile|--shuffle-seed|--test-threads|-Z) prev=; continue ;;
+        esac
+        case "$arg" in
+        --exact|--ignored|--include-ignored|--skip=*) opts="$opts $arg" ;;
+        -*) ;;
+        *) printf '%s\n' "$arg" >>"$out/names" ;;
+        esac
+        prev=$arg
+    done
+    while IFS= read -r name; do
+        # shellcheck disable=SC2086 # one word per option
+        "$out/kernel-tests" --list --format terse $opts "$name" >"$out/list"
+        [ -s "$out/list" ] || { echo "error: no kernel unit test matches '$name'" >&2; exit 1; }
+    done <"$out/names"
     "$out/kernel-tests" "$@" --test-threads=1
     exit
 fi
