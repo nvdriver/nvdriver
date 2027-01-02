@@ -4202,6 +4202,32 @@ Existing entries keep their original numbers.
 
 ## RM API objects
 
+### SD-5277: GR_CTXSW_ZCULL_BIND is refused until a GP100 ZCULL ctxsw mechanism exists
+
+- **Stock:** 580.178.04 `_nv058155rm` (`0x20801208`, 24 B; its control-table flags `0x90348` carry
+  ROUTE_TO_PHYSICAL — `control_table.rs:991` — and the command forwards internally to `0x20800a04`
+  — `ctrl_ext6.rs:38`, T3_FORWARDER; branch REA record R12
+  `reports/graphics-rea/R12-cpu-local-graphics-controls.md`, where the bind itself is marked
+  "not exercised") registers the ZCULL context (`hClient@0`, `hChannel@4`,
+  `vMemPtr@8` u64, `zcullMode@0x10`: 0 GLOBAL, 1 NO_CTXSW, 2 SEPARATE_BUFFER) with the GR
+  context-switch machinery and answers OK, so the ZCULL buffer is saved and restored across a
+  channel context switch according to the mode.
+- **nvdriver:** refuses the bind: any well-formed 24-byte request answers `NOT_SUPPORTED`; a short
+  struct keeps the size convention (`INVALID_PARAM_STRUCT`). The zcullMode validation order is
+  left unmapped rather than guessed.
+- **Why:** master has no ctxsw save/restore machinery for GP100 ZCULL, and the stock bind's
+  retention/consumption/release is not REA-mapped. Answering OK without establishing the binding
+  would report a success the driver cannot deliver (CodeRabbit finding on #5277, head `833ae4e1c`);
+  documenting the gap is not the same as implementing it, so the control stays unsupported until
+  the mechanism exists and is REA-verified.
+- **Stock's likely reason:** Guess: the bind exists so ZCULL content survives context switches
+  (mode 0/2); the mechanism is not documented in the records.
+- **Suspect it when:** the eglcore GR setup path aborts on `0x20801208` with `NV_ERR_NOT_SUPPORTED`
+  (0x56) — observed in #2277 before any bind handler existed (INTEGRATION.md P0-3i, KO `0e41fb05`,
+  eglcore `a7c43f` -> `a79d28`, `glBufferData` 0x505).
+- **Code:** `src/nvidia/src/rmapi/ctrl_ext6.rs` (`gr_1208`, comment `stock divergence SD-5277`).
+- **Status:** Open.
+
 ### SD-4961: `reconstruct_split_64` saturates high-32 subtraction instead of wrapping
 - **Stock:** 580.178.04 `_semsurfGetValue` (`0x269700`) subtracts `1ULL << 32` using wrapping unsigned `NvU64` arithmetic when `(max_val & 0xffff_ffff) < lo`.
 - **nvdriver:** `reconstruct_split_64` uses `saturating_sub(0x1_0000_0000)` so a stale/uninitialized `max_val < 2^32` with `lo > max_val` saturates to `lo`.
@@ -5605,6 +5631,30 @@ Existing entries keep their original numbers.
 - **Status** Open.
 
 ## FIFO and PBDMA
+
+### SD-5277b: FIFO 0x801707 reports fixed ZCULL properties on GP100 only
+
+- **Stock:** 580.178.04 `_nv032909rm` (`0x00801707` FIFO_GET_ENGINE_CONTEXT_PROPERTIES,
+  `_nv022185rm` -> `_nv022186rm`) clears `alignment@4`/`size@8` and answers OK, filling them with
+  maxima over the GPU's engines; GRAPHICS_ZCULL (`engineId` bits 4:0 == 8) alignment is 0x1000 and
+  the ZCULL context size comes from `_nv033155rm`.
+- **nvdriver:** on GP100, `engineId` bits 4:0 == 8 reports alignment 0x1000 and size 0x4000; every
+  other GP100 engine reports 0/0 with OK; the sentinel inputs keep `INVALID_ADDRESS`/`INVALID_ARGUMENT`.
+  The control is intercepted in `Gpu::control` behind `is_gp100()`, so unverified chips (GV100,
+  Maxwell, GP102–GP108) keep the stock `NOT_SUPPORTED` instead of GP100's fixed values, and the
+  chip-blind batch dispatch does not route it at all.
+- **Why:** eglcore `a75a90` takes the size word into struct+0x30 and `a35890` returns empty when
+  it is zero, so a zero or unsupported answer made `a8ac50` return NULL and `glBufferData` fail
+  with 0x505 (KO `9f51f551`). The fixed 0x4000 and the 0/0 for other engines were hardware-verified
+  on two Tesla P100-PCIE-16GB (#2277 INTEGRATION.md P0-3f/P0-3h: "0x801707 0x56 gone (alignment
+  0x1000, size 0x4000)"). The per-engine maxima and a per-card size are not computed.
+- **Stock's likely reason:** Guess: the maxima reflect each chip's real engine context geometry; a
+  fixed answer is only safe for the verified cards and engines.
+- **Suspect it when:** a consumer reads a non-ZCULL engine's alignment/size on GP100 and expects
+  nonzero maxima, or a different P100 variant needs a ZCULL size other than 0x4000.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`Gpu::control` `is_gp100()` gate) and
+  `src/nvidia/src/rmapi/ctrl_ext5.rs` (`dev_fifo_1707`, comment `stock divergence SD-5277b`).
+- **Status:** Open.
 
 ### SD-5258: the GSP route checks the clients in FIFO_DISABLE_CHANNELS before sending it
 

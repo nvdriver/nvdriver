@@ -531,7 +531,6 @@ fn zero_and_return_and_constant_status_dispatch_table() {
                 CMD_FIFO_1116,
                 CMD_GR_1205,
                 CMD_GR_1207,
-                CMD_GR_1208,
                 CMD_GR_1209,
                 CMD_GR_1211,
                 CMD_GR_1215,

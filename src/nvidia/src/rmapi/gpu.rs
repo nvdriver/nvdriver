@@ -21956,6 +21956,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::INVALID_ARGUMENT,
             },
             ctrl_ext5::CMD_DEV_FIFO17_1713 => ctrl_ext5::fifo_caps_v2(gpu.arch()[0], params),
+            // 0x00801707 GET_ENGINE_CONTEXT_PROPERTIES: GP100 ZCULL context sizes are REA-verified
+            // on GP100/P100 only, so intercept behind `is_gp100()`; other chips fall through to the
+            // chip-blind dispatch and keep the stock NOT_SUPPORTED (SD-5277b). ctrl_ext5::dispatch
+            // deliberately does not handle this command.
+            ctrl_ext5::CMD_DEV_FIFO17_1707 if gpu.is_gp100() => ctrl_ext5::dev_fifo_1707(params),
             // 0x801308 [S] mem_mgr_ctrl.c `deviceCtrlCmdSetDefaultVidmemPhysicality`.
             CMD_FB_SET_DEFAULT_VIDMEM_PHYSICALITY => self.classes.set_device_vidmem_physicality(
                 object.client,

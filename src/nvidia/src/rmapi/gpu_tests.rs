@@ -53299,3 +53299,136 @@ fn vbios_volt_policies_control_0x2080b211_matches_stock() {
     assert_eq!(gp104.control(CMD, &mut retired), status::NOT_SUPPORTED.0);
     assert_eq!(retired, retired_before);
 }
+
+#[test]
+fn gr_1208_refuses_bind_pending_ctxsw_mechanism() {
+    // 0x20801208 GR_CTXSW_ZCULL_BIND: 24 bytes, hClient@0, hChannel@4, vMemPtr@8,
+    // zcullMode@0x10. The bind needs the GP100 ZCULL ctxsw machinery, which does
+    // not exist here, so a well-formed request is refused (stock divergence
+    // SD-5277); a short struct keeps the size convention.
+    let mut p = [0u8; 24];
+    p[..4].copy_from_slice(&0xc1d0_023eu32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xbeef_0100u32.to_le_bytes());
+    p[8..16].copy_from_slice(&0x0417_0000u64.to_le_bytes());
+    for mode in [0u32, 1, 2] {
+        p[16..20].copy_from_slice(&mode.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut p),
+            Some(status::NOT_SUPPORTED)
+        );
+    }
+    let mut short = [0u8; 20];
+    assert_eq!(
+        crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut short),
+        Some(status::INVALID_PARAM_STRUCT)
+    );
+}
+
+#[test]
+fn dev_fifo_1707_reports_graphics_zcull_context_properties() {
+    use super::{channel::NoEngine, ctrl_ext5};
+
+    // 0x801707 GET_ENGINE_CONTEXT_PROPERTIES is intercepted in `Gpu::control` behind
+    // `is_gp100()`: the GP100 ZCULL context sizes (GRAPHICS_ZCULL alignment 0x1000, size 0x4000)
+    // are REA-verified on GP100/P100 only, so unverified chips must keep the stock NOT_SUPPORTED
+    // and the chip-blind batch dispatch must not answer it (SD-5277b).
+    for (boot0, device, gp100) in [
+        (0x1300_00a1u32, 0x15f8_10de, true), // GP100 (arch 0x130, impl 0)
+        (0x1320_00a1, 0x1bb3_10de, false),   // GP102 (impl 2 != 0)
+        (0x1400_00a1, 0x1db5_10de, false),   // GV100 (arch 0x140)
+    ] {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.facts = Some(GpuFacts::new(boot0, device, 0, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, false, 1);
+        let owner = root(&mut node, &who);
+        let (rc, device_handle) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+        assert_eq!(rc, 0);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        // Prefill the output words with a nonzero sentinel: a handled reply must clear them.
+        let mut params = [0xa5u8; 12];
+        params[..4].copy_from_slice(&8u32.to_le_bytes()); // engineId = GRAPHICS_ZCULL (8)
+        let rc = capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            [owner, device_handle],
+            ctrl_ext5::CMD_DEV_FIFO17_1707,
+            &mut params,
+            &mut [],
+        );
+        if gp100 {
+            assert_eq!(rc, 0, "boot0 {boot0:#010x}");
+            assert_eq!(u32::from_le_bytes(params[4..8].try_into().unwrap()), 0x1000);
+            assert_eq!(
+                u32::from_le_bytes(params[8..12].try_into().unwrap()),
+                0x4000
+            );
+        } else {
+            assert_eq!(rc, status::NOT_SUPPORTED.0, "boot0 {boot0:#010x}");
+        }
+    }
+
+    // engineId is masked to the low 5 bits: 0x28 & 0x1f == 8 == GRAPHICS_ZCULL on GP100.
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0, 0xa1));
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device_handle) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut params = [0xa5u8; 12];
+    params[..4].copy_from_slice(&0x28u32.to_le_bytes());
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            [owner, device_handle],
+            ctrl_ext5::CMD_DEV_FIFO17_1707,
+            &mut params,
+            &mut [],
+        ),
+        0
+    );
+    assert_eq!(u32::from_le_bytes(params[4..8].try_into().unwrap()), 0x1000);
+    assert_eq!(
+        u32::from_le_bytes(params[8..12].try_into().unwrap()),
+        0x4000
+    );
+
+    // The handler's sentinel errors and the 0/0 reply for other engines, checked directly (the
+    // GP100 gate above routes here); the prefilled sentinel outputs must be cleared.
+    assert_eq!(
+        ctrl_ext5::dev_fifo_1707(&mut [0u8; 11]),
+        status::INVALID_PARAM_STRUCT
+    );
+    let mut z = [0u8; 12];
+    assert_eq!(ctrl_ext5::dev_fifo_1707(&mut z), status::INVALID_ADDRESS);
+    let mut f = [0u8; 12];
+    f[..4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    assert_eq!(ctrl_ext5::dev_fifo_1707(&mut f), status::INVALID_ARGUMENT);
+    let mut e = [0xa5u8; 12];
+    e[..4].copy_from_slice(&4u32.to_le_bytes()); // non-ZCULL engine
+    assert_eq!(ctrl_ext5::dev_fifo_1707(&mut e), status::OK);
+    assert_eq!(&e[4..12], &[0u8; 8]);
+
+    // The chip-blind batch dispatch must not answer it.
+    assert_eq!(
+        ctrl_ext5::dispatch(ctrl_ext5::CMD_DEV_FIFO17_1707, &mut [0u8; 12]),
+        None
+    );
+}
