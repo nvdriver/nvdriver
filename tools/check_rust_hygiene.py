@@ -61,7 +61,7 @@ _DIVERGENCE_RE = re.compile(rf"(?://|/\*)\s*{_DIVERGENCE_CORE}", re.IGNORECASE)
 _SAFETY_LINE_RE = re.compile(r"//\s*SAFETY:\s*\S+")
 _SAFETY_BLOCK_RE = re.compile(r"/\*\s*(?:\*\s*)?SAFETY:\s*(.*?)\*/", re.DOTALL)
 _UNSAFE_BLOCK_RE = re.compile(r"(?<!r#)\bunsafe\s*\{")
-_UNSAFE_EXTERN_RE = re.compile(r'(?<!r#)\bunsafe\s+extern\s+"[^"]*"\s*\{')
+_UNSAFE_EXTERN_RE = re.compile(r'(?<!r#)\bunsafe\s+extern\s+(?P<abi>"[^"]*")\s*\{')
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _GUARDED_STR_MATCH_START_RE = re.compile(r'"#*\s*\bif\b')
 
@@ -398,12 +398,43 @@ def _is_mod_open_before_brace(prod: str, brace_idx: int) -> bool:
     return _ends_with_rust_keyword(prod, q + 1, "mod")
 
 
+_RUST_SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
+
+
+def _rust_str_value(lit: str) -> str:
+    """Decode the escapes of a plain (non-raw) Rust string literal `"..."`."""
+    body = lit[1:-1]
+    out: list[str] = []
+    i = 0
+    while i < len(body):
+        if body[i] != "\\" or i + 1 >= len(body):
+            out.append(body[i])
+            i += 1
+            continue
+        nxt = body[i + 1]
+        if nxt == "x":
+            out.append(chr(int(body[i + 2 : i + 4], 16)))
+            i += 4
+        elif nxt == "u" and body[i + 2 : i + 3] == "{":
+            end = body.index("}", i)
+            out.append(chr(int(body[i + 3 : end].replace("_", ""), 16)))
+            i = end + 1
+        elif nxt in "\r\n":
+            i += 2
+            while i < len(body) and body[i] in " \t\r\n":
+                i += 1
+        else:
+            out.append(_RUST_SIMPLE_ESCAPES.get(nxt, nxt))
+            i += 2
+    return "".join(out)
+
+
 def _collect_extern_c_by_module(src: str, prod: str) -> dict[int, list[int]]:
     """Group `unsafe extern "C" {` line numbers by enclosing Rust module ID."""
     matches = [
         (m.start(), _line_of(prod, m.start()))
         for m in _UNSAFE_EXTERN_RE.finditer(prod)
-        if '"C"' in src[m.start() : m.end()]
+        if _rust_str_value(src[m.start("abi") : m.end("abi")]) == "C"
     ]
     if not matches:
         return {}
