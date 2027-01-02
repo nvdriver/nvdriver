@@ -47,17 +47,41 @@ pub const fn resume_words(control: u32) -> [u32; 2] {
     [idle, idle | RUN_TRIGGER]
 }
 
-/// The word for [`resume_words`] when a halt was left behind, from what an SM reports while no one uses the
+/// The word for [`resume_words`] when a halt was left behind, from what the SMs report while no one uses the
 /// GPU. A set stop trigger is of [`stop_word`], which also turned debugger mode on. Without it, an SM that is
-/// still locked down waits for the run trigger. `None` when the SM is not halted.
-pub const fn left_halted(control: u32, status: u32) -> Option<u32> {
+/// still locked down (`locked`) waits for the run trigger. `None` when no SM is halted.
+pub const fn left_halted(control: u32, locked: bool) -> Option<u32> {
     if is_stopped(control) {
         Some(control & !(STOP_TRIGGER | DEBUGGER_MODE_ON))
-    } else if status & LOCKED_DOWN != 0 {
+    } else if locked {
         Some(control)
     } else {
         None
     }
+}
+
+/// Whether an SM is locked down. SM0 alone does not tell: with an MMU fault pending it never halts, while the
+/// others may have. `None` when SM0's word could not be read. Of the other SMs, the walk ends at the first
+/// word that could not be read, and what was seen up to there counts.
+pub fn any_sm_locked(mut read: impl FnMut(u32) -> Option<u32>) -> Option<bool> {
+    let mut read = |reg| read(reg).filter(|&word| !is_pri_fault_word(word));
+    if read(SM0_DBGR_STATUS0)? & LOCKED_DOWN != 0 {
+        return Some(true);
+    }
+    let mut walk = || {
+        for gpc in 0..read(FECS_FS)? & 0x1f {
+            for tpc in 0..read(GPC0_FS_GPC + gpc * GPC_STRIDE)? & 0x1f {
+                for sm in 0..SMS_PER_TPC {
+                    let at = gpc * GPC_STRIDE + tpc * TPC_STRIDE + sm * SM_STRIDE;
+                    if read(SM0_DBGR_STATUS0 + at)? & LOCKED_DOWN != 0 {
+                        return Some(());
+                    }
+                }
+            }
+        }
+        None
+    };
+    Some(walk().is_some())
 }
 
 /// Whether an SM has not halted yet. `None` when a word could not be read or the GPU names no SM.

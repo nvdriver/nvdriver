@@ -41,6 +41,39 @@ fn sms_have_halted_only_when_each_reports_locked_down() {
 }
 
 #[test]
+fn one_sm_that_is_locked_down_is_found_wherever_it_is() {
+    let mut regs = halted();
+    for (&reg, word) in regs.iter_mut() {
+        if reg != FECS_FS && reg & 0x7fff != GPC0_FS_GPC & 0x7fff {
+            *word = 0x1;
+        }
+    }
+    assert_eq!(any_sm_locked(|reg| regs.get(&reg).copied()), Some(false));
+    for at in [0, 0x80, 0x8000, 0x8080, 0x8800, 0x8880] {
+        let mut one_locked = regs.clone();
+        one_locked.insert(SM0_DBGR_STATUS0 + at, 0x11);
+        assert_eq!(
+            any_sm_locked(|reg| one_locked.get(&reg).copied()),
+            Some(true),
+            "{at:#x}"
+        );
+    }
+    // SM0 must be readable; a word of another SM that is not ends the walk.
+    for unknown in [None, Some(0xbadf_1100), Some(u32::MAX)] {
+        for (at, expected) in [(0, None), (0x80, Some(false))] {
+            let read = |reg| {
+                if reg == SM0_DBGR_STATUS0 + at {
+                    unknown
+                } else {
+                    regs.get(&reg).copied()
+                }
+            };
+            assert_eq!(any_sm_locked(read), expected, "{at:#x}");
+        }
+    }
+}
+
+#[test]
 fn a_gpu_that_names_no_sm_is_unknown_not_halted() {
     assert_eq!(sm_running(|_| Some(0)), None);
 }

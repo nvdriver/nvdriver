@@ -10788,8 +10788,8 @@ gr0_halt_handed_off: None,
     }
 
     /// Ends a halt that the last runtime of this GPU left behind, at the start of a new one. Only the hardware
-    /// tells: this slot may have served another GPU before. Returns false when the SMs can't be read, or a
-    /// write to end the halt failed.
+    /// tells: this slot may have served another GPU before. Returns false when SM0 can't be read, or a write to
+    /// end the halt failed.
     #[must_use]
     fn gv100_end_left_halt(&mut self) -> bool {
         use nv_rs_core::gpu::gv100_gr_halt as halt;
@@ -10800,9 +10800,9 @@ gr0_halt_handed_off: None,
         }
         let ended = match (
             self.read_pri_register(halt::SM0_DBGR_CONTROL0),
-            self.read_pri_register(halt::SM0_DBGR_STATUS0),
+            halt::any_sm_locked(|reg| self.read_pri_register(reg)),
         ) {
-            (Some(control), Some(status)) => self.gv100_resume_sms(halt::left_halted(control, status)),
+            (Some(control), Some(locked)) => self.gv100_resume_sms(halt::left_halted(control, locked)),
             _ => false,
         };
         // The record is for a runtime that schedules, and without this there is none.
@@ -41849,22 +41849,30 @@ mod tests {
         let _lock = crate::rmapi_node::lock_test_engine_pool();
         let bcast = u64::from(halt::SMS_DBGR_CONTROL0);
         let unread = 0xbadf_1201;
-        // `DBGR_CONTROL0`, `DBGR_STATUS0`, whether writes fail, whether a halt is ended, the result
-        for (control, sm_status, writes_fail, ended, result) in [
-            (0x1c00, 0x01, false, false, Ok(())),
-            (0x1c00, 0x01, true, false, Ok(())),
-            (0x8000_1c01, 0x11, false, true, Ok(())),
-            (0x1c00, 0x11, false, true, Ok(())),
-            (0x8000_1c01, 0x11, true, false, Err(-5)),
-            (unread, 0x11, false, false, Err(-5)),
-            (0x1c00, unread, false, false, Err(-5)),
+        // `DBGR_CONTROL0`, `DBGR_STATUS0` of SM0 and SM1, whether writes fail, whether a halt is ended, the result
+        for (control, sm_status, sm1_status, writes_fail, ended, result) in [
+            (0x1c00, 0x01, 0x01, false, false, Ok(())),
+            (0x1c00, 0x01, 0x01, true, false, Ok(())),
+            (0x8000_1c01, 0x11, 0x11, false, true, Ok(())),
+            (0x1c00, 0x11, 0x11, false, true, Ok(())),
+            (0x1c00, 0x01, 0x11, false, true, Ok(())),
+            (0x1c00, 0x01, 0x11, true, false, Err(-5)),
+            (0x1c00, 0x01, unread, false, false, Ok(())),
+            (0x8000_1c01, 0x11, 0x11, true, false, Err(-5)),
+            (unread, 0x11, 0x11, false, false, Err(-5)),
+            (0x1c00, unread, 0x11, false, false, Err(-5)),
         ] {
-            let case = format!("{control:x} {sm_status:x} {writes_fail}");
+            let case = format!("{control:x} {sm_status:x} {sm1_status:x} {writes_fail}");
             let mock = MockPraminGuard::install();
             mock.with(|m| {
                 m.fecs_golden_ok = true;
                 m.plain_regs.insert(u64::from(halt::SM0_DBGR_CONTROL0), control);
-                m.plain_regs.insert(u64::from(halt::SM0_DBGR_STATUS0), sm_status);
+                m.plain_regs.extend([
+                    (u64::from(halt::FECS_FS), 1),
+                    (u64::from(halt::GPC0_FS_GPC), 1),
+                    (u64::from(halt::SM0_DBGR_STATUS0), sm_status),
+                    (u64::from(halt::SM0_DBGR_STATUS0) + 0x80, sm1_status),
+                ]);
                 if writes_fail {
                     m.fail_reg_writes.push(bcast);
                 }
