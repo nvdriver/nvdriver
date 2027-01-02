@@ -90,8 +90,9 @@ impl From<NvStatus> for Error {
 ///
 /// A request holds the word this driver last read back from it, or the word of a write that went
 /// out and has not been read back: that write may have landed or not. Any other word is somebody
-/// else's, and no write goes on top of it. A move that meets one gives the request up: what this
-/// driver had there is gone, and the request is its own again only once it holds the VBIOS's word.
+/// else's, and no write goes on top of it. A move, or the readback of a write, that meets one gives
+/// the request up: what this driver had there is gone, and the request is its own again only once
+/// it holds the VBIOS's word.
 #[derive(Debug, PartialEq, Eq)]
 struct Ownership {
     /// The requests as the VBIOS left them.
@@ -147,11 +148,16 @@ impl Ownership {
     }
 
     /// Reads back the write of `word` to request `index`. The read comes after the write on the bus,
-    /// so it finds what the request holds: `word`, or the word before when the write was dropped.
+    /// so it finds what the request holds: `word`, the word before when the write was dropped, or a
+    /// word of somebody else who wrote over it. That last one gives the request up, as a move that
+    /// meets it does: neither word of this driver is in the request any more.
     fn confirm<I: RegisterIo>(&mut self, io: &mut I, index: usize, word: u32) -> Result<(), Error> {
         let request = CLOCKS[index].request;
         let kept = io.read32(request)?;
-        self.found(index, kept)?;
+        if let Err(error) = self.found(index, kept) {
+            self.give_up(index);
+            return Err(error);
+        }
         if kept != word {
             // The write was dropped.
             return Err(Error::Request(request, kept));
@@ -467,6 +473,9 @@ mod tests {
         write_fault: Option<(u32, u16)>,
         /// The write of this multiplier to this register lands, and the next read of it fails.
         break_after_write: Option<(u32, u16)>,
+        /// The write of this multiplier to this register lands, and then something else writes this
+        /// word over it before the readback.
+        overwritten: Option<(u32, u16, u32)>,
         /// This register's next read fails.
         unread: Option<u32>,
         /// Every read of this register fails.
@@ -484,6 +493,7 @@ mod tests {
                 write_err: None,
                 write_fault: None,
                 break_after_write: None,
+                overwritten: None,
                 unread: None,
                 unreadable: None,
             }
@@ -521,6 +531,12 @@ mod tests {
             }
             if self.stuck != Some(offset) {
                 self.words.insert(offset, value);
+            }
+            if let Some((register, multiplier, word)) = self.overwritten {
+                if (register, multiplier) == (offset, ndiv(value)) {
+                    self.overwritten = None;
+                    self.words.insert(offset, word);
+                }
             }
             if self.break_after_write == Some((offset, ndiv(value))) {
                 self.break_after_write = None;
@@ -1312,6 +1328,34 @@ mod tests {
         card.write_fault = None;
         clocks.settle(&mut card, Some(40), nap).unwrap();
         assert_eq!(card.multipliers(), [80, 77, 79, 72]);
+    }
+
+    #[test]
+    fn a_write_that_reads_back_a_foreign_word_gives_the_request_up() {
+        // #5140 review (CodeRabbit): the hot step down writes 76 to the core request, and something
+        // else writes NDIV 100 over it before the readback. Neither 80 nor 76 is this driver's any
+        // more: when the other writer then leaves 76 there, no settle() or stop() takes it for the
+        // word of the step and moves on from it. Only the VBIOS's word gives the request back.
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        let stranger = clocks.word(0, 100);
+        card.overwritten = Some((CLOCKS[0].request, 76, stranger));
+        let error = Error::Request(CLOCKS[0].request, stranger);
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Err(error));
+        let step = clocks.word(0, 76);
+        card.words.insert(CLOCKS[0].request, step);
+        card.writes.clear();
+        let error = Error::Request(CLOCKS[0].request, step);
+        for celsius in [Some(HOT_C), None, Some(40)] {
+            assert_eq!(clocks.settle(&mut card, celsius, nap), Err(error));
+        }
+        assert_eq!(clocks.stop(&mut card, nap), Err(error));
+        assert!(card.writes.is_empty());
+        // The core request holds its VBIOS word again: the others go back with it.
+        card.words.insert(CLOCKS[0].request, VBIOS[0]);
+        clocks.settle(&mut card, Some(HOT_C), nap).unwrap();
+        assert_eq!((clocks.ndiv(), card.multipliers()), (32, [32, 60, 60, 65]));
     }
 
     #[test]
