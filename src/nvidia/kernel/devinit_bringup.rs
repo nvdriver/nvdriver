@@ -1181,7 +1181,7 @@ fn capture_gp104_prom(guard: &mut LockedGpuRegisters) -> Result<CapturedRom, i32
         // Confirm BAR0/PRI health on fixed `PMC_BOOT_0` after the 256 KiB PROM copy
         // without falsely rejecting binary ROM payload words matching `0xbad*`/`u32::MAX`.
         let boot0 = guard.read(0x0)?;
-        if boot0 == u32::MAX || boot0 >> 20 == 0xbad {
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(boot0) {
             return Err(-5);
         }
     }
@@ -1232,7 +1232,7 @@ fn gp104_cold_post(
     let pci = guard.pci_token();
     // The Pascal startup path has already enabled bus mastering.
     let command = guard.read(PCI_COMMAND)?;
-    if command == u32::MAX || command >> 20 == 0xbad || command & 4 == 0 {
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(command) || command & 4 == 0 {
         return Err(-5);
     }
     let pack = firmware.pack().map_err(|_| -22)?;
@@ -2090,7 +2090,7 @@ pub(crate) fn gp104_runtime_vram(
     if matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle) && device == GTX_1070 {
         // A firmware-initialized 1070 can already report usable memory.
         let raw = guard.read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE)?;
-        if raw == u32::MAX || raw >> 20 == 0xbad {
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(raw) {
             return Err(-5);
         }
         if let Some(bytes) = nv_rs_core::mmu::vram::read_vram_bytes_for_family(
