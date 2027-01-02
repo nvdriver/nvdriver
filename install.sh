@@ -249,7 +249,7 @@ make modules
 KO_FILES=(kernel-open/nvidia_rs.ko kernel-open/nvidia_rs_dma_retention.ko)
 HAS_MODESET_KO=0
 HAS_DRM_KO=0
-for opt_ko in kernel-open/nvidia_rs_modeset.ko kernel-open/nvidia_rs_drm.ko kernel-open/nvidia_rs_peermem.ko; do
+for opt_ko in kernel-open/nvidia_rs_modeset.ko kernel-open/nvidia_rs_drm.ko kernel-open/nvidia_rs_kepler_drm.ko kernel-open/nvidia_rs_peermem.ko; do
   if [ -f "$opt_ko" ]; then
     KO_FILES+=("$opt_ko")
   fi
