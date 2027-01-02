@@ -67,27 +67,47 @@ fn min_rail(a: LogicRail, b: LogicRail) -> LogicRail {
     }
 }
 
-/// Operating-point cache tracking both a conservative upper bound (`upper_bound`, used so
-/// fail-closed recovery never understates clocks or voltage after a partial failure) and a
-/// confirmed lower bound on the live logic rail (`confirmed_min_rail`, used to verify that
-/// hardware voltage is already high enough before attempting clocks-first fallback).
+fn min_point(a: OperatingPoint, b: OperatingPoint) -> OperatingPoint {
+    OperatingPoint {
+        clocks: FllClocks {
+            gpc_khz: a.clocks.gpc_khz.min(b.clocks.gpc_khz),
+            xbar_khz: a.clocks.xbar_khz.min(b.clocks.xbar_khz),
+            sys_khz: a.clocks.sys_khz.min(b.clocks.sys_khz),
+        },
+        rail: min_rail(a.rail, b.rail),
+    }
+}
+
+const ZERO_POINT: OperatingPoint = OperatingPoint {
+    clocks: FllClocks {
+        gpc_khz: 0,
+        xbar_khz: 0,
+        sys_khz: 0,
+    },
+    rail: LogicRail {
+        target_uv: 0,
+        minimum_uv: 0,
+    },
+};
+
+/// Operating-point cache tracking a conservative interval `[lower_bound, upper_bound]` plus
+/// exact confirmation status (`confirmed`):
+/// - `upper_bound` never understates clocks or voltage after a partial failure.
+/// - `lower_bound` never overstates live clocks or voltage, so clocks-first recovery runs only
+///   when live clocks are guaranteed `>= rated.clocks` (never raising clocks during a fault)
+///   and live rail voltage is guaranteed `>= rated.rail` (never undervolting rated clocks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrackedOperatingPoint {
     pub upper_bound: OperatingPoint,
-    pub confirmed_min_rail: LogicRail,
+    pub lower_bound: OperatingPoint,
     pub confirmed: bool,
 }
-
-const UNVERIFIED_MIN_RAIL: LogicRail = LogicRail {
-    target_uv: 0,
-    minimum_uv: 0,
-};
 
 impl TrackedOperatingPoint {
     pub const fn confirmed(point: OperatingPoint) -> Self {
         Self {
             upper_bound: point,
-            confirmed_min_rail: point.rail,
+            lower_bound: point,
             confirmed: true,
         }
     }
@@ -98,18 +118,24 @@ impl TrackedOperatingPoint {
 
     pub fn record_partial_transition(&mut self, target: OperatingPoint) {
         self.upper_bound = unverified_point(self.upper_bound, target);
-        self.confirmed_min_rail = min_rail(self.confirmed_min_rail, target.rail);
+        self.lower_bound = min_point(self.lower_bound, target);
         self.confirmed = false;
     }
 
-    pub fn invalidate_confirmed_rail(&mut self) {
-        self.confirmed_min_rail = UNVERIFIED_MIN_RAIL;
+    pub fn invalidate_confirmed_bounds(&mut self) {
+        self.lower_bound = ZERO_POINT;
         self.confirmed = false;
     }
 
     pub const fn confirmed_rail_supports(&self, required: LogicRail) -> bool {
-        self.confirmed_min_rail.target_uv >= required.target_uv
-            && self.confirmed_min_rail.minimum_uv >= required.minimum_uv
+        self.lower_bound.rail.target_uv >= required.target_uv
+            && self.lower_bound.rail.minimum_uv >= required.minimum_uv
+    }
+
+    pub const fn confirmed_clocks_at_or_above(&self, required: FllClocks) -> bool {
+        self.lower_bound.clocks.gpc_khz >= required.gpc_khz
+            && self.lower_bound.clocks.xbar_khz >= required.xbar_khz
+            && self.lower_bound.clocks.sys_khz >= required.sys_khz
     }
 }
 
@@ -154,7 +180,7 @@ where
 /// 3. Last resort: `restore_baseline` (safe P8 idle clocks/voltage, plus MCLK P8 if active),
 ///    returning the confirmed baseline [`OperatingPoint`] so `current` stays accurate.
 ///
-/// Both clocks-first recovery paths (stages 1 and 2) require `current.confirmed_min_rail`
+/// Both clocks-first recovery paths (stages 1 and 2) require `current.lower_bound.rail`
 /// to meet or exceed `rated.rail`, so rated clocks are never programmed at an unverified or
 /// undervolted rail. When the rail lower bound is insufficient, recovery escalates straight
 /// to stage 3 (`restore_baseline`). If `restore_baseline` fails, `confirmed_min_rail` is
@@ -193,11 +219,10 @@ where
         };
     }
 
-    let clocks_at_or_above_rated = current.upper_bound.clocks.gpc_khz >= rated.clocks.gpc_khz
-        && current.upper_bound.clocks.xbar_khz >= rated.clocks.xbar_khz
-        && current.upper_bound.clocks.sys_khz >= rated.clocks.sys_khz;
     let mut clocks_lowered = false;
-    let first_err = if clocks_at_or_above_rated && current.confirmed_rail_supports(rated.rail) {
+    let first_err = if current.confirmed_clocks_at_or_above(rated.clocks)
+        && current.confirmed_rail_supports(rated.rail)
+    {
         let err = match transition(ctx, rated) {
             Ok(()) => {
                 *current = TrackedOperatingPoint::confirmed(rated);
@@ -214,20 +239,23 @@ where
                 clocks_lowered: false,
             };
         }
-        if current.confirmed_rail_supports(rated.rail) {
+        if current.confirmed_clocks_at_or_above(rated.clocks)
+            && current.confirmed_rail_supports(rated.rail)
+        {
             let clocks_at_cur_rail = OperatingPoint {
                 clocks: rated.clocks,
                 rail: current.upper_bound.rail,
             };
             if set_fll_at_current_rail(ctx, clocks_at_cur_rail).is_ok() {
                 current.upper_bound.clocks = rated.clocks;
+                current.lower_bound.clocks = rated.clocks;
                 clocks_lowered = true;
                 if !is_transport_failed(ctx) {
                     if set_rated_voltage(ctx, rated.rail).is_ok() {
                         *current = TrackedOperatingPoint::confirmed(rated);
                         return FailClosedOutcome::SteppedToRatedTwoPhase(err);
                     }
-                    current.confirmed_min_rail = min_rail(current.confirmed_min_rail, rated.rail);
+                    current.lower_bound.rail = min_rail(current.lower_bound.rail, rated.rail);
                 }
             }
         }
@@ -243,7 +271,7 @@ where
                 return FailClosedOutcome::RestoredToBaseline(first_err);
             }
             Err(_) => {
-                current.invalidate_confirmed_rail();
+                current.invalidate_confirmed_bounds();
             }
         }
     }
@@ -492,11 +520,6 @@ impl Boost3Ladder {
             let max_khz = u32::from(bounds.max_mhz).saturating_mul(1000);
             khz >= min_khz && khz <= max_khz
         };
-        if !in_domain_bounds(rated_peak.clocks.xbar_khz, xbar_bounds)
-            || !in_domain_bounds(rated_peak.clocks.sys_khz, sys_bounds)
-        {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
         let floor_gpc_mhz = gpc_bounds
             .nominal_mhz
             .max(gpc_bounds.min_mhz)
@@ -505,6 +528,15 @@ impl Boost3Ladder {
             .max_mhz
             .saturating_add(delta_mhz)
             .min(max_boost_gpc2_mhz);
+        let min_gpc_khz = u32::from(gpc_bounds.min_mhz).saturating_mul(1000);
+        let max_gpc_khz = u32::from(max_gpc_mhz).saturating_mul(1000);
+        if rated_peak.clocks.gpc_khz < min_gpc_khz
+            || rated_peak.clocks.gpc_khz > max_gpc_khz
+            || !in_domain_bounds(rated_peak.clocks.xbar_khz, xbar_bounds)
+            || !in_domain_bounds(rated_peak.clocks.sys_khz, sys_bounds)
+        {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         let max_uv = vrel_uv.min(MAX_BOOST3_VOLTAGE_UV);
         let min_uv = rated_peak.rail.minimum_uv;
         let sub_rated_cap = MAX_LADDER_POINTS / 2;
@@ -1009,6 +1041,30 @@ mod tests {
         );
         assert!(ladder.is_empty());
 
+        // Rated anchor with GPC below P0 min (278 MHz) or above effective P0 max (3822 + 0 MHz)
+        // fails closed and empties any previously populated ladder.
+        let _ = ladder
+            .populate_from_curve(&rom, &fll_group, &status, rated, 0, 1_068_750)
+            .unwrap();
+        let mut low_gpc = rated;
+        low_gpc.clocks.gpc_khz = 1;
+        assert_eq!(
+            ladder.populate_from_curve(&rom, &fll_group, &status, low_gpc, 0, 1_068_750),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
+
+        let _ = ladder
+            .populate_from_curve(&rom, &fll_group, &status, rated, 0, 1_068_750)
+            .unwrap();
+        let mut high_gpc = rated;
+        high_gpc.clocks.gpc_khz = 3_900_000; // > 3822 MHz when factory_delta_khz == 0
+        assert_eq!(
+            ladder.populate_from_curve(&rom, &fll_group, &status, high_gpc, 0, 1_068_750),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
+
         // Rated anchor above MAX_BOOST3_VOLTAGE_UV fails closed and empties ladder.
         let over_volt_rated = test_point(2_600_000, MAX_BOOST3_VOLTAGE_UV + 6_250);
         assert_eq!(
@@ -1335,6 +1391,43 @@ mod tests {
         assert_eq!(sc_cur, TrackedOperatingPoint::confirmed(baseline));
         assert_eq!(sc_log, std::vec!["baseline"]);
 
+        // Same-rail sub-rated -> failed boost (2800 MHz @ 843.75 mV -> failed boost to 3746 MHz @
+        // 1050 mV): `lower_bound.rail` satisfies rated (843.75 mV) and `upper_bound.clocks` > rated,
+        // but `lower_bound.clocks` is 2800 MHz (< rated 3164 MHz). Recovery must NOT call
+        // `transition(ctx, rated)` (which could raise clocks from 2800 to 3164 MHz during a fault);
+        // it must escalate straight to `restore_baseline`.
+        let sub_same_rail = test_point(2_800_000, rated.rail.target_uv);
+        let mut sr_cur = TrackedOperatingPoint::confirmed(sub_same_rail);
+        assert_eq!(
+            track_transition(&mut (), &mut sr_cur, boosted, |_, _, _| Err(
+                NvStatus::NOT_SUPPORTED
+            )),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(sr_cur.upper_bound.clocks.gpc_khz, 3_746_000);
+        assert_eq!(sr_cur.lower_bound.clocks.gpc_khz, 2_800_000);
+        assert!(sr_cur.confirmed_rail_supports(rated.rail));
+        let mut sr_log = std::vec::Vec::new();
+        let sr_out = execute_fail_closed_step_down(
+            &mut sr_log,
+            &mut sr_cur,
+            rated,
+            |_| false,
+            |_, _| unreachable!("must not risk raising clocks from 2800 to 3164 MHz during fault"),
+            |_, _| unreachable!("must not risk raising clocks in two-phase fallback during fault"),
+            |_, _| unreachable!(),
+            |log| {
+                log.push("baseline");
+                Ok(baseline)
+            },
+        );
+        assert_eq!(
+            sr_out,
+            FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
+        );
+        assert_eq!(sr_cur, TrackedOperatingPoint::confirmed(baseline));
+        assert_eq!(sr_log, std::vec!["baseline"]);
+
         // `track_transition` preserves higher clocks/rail in `upper_bound` while keeping
         // `confirmed_min_rail` at the lower rail so step-down runs safely.
         let mut cur = TrackedOperatingPoint::confirmed(rated);
@@ -1345,7 +1438,7 @@ mod tests {
             Err(NvStatus::NOT_SUPPORTED)
         );
         assert_eq!(cur.upper_bound, unverified_point(rated, boosted));
-        assert_eq!(cur.confirmed_min_rail, rated.rail);
+        assert_eq!(cur.lower_bound.rail, rated.rail);
         assert!(above_rated(cur.upper_bound, rated));
 
         // Chained failure from sub-rated (800 mV) -> failed boost (1050 mV): `upper_bound` is
@@ -1362,7 +1455,7 @@ mod tests {
         );
         assert!(!chained.is_confirmed());
         assert_eq!(chained.upper_bound.rail.target_uv, 1_050_000);
-        assert_eq!(chained.confirmed_min_rail.target_uv, 800_000);
+        assert_eq!(chained.lower_bound.rail.target_uv, 800_000);
         // Any subsequent normal `track_transition` (intermediate target or retry of the same
         // upper bound) must fail closed without calling `apply` until recovery re-confirms state.
         let mid_point = test_point(3_400_000, 950_000);
@@ -1539,7 +1632,7 @@ mod tests {
             }
         );
         assert_eq!(cur.upper_bound.clocks.gpc_khz, 3_300_000);
-        assert_eq!(cur.confirmed_min_rail, UNVERIFIED_MIN_RAIL);
+        assert_eq!(cur.lower_bound.rail, ZERO_POINT.rail);
         assert_eq!(log, std::vec!["baseline"]);
 
         // 3d. Failed baseline restoration from boosted state invalidates `confirmed_min_rail`,
@@ -1562,7 +1655,7 @@ mod tests {
                 clocks_lowered: false,
             }
         );
-        assert_eq!(cur.confirmed_min_rail, UNVERIFIED_MIN_RAIL);
+        assert_eq!(cur.lower_bound.rail, ZERO_POINT.rail);
         assert!(above_rated(cur.upper_bound, rated));
         let mut log2 = std::vec::Vec::new();
         let out2 = execute_fail_closed_step_down(
@@ -1611,7 +1704,7 @@ mod tests {
         );
         assert_eq!(sv.upper_bound, rated);
         assert!(!sv.is_confirmed());
-        assert_eq!(sv.confirmed_min_rail, UNVERIFIED_MIN_RAIL);
+        assert_eq!(sv.lower_bound.rail, ZERO_POINT.rail);
         let mut sv_log = std::vec::Vec::new();
         let sv_out2 = execute_fail_closed_step_down(
             &mut sv_log,

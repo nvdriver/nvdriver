@@ -7754,12 +7754,30 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/vfe_eval.rs` (`evaluate`, `boot_uv`; comment `Stock divergence SD-5563`).
 - **Status:** open.
 
+### SD-5581: one number of the added notebook equation is 0, and a listed board without the equations is refused
+
+- **Stock:** `_nv051029rm` of 580.178.04 adds equation `0x94` on six notebook boards (GTX 1070 and 1080 class). It makes the
+  equation in memory on the stack and writes its limits, `c0` and `c1`, but never `c2`. The PMU gets what that memory held
+  before. `_nv051029rm` and `_nv051030rm` stop at an equation that is missing and leave the changes that they made before it.
+- **nvdriver:** `c2` is 0. This is our choice, not a number of stock. The voltage is then 377.5 mV less 0.18125 mV for each
+  unit of the speed fuse. A board of the lists that lacks one of the equations has no V/F tables (`NOT_SUPPORTED`).
+  A listed notebook board whose VBIOS table ends before row `0x94` is refused too; stock can add the equation after the
+  end of the table.
+- **Why:** there is no number of stock to copy, and with 0 the other two numbers give a line that stays useful between its
+  limits (12.5 and 68.75 mV). Half of the changes would give wrong voltages. All 29 known VBIOS images of these boards have
+  all the equations.
+- **Stock's likely reason:** Guess: the memory is usually 0, so nobody saw it.
+- **Suspect it when:** the voltage of a notebook GTX 1070 or 1080 is different from the one with stock at the same clock.
+- **Code:** `src/nvidia/src/gpu/gp107_vfe_boards.rs` (`BoardEquations::of`, `BoardEquations::apply`; comments
+  `Stock divergence SD-5581`).
+- **Status:** open.
+
 ### SD-5588: Host-side GP10x Boost 3.0 VF ladder and escalating fail-closed step-down
 
-- **Stock:** 580.178.04 builds and traverses the Boost 3.0 V/F operating-point ladder inside the LS PMU falcon without a host-side transition tracker or three-stage recovery ladder.
-- **nvdriver:** `gp10x_boost3_ladder` constructs a strictly frequency-increasing, monotonically voltage-ordered `Boost3Ladder` on the host from the VBIOS clock/program tables and PMU-evaluated VF curve (`gp107_clock_*`), paired with `TrackedOperatingPoint` (`upper_bound`, `confirmed_min_rail`, `confirmed`) and `execute_fail_closed_step_down` (direct step to rated -> two-phase clocks-then-rail fallback -> baseline P8 restore) under `SD-3973`. Clocks-first recovery stages run only when hardware clocks are at or above rated and `confirmed_min_rail` guarantees sufficient voltage; otherwise recovery escalates straight to baseline P8.
+- **Stock:** In the GP102 (`10de:1b06`, 580.178.04) mmiotrace (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt`, L754551-L761790, L800878, L808915-L809692; summarized in `SD-3973`), host RM uploads the VBIOS clock/VF/PMGR tables and loads the FLL LUT (`CLK_LOAD`), while runtime Boost 3.0 frequency stepping and power/thermal capping are executed inside the LS PMU falcon without a host-side 80-point operating-point ladder or host-side three-stage step-down state machine.
+- **nvdriver:** `gp10x_boost3_ladder` constructs a strictly frequency-increasing, monotonically voltage-ordered `Boost3Ladder` on the host from the VBIOS clock/program tables and PMU-evaluated VF curve (`gp107_clock_*`), paired with `TrackedOperatingPoint` (`[lower_bound, upper_bound]` interval + `confirmed`) and `execute_fail_closed_step_down` (direct step to rated -> two-phase clocks-then-rail fallback -> baseline P8 restore) under `SD-3973`. Clocks-first recovery stages run only when `lower_bound.clocks >= rated.clocks` and `lower_bound.rail >= rated.rail`; otherwise recovery escalates straight to baseline P8.
 - **Why:** Host-side power/thermal cap regulation (`SD-3973`) needs an explicit, FLL-quantized operating-point ladder and fail-closed transition tracking so partial RPC failures or warm VF refreshes can never undervolt clocks or raise clocks during a fault.
-- **Stock's likely reason:** Stock RM delegates Boost 3.0 frequency stepping and fault recovery to signed PMU firmware.
+- **Stock's likely reason:** Stock RM delegates closed-loop Boost 3.0 stepping and fault recovery to signed PMU firmware.
 - **Suspect it when:** A GP10x board steps down to baseline P8 on an unconfirmed/mixed-direction recovery instead of holding rated P0, or stops the boost ladder early on a non-monotonic evaluated VF voltage spike.
 - **Code:** `src/nvidia/src/gpu/gp10x_boost3_ladder.rs` (`Boost3Ladder`, `TrackedOperatingPoint`, `track_transition`, `execute_fail_closed_step_down`).
 - **Status:** open (standalone core module paired with `SD-3973`; runtime wiring follows).

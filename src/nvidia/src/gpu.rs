@@ -173,6 +173,7 @@ pub mod gp107_clock_thermal;
 pub mod gp107_clock_transition;
 pub mod gp107_clock_vfe;
 pub mod gp107_clock_vin;
+mod gp107_vfe_boards;
 pub mod gp107_voltage;
 pub mod gp10x_boost3_governor;
 pub mod gp10x_boost3_ladder;
