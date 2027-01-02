@@ -23,10 +23,10 @@ class TestHostFixturePic(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             wrapper = Path(tmp) / "cc"
-            # Reproduce a compiler that does not enable PIE by default. Explicit
-            # flags from the real build commands follow and can override these.
+            # Let the fixture's -fPIC override a non-PIE compiler default.
+            # Clang rejects the linker flag -no-pie with -c -Werror.
             wrapper.write_text(
-                f'#!/bin/sh\nexec {shlex.quote(cc)} -fno-pie -no-pie "$@"\n'
+                f'#!/bin/sh\nexec {shlex.quote(cc)} -fno-pie "$@"\n'
             )
             wrapper.chmod(0o755)
             env = dict(os.environ, RUSTC=rustc)
