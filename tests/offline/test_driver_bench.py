@@ -274,6 +274,28 @@ class DriverBenchTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_results_summary_explains_verdicts_when_stock_is_second(self):
+        baseline = capture("nvidia", {"init_us": samples([40] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
+        text = results_table.render(Path("."), [
+            (Path("reversed.json"), [candidate, baseline], 5, None),
+        ])
+        self.assertIn("appear on the second (B) row", text)
+        lines = text.splitlines()
+        header = next(line for line in lines if line.startswith("| GPU |"))
+        stock = next(line for line in lines if "[B]" in line)
+        columns = dict(zip(
+            (cell.strip() for cell in header.strip("|").split("|")),
+            (cell.strip() for cell in stock.strip("|").split("|")),
+            strict=True,
+        ))
+        self.assertEqual(columns["Driver"], "nvidia 580.178.04")
+        self.assertEqual(columns["Result"], "[B](reversed.json)")
+        for column, count in (("Better", "0"), ("Worse", "1"), ("Within noise", "0")):
+            self.assertEqual(columns[column], count)
+        if "Unavailable" in columns:
+            self.assertEqual(columns["Unavailable"], "0")
+
     def test_stats_nearest_rank(self):
         self.assertIsNone(bench.stats([]))
         self.assertEqual(bench.stats([3]), dict(median=3, p95=3, min=3, max=3))
@@ -283,6 +305,25 @@ class DriverBenchTest(unittest.TestCase):
         for value in (float("inf"), float("nan"), -1, 0, True, "5"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 bench.stats([value])
+
+    def test_results_tables_replace_stale_entries_after_last_pair_is_removed(self):
+        baseline = capture("nvidia", {"init_us": samples([40] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "pair.json"
+            source.write_text(json.dumps({"schema": 1, "runs": [baseline, candidate]}))
+            args = ["--results-dir", directory, "--combined"]
+            summary, combined = root / "SUMMARY.md", root / "COMBINED.md"
+            self.assertEqual(results_table.main(args), 0)
+            self.assertIn("pair.json", summary.read_text())
+            self.assertIn("pair.json", combined.read_text())
+            source.unlink()
+            self.assertEqual(results_table.main(args), 0)
+            self.assertNotIn("pair.json", summary.read_text())
+            self.assertNotIn("pair.json", combined.read_text())
+            self.assertIn("No benchmark results.", summary.read_text())
+            self.assertIn("No paired stock and nvidia_rs results.", combined.read_text())
 
     def test_roundtrip_schema_and_failure_counts(self):
         name = "pinned_h2d_gbps"
@@ -1103,6 +1144,31 @@ class DriverBenchTest(unittest.TestCase):
         self.assertEqual(metadata, {"runtime": "cuda-source"})
         self.assertEqual(trials, {"llm_cuda_pp512_tps": samples([200])})
 
+    def test_results_summary_distinguishes_same_named_devices_by_pci_id(self):
+        stock = capture("nvidia", {"init_us": samples([40] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
+        stock["driver"]["pci_device_id"] = "10de:2206"
+        candidate["driver"]["pci_device_id"] = "10de:2207"
+        bundles = [(Path("pair.json"), [stock, candidate], 5, None)]
+        text = results_table.render(Path("."), bundles)
+        self.assertIn("| Test GPU (10de:2206) |", text)
+        self.assertIn("| Test GPU (10de:2207) |", text)
+        combined = results_table.render_combined(bundles)
+        self.assertIn("Test GPU (stock: 10de:2206, nvidia_rs: 10de:2207)", combined)
+        candidate["driver"]["pci_device_id"] = "10de:2206"
+        first = (Path("first.json"), [stock, candidate], 5, None)
+        second_runs = [
+            {**run, "driver": {**run["driver"], "pci_device_id": "10de:2207"}}
+            for run in (stock, candidate)
+        ]
+        combined = results_table.render_combined([first, (Path("second.json"), second_runs, 5, None)])
+        self.assertIn('href="first.json">Test GPU (10de:2206)', combined)
+        self.assertIn('href="second.json">Test GPU (10de:2207)', combined)
+        candidate["driver"]["pci_device_id"] = None
+        self.assertIn("| Test GPU |", results_table.render(Path("."), bundles))
+        candidate["driver"]["pci_device_id"] = "0000:03:00.0"
+        self.assertNotIn("0000:03:00.0", results_table.render(Path("."), bundles))
+
     def test_human_units_and_incomplete_sample_count(self):
         for value, unit, expected in (
             (107300, "us", "107 ms"), (1.234e6, "us", "1.23 s"),
@@ -1357,7 +1423,7 @@ class DriverBenchTest(unittest.TestCase):
             (destination / "paired.json").write_text((paired / "result.json").read_text())
             self.assertEqual(results_table.main(["--results-dir", str(destination.parent)]), 0)
             summary = (destination.parent / "SUMMARY.md").read_text()
-            self.assertEqual(summary.count("| RTX 500 Ada Laptop GPU | ada |"), 3)
+            self.assertEqual(summary.count("| RTX 500 Ada Laptop GPU (10de:28ba) | ada |"), 3)
             self.assertIn("| 0 | 1 | 0 | [B](ada/paired.json) |", summary)
             self.assertIn("| [single](ada/single.json) |", summary)
             self.assertFalse((destination.parent / "COMBINED.md").exists())
@@ -1545,6 +1611,17 @@ class DriverBenchTest(unittest.TestCase):
                 candidate["driver"]["pci_device_id"] = "10de:2207"
                 saved["hardware_mismatch"] = True
                 check(0)
+
+    def test_results_tables_require_two_known_versions_for_mismatch_note(self):
+        stock = capture("nvidia", {"init_us": samples([40] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
+        for version, mismatch in ((None, False), ("580.178.04", False), ("580.190.01", True)):
+            stock["driver"]["nvrm_version"] = version
+            for runs in ([stock, candidate], [candidate, stock]):
+                bundles = [(Path("pair.json"), runs, 5, None)]
+                for text in (results_table.render(Path("."), bundles),
+                             results_table.render_combined(bundles)):
+                    self.assertEqual("different NVIDIA driver versions" in text, mismatch)
 
     def test_combined_results_include_paired_gpus_and_unavailable_reasons(self):
         good_stock = capture("nvidia", {

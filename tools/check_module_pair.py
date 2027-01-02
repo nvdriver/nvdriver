@@ -26,7 +26,13 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridge_modversions import parse_elf_symbols, read_elf_modversions, run, uncompressed_ko  # noqa: E402
+from bridge_modversions import (  # noqa: E402
+    DecompressionError,
+    parse_elf_symbols,
+    read_elf_modversions,
+    run,
+    uncompressed_ko,
+)
 
 # Wide readelf rows: index, name, type, address, offset, size.
 _SECTION_ROW = re.compile(r"^\s*\[\s*(\d+)\]\s+(\S+)\s+\S+\s+\S+\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)")
@@ -105,7 +111,8 @@ def main() -> int:
     args = parser.parse_args()
     try:
         problems = pair_problems(args.consumer, args.provider)
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+    except (DecompressionError, OSError, ValueError, KeyError,
+            subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         print(f"error: cannot read the modules: {error}", file=sys.stderr)
         return 2
     for problem in problems:

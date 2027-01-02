@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -22,11 +23,34 @@ TOOL_TIMEOUT = 30
 
 def sha(x):return hashlib.sha256(x).hexdigest()
 def validate_oracle(proof):
- if proof['baseline']!=proof['candidate'] or len(proof['baseline'].splitlines())!=40:
+ if proof['baseline']!=proof['candidate']:
+  raise ValueError('differential oracle output mismatch or incomplete coverage')
+ # Match the subchannel/seed grid emitted by bench_native_program.rs.
+ expected=[f'{subchannel}:{seed}:'.encode() for subchannel in range(10)
+           for seed in (0, 1, 0xdead_beef, 0xffffffff)]
+ rows=proof['baseline'].splitlines()
+ if len(rows)!=len(expected) or any(
+     not row.startswith(prefix) for row,prefix in zip(rows,expected)
+ ):
   raise ValueError('differential oracle output mismatch or incomplete coverage')
 def validated_counts(counts):
  if len(counts)!=1:raise ValueError('inconsistent operation counts')
  return next(iter(counts))
+
+
+def parse_timing_rows(output, label):
+ rows=output.splitlines()
+ if len(rows)!=11:  # Twelve batches, excluding the warmup.
+  raise ValueError(f'{label}: expected 11 timing rows, got {len(rows)}')
+ samples=[[float(ns),int(writes),int(size)] for ns,writes,size in
+          (row.split(',') for row in rows)]
+ if any(not math.isfinite(ns) or ns<0 for ns,_,_ in samples):
+  raise ValueError(f'{label}: timing values must be finite and nonnegative')
+ if any(writes<0 or size<0 for _,writes,size in samples):
+  raise ValueError(f'{label}: write and byte counts must be nonnegative')
+ return samples
+
+
 def validate_counts(b,c,baseline_writes):
  if b['bytes']!=c['bytes']:raise ValueError('byte count mismatch')
  if b['writes']!=baseline_writes or c['writes']!=14:raise ValueError('unexpected baseline or candidate write count')
@@ -57,7 +81,12 @@ def _run_cargo_build(cmd, cwd):
 
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);p.add_argument('--baseline-writes',type=int,default=234);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();cpu=min(os.sched_getaffinity(0));cases=[]
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);p.add_argument('--baseline-writes',type=int,default=234);a=p.parse_args()
+ if a.pairs <= 0:
+  p.error('--pairs must be positive')
+ if a.baseline_writes <= 0:
+  p.error('--baseline-writes must be positive')
+ base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();cpu=min(os.sched_getaffinity(0));cases=[]
  with tempfile.TemporaryDirectory(prefix='nvdriver-compute-bench-') as tmp:
   d=Path(tmp);old=d/'baseline';bins={}
   try:
@@ -65,9 +94,11 @@ def main():
    for name,src in [('baseline',old),('candidate',ROOT)]:
     target=d/f'target-{name}'
     example=src/'src/nvidia/examples/bench_native_program.rs';example.parent.mkdir(exist_ok=True)
-    if example.exists():raise RuntimeError('benchmark example path already exists')
-    example.write_bytes(HARNESS.read_bytes())
+    harness = HARNESS.read_bytes()
+    stream = example.open('xb')
     try:
+     with stream:
+      stream.write(harness)
      _run_cargo_build(['cargo','build','-p','nv-rs-core','--release','--example','bench_native_program','--target-dir',str(target)],cwd=src)
      b=d/name if name!='baseline' else d/'baseline-bin'
      shutil.copy2(target/'release/examples/bench_native_program',b);bins[name]=b
@@ -80,7 +111,8 @@ def main():
     for i in range(a.pairs):
      row={}
      for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):
-      row[name]=[[float(z) if j==0 else int(z) for j,z in enumerate(x.split(','))] for x in subprocess.check_output([str(bins[name]),str(n)],text=True,timeout=BENCH_TIMEOUT).splitlines()]
+      output=subprocess.check_output([str(bins[name]),str(n)],text=True,timeout=BENCH_TIMEOUT)
+      row[name]=parse_timing_rows(output,f'{name} subchannel {n} pair {i+1}')
      pairs.append(row)
     summary={}
     for name in bins:

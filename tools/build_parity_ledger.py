@@ -93,7 +93,7 @@ def strip_rust_comments(
     """Remove Rust comments; optionally hide string and character literal contents.
 
     A block comment is replaced by block_comment_gap. The default joins the tokens on
-    either side of it, which every caller but the checked-read poll audit relies on.
+    either side of it, which every caller but the UVM and checked-read poll audits relies on.
 
     When offsets is a list, it receives one entry for each character of the result: the
     index in text that the character came from. The result itself does not change."""
@@ -423,7 +423,9 @@ def audit_uvm(stock_dir: pathlib.Path) -> list[dict]:
             p.read_text()
             for p in (ROOT / "src" / "nvidia" / "src" / "uvm").glob("*.rs")
             if not p.name.endswith("_tests.rs")
-        )
+        ),
+        mask_literals=True,
+        block_comment_gap=" ",
     )
     aliases = {
         "uvm_api_register_gpu_va_space": "UVM_REGISTER_GPU_VASPACE",
@@ -447,7 +449,7 @@ def audit_uvm(stock_dir: pathlib.Path) -> list[dict]:
             )
             continue
         const_name = aliases.get(sym, "UVM_" + sym[len("uvm_api_") :].upper())
-        if const_name in uvm_rs:
+        if re.search(rf"\b{re.escape(const_name)}\b", uvm_rs):
             status = "PORTED"
             note = f"Handled in src/nvidia/src/uvm/ ({const_name})"
         else:
@@ -1694,6 +1696,9 @@ def _ledger_shape_error(report) -> str | None:
     missing = [field for field in ("summary", "totals", "entries") if field not in report]
     if missing:
         return "missing " + ", ".join(missing)
+    for field in ("summary", "totals"):
+        if not isinstance(report[field], dict):
+            return f"{field} is not an object"
     if not isinstance(report["entries"], list):
         return "entries is not a list"
     for index, entry in enumerate(report["entries"]):
@@ -1711,11 +1716,14 @@ def run_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> int:
 
     Exit 2 when a file cannot be read or is not a ledger report.
     """
-    try:
-        old, new = (json.loads(path.read_text()) for path in (old_path, new_path))
-    except (OSError, ValueError) as error:
-        print(f"ERROR: cannot read ledger: {error}", file=sys.stderr)
-        return 2
+    reports = []
+    for path in (old_path, new_path):
+        try:
+            reports.append(json.loads(path.read_text()))
+        except (OSError, ValueError, RecursionError) as error:
+            print(f"ERROR: cannot read ledger {path}: {error}", file=sys.stderr)
+            return 2
+    old, new = reports
     for path, report in ((old_path, old), (new_path, new)):
         problem = _ledger_shape_error(report)
         if problem:
@@ -1925,6 +1933,8 @@ def main() -> int:
             print("ERROR: --strict parity ledger checks failed:", file=sys.stderr)
             for err in strict_errors[:25]:
                 print(f"  - {err}", file=sys.stderr)
+            if len(strict_errors) > 25:
+                print(f"  ... {len(strict_errors) - 25} more errors omitted", file=sys.stderr)
             return 3
 
     report = {
@@ -1939,16 +1949,16 @@ def main() -> int:
         },
         "entries": all_entries,
     }
-    json_text = json.dumps(report, indent=2) + "\n"
-    md_text = render_markdown(report)
+    json_bytes = (json.dumps(report, indent=2) + "\n").encode("utf-8")
+    md_bytes = render_markdown(report).encode("utf-8")
     json_path = ROOT / "reports" / "parity_ledger_580.json"
     md_path = ROOT / "docs" / "PARITY_LEDGER.md"
 
     if args.check:
         diffs = []
-        if not json_path.exists() or json_path.read_text() != json_text:
+        if not json_path.exists() or json_path.read_bytes() != json_bytes:
             diffs.append(str(json_path))
-        if not md_path.exists() or md_path.read_text() != md_text:
+        if not md_path.exists() or md_path.read_bytes() != md_bytes:
             diffs.append(str(md_path))
         if diffs:
             print("ERROR: parity ledger out of sync (re-run python3 tools/build_parity_ledger.py):", file=sys.stderr)
@@ -1957,8 +1967,8 @@ def main() -> int:
             return 4
         print("OK: parity ledger JSON and Markdown are up-to-date and strict-clean.")
     else:
-        json_path.write_text(json_text)
-        md_path.write_text(md_text)
+        json_path.write_bytes(json_bytes)
+        md_path.write_bytes(md_bytes)
 
     print("=== Closed-World 580.178.04 Parity Ledger Summary ===")
     for dom, counts in by_domain.items():

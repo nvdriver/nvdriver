@@ -89,7 +89,13 @@ def validate(receipt, root, commit, module_sha256, kernel):
     artifacts = receipt["artifacts"]
     require(set(artifacts) == {"module", "rust_object", "audit", "build_log", "kernel_config"},
             "incomplete build receipt artifacts")
-    paths = {k: checked_path(root, ref) for k, ref in artifacts.items()}
+    paths = {}
+    for key, ref in artifacts.items():
+        try:
+            require(isinstance(ref, dict), "expected a JSON object")
+            paths[key] = checked_path(root, ref)
+        except (OSError, ValueError, KeyError) as exc:
+            raise ValueError(f"artifacts.{key}: {exc}") from exc
     stats = {key: path.stat() for key, path in paths.items()}
     identities = {(info.st_dev, info.st_ino) for info in stats.values()}
     require(len(identities) == len(paths), "build artifact paths reused")
@@ -97,6 +103,10 @@ def validate(receipt, root, commit, module_sha256, kernel):
             artifacts["module"]["sha256"] == module_sha256, "build receipt module mismatch")
     for k in ("module", "rust_object", "build_log", "kernel_config"):
         require(stats[k].st_size > 0, "empty build artifact: " + k)
+    for k in ("build_log", "kernel_config"):
+        with paths[k].open("rb") as artifact:
+            require(any(chunk.strip() for chunk in iter(lambda: artifact.read(65536), b"")),
+                    "blank build artifact: " + k)
     # The audit JSON itself is pinned and must name both exact binary digests.
     raw = paths["audit"].read_bytes()
     require(hashlib.sha256(raw).hexdigest() == artifacts["audit"]["sha256"],

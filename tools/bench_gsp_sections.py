@@ -39,6 +39,28 @@ def _run_cargo_build(cmd,cwd,timeout=CARGO_TIMEOUT):
 def git_blob(revision,path):
  return subprocess.check_output(['git','show',f'{revision}:{path}'],cwd=ROOT,timeout=GIT_TIMEOUT)
 
+def validate_query_coverage(output):
+ fixed_names=(b'".fwimage"', b'".fw"', b'".ignored000"', b'".shstrtab"',
+              b'".fwimage\\0"', b'""', b'"\\0"', b'"missing"')
+ queries={}
+ for line in output.splitlines():
+  case, separator, result=line.partition(b':')
+  if not separator:
+   raise ValueError('invalid GSP oracle record')
+  queries.setdefault(case, []).append(result)
+ seed=19
+ for case, results in queries.items():
+  if results == [b'parse-failed']:
+   continue
+  # Match the harness sequence, including legitimate repeated lookup names.
+  expected=list(fixed_names)
+  for _ in range(4):
+   seed=(seed*6364136223846793005+1) & ((1<<64)-1)
+   expected.append(f'.ignored{(seed >> 32) % 126:03d}'.encode())
+  names=tuple(result.partition(b':')[0] for result in results)
+  if names != tuple(expected) or any(b':' not in result for result in results):
+   raise ValueError(f'GSP oracle case {case.decode(errors="replace")}: invalid query sequence')
+
 def staged_source_hash(root,revision):
  raw=(root/SRC).read_bytes()
  if raw!=git_blob(revision,SRC):raise ValueError('staged source differs from pinned revision')
@@ -149,11 +171,15 @@ def main():
    os.sched_setaffinity(0,{cpu})
    proof={name:subprocess.check_output([str(b),'verify'],timeout=BENCH_TIMEOUT) for name,b in bins.items()}
    validate_oracle(proof)
+   validate_query_coverage(proof['baseline'])
    for n,long,pattern in [(1,0,'hit'),(1,0,'miss'),(4,0,'hit'),(4,0,'miss'),(32,0,'hit'),(32,0,'miss'),(126,0,'hit'),(126,0,'miss'),(32,256,'hit'),(32,256,'miss')]:
     pairs=[]
     for i in range(a.pairs):
      row={}
      for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):row[name]=list(map(float,subprocess.check_output([str(bins[name]),str(n),str(long),pattern],text=True,timeout=BENCH_TIMEOUT).split()))
+     for name, samples in row.items():
+      if len(samples) != 11:
+       raise ValueError(f'{name}, sections={n}, extra_name_bytes={long}, pattern={pattern}, pair={i}: expected 11 timed batches, got {len(samples)}')
      pairs.append(row)
     summary={}
     for name in bins:

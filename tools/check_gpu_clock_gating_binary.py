@@ -524,7 +524,6 @@ for enable, gr_160c, gr_1596, c78, feature_7, feature_13, (owner, child, flags) 
         reads=(enable,))
 
 out = ROOT / "target/gpu-stage"
-out.mkdir(parents=True, exist_ok=True)
 # Table rows: kind, identifier, then the words of every entry.
 table_rows = [f"T;{kind};{ident:x};" + " ".join(f"{word:x}" for row in entries for word in row)
               for kind, tables in (("B", BLCG), ("S", SLCG)) for ident, entries, _at in tables]
@@ -532,7 +531,9 @@ table_rows += [f"T;E;{ident:x};{descriptor:x}" for ident, descriptor in ENGINES]
 oracle = "\n".join(table_rows + rows) + "\n"
 oracle_path = out / ("original-clock-gating.txt" if CHIP_HAL == 0x23 else
                      f"original-clock-gating-{CHIP_NAME.lower()}.txt")
-oracle_path.write_text(oracle)
+if not args.check:
+    out.mkdir(parents=True, exist_ok=True)
+    oracle_path.write_text(oracle)
 if args.write_vectors:
     if VECTOR_FILE is None:
         parser.error("--write-vectors is only supported for GM200")

@@ -97,9 +97,11 @@ def main():
     for name,src in [('baseline',old),('candidate',ROOT)]:
      target=d/f'target-{name}'
      example=src/'src/nvidia/examples/bench_mmu_arena_zero.rs';example.parent.mkdir(exist_ok=True)
-     if example.exists():raise RuntimeError('benchmark example path already exists')
-     example.write_bytes(HARNESS.read_bytes())
+     harness = HARNESS.read_bytes()
+     stream = example.open('xb')
      try:
+      with stream:
+       stream.write(harness)
       _run_cargo_build(['cargo','build','-p','nv-rs-core','--release','--example','bench_mmu_arena_zero','--target-dir',str(target)],cwd=src)
       b=d/name if name!='baseline' else d/'baseline-bin'
       shutil.copy2(target/'release/examples/bench_mmu_arena_zero',b);bins[name]=b
@@ -111,6 +113,9 @@ def main():
       row={}
       for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):
        row[name]=[[float(z) if j==0 else int(z) for j,z in enumerate(x.split(','))] for x in subprocess.check_output([str(bins[name]),str(n)],text=True,timeout=BENCH_TIMEOUT).splitlines()]
+      for name, samples in row.items():
+       if len(samples) != 11:
+        raise ValueError(f'{name}, leaf_ranges={n}, pair={i}: expected 11 timed batches, got {len(samples)}')
       pairs.append(row)
      summary={}
      for name in bins:

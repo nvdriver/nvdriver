@@ -1,5 +1,7 @@
 """tools/check_module_pair.py: a consumer pairs with a provider when the provider exports each `nv_rs_*` symbol the
 consumer imports, with the CRC the consumer recorded when both record one."""
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 import shutil
 import subprocess
@@ -60,6 +62,27 @@ class ProviderMetadataTests(unittest.TestCase):
             with mock.patch.object(check_module_pair, "run", side_effect=[sections, symbols]):
                 with self.assertRaisesRegex(ValueError, "truncated CRC"):
                     check_module_pair.provider_exports(path)
+
+    def test_decompression_failures_return_read_error_status_2(self):
+        with (
+            mock.patch.dict(sys.modules),
+            mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]),
+        ):
+            import check_module_pair
+
+            for outcome, detail in (
+                (FileNotFoundError("gzip"), "gzip not found"),
+                (subprocess.CalledProcessError(1, "gzip", stderr=b"bad data"), "gzip exited with status 1: bad data"),
+                ([b""], "gzip produced an empty module"),
+            ):
+                with (
+                    self.subTest(detail=detail),
+                    mock.patch.object(sys, "argv", ["check_module_pair.py", "a.ko.gz", "b.ko"]),
+                    mock.patch.object(subprocess, "check_output", side_effect=outcome),
+                    redirect_stderr(StringIO()) as stderr,
+                ):
+                    self.assertEqual(check_module_pair.main(), 2)
+                    self.assertIn(f"cannot decompress a.ko.gz: {detail}", stderr.getvalue())
 
 
 @unittest.skipUnless(shutil.which("as") and shutil.which("readelf"), "requires GNU as and readelf")

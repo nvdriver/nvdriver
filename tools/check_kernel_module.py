@@ -77,7 +77,7 @@ _re_a64_ins=re.compile(r'^\s*([0-9a-f]+):\s+(?:(?:[0-9a-f]{2}\s+){4}|[0-9a-f]{8}
 _re_a64_strip=re.compile(r'\b[0-9a-f]+\s+<[^>]+>|<[^>]+>|//.*')
 _re_a64_branch=re.compile(r'^(?:b(?:\.[a-z]+)?|bl|cbn?z|tbn?z|adrp?)$')
 _re_a64_reg=re.compile(r'\b[vqdsbh](?:[0-9]|[12][0-9]|3[01])\b')
-_re_a64_sub=re.compile(r'\bsub\s+sp,\s*sp,\s*#0x([0-9a-f]+)')
+_re_a64_sub=re.compile(r'\bsub\s+sp,\s*sp,\s*#(0x[0-9a-f]+|[0-9]+)(?:,\s*lsl\s*#(12|0xc)\b)?')
 # x18 is reserved under SCS. Accept only the ABI push/pop, including
 # objdump aliases for the link register and decimal/hex immediates.
 _re_scs_access=re.compile(r'(?:str\s+(?:x30|lr),\s*\[x18\],\s*#(?:8|0x8)|ldr\s+(?:x30|lr),\s*\[x18,\s*#-(?:8|0x8)\]!)')
@@ -123,7 +123,7 @@ for line in assembly.splitlines():
   if m:frames[fn]=frames.get(fn,0)+int(m[1],16)
   if aarch64:
    m=_re_a64_sub.search(line)
-   if m:frames[fn]=frames.get(fn,0)+int(m[1],16)
+   if m:frames[fn]=frames.get(fn,0)+(int(m[1],0) << (12 if m[2] else 0))
  if 'push' in line and _re_push.search(line):frames[fn]=frames.get(fn,0)+8
 if prev_was_ret:unhardened_sls_ret.add(fn)
 data_relocs=[];unresolved=[];ambiguous_targets=[]
@@ -186,4 +186,6 @@ checks={'data_relocation_targets_resolve_to_instructions':True if not ibt_enforc
 report={'passed':all(checks.values()),'checks':checks,'largest_conservative_function_stack_bytes':max(frames.values(),default=0),'ibt_gate_enforced':ibt_enforced,'functions_without_endbr':sum(1 for v in first_instr.values() if v!='endbr64'),'endbr64_at_every_function_entry_informational':bool(first_instr) and all(v=='endbr64' for v in first_instr.values()),'data_relocations_to_code':len(data_relocs),'data_relocation_targets_without_endbr':sum(1 for _,a,i in data_relocs if i!='endbr64'),'data_relocations_with_nonzero_addend':sum(1 for _,a,_ in data_relocs if a!=0),'unresolved_data_relocation_targets_in_code_sections':len(unresolved),'ambiguous_truncated_names':len(ambiguous),'unattributable_duplicate_names':len(duplicate_names),'elf_machine':re.search(r'Machine:\s+(.*)',machine).group(1).strip(),'object_sha256':hashlib.sha256(obj.read_bytes()).hexdigest(),'module_sha256':hashlib.sha256(module.read_bytes()).hexdigest() if module.exists() else None,'undefined_kernel_symbols':undefined.splitlines(),'rust_object_calls_to_memcpy_memset_memmove':rust_forbidden_calls,'module_checks_run':not object_only and module.exists(),'scope':'Static codegen/export checks for the current diagnostic module only. Per-function stack accounting is not a full call-chain proof; this does not prove GPU initialization, CUDA, hardware ownership or parity.'}
 if rust_forbidden_calls:print(f"check_kernel_module: {obj} calls {', '.join(rust_forbidden_calls)}; the Rust object must not call memcpy/memset/memmove (CLAUDE.md, AGENTS.md). Find the caller with objdump -dr and replace the copy or fill with explicit loads/stores.",file=sys.stderr)
 if committed_run:(root/'reports/kernel-module-codegen-validation.json').write_text(json.dumps(report,indent=2)+'\n')
+if not ibt_enforced:
+ print("check_kernel_module: IBT data-relocation check skipped (not enforced).",file=sys.stderr)
 print(json.dumps({'passed':report['passed'],'checks':checks,'largest_stack':report['largest_conservative_function_stack_bytes'],'functions_without_endbr':report['functions_without_endbr'],'data_relocations_to_code':report['data_relocations_to_code'],'data_relocation_targets_without_endbr':report['data_relocation_targets_without_endbr'],'data_relocations_with_nonzero_addend':report['data_relocations_with_nonzero_addend'],'unresolved_code_targets':report['unresolved_data_relocation_targets_in_code_sections'],'ambiguous_truncated_names':report['ambiguous_truncated_names'],'unattributable_duplicate_names':report['unattributable_duplicate_names'],'ibt_gate_enforced':report['ibt_gate_enforced'],'rust_object_calls_to_memcpy_memset_memmove':rust_forbidden_calls}));raise SystemExit(0 if report['passed']else 1)
