@@ -79,7 +79,16 @@ def main():
     args=parser.parse_args()
     if args.pairs < 1:
         parser.error('--pairs must be at least 1')
-    base=subprocess.check_output(['git','rev-parse',args.base_ref],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip()
+    try:
+        base=subprocess.check_output(
+            ['git','rev-parse','--verify','--end-of-options',f'{args.base_ref}^{{commit}}'],
+            cwd=ROOT,text=True,stderr=subprocess.PIPE,timeout=GIT_TIMEOUT,
+        ).strip()
+    except subprocess.CalledProcessError:
+        base=''
+    # --verify accepts an exclusion such as ^HEAD and prints it as ^<commit>.
+    if not base or base.startswith('^'):
+        parser.error(f'base_ref must resolve to a commit: {args.base_ref}')
     old=subprocess.check_output(['git','show',f'{base}:{SOURCE}'],cwd=ROOT,timeout=GIT_TIMEOUT)
     new=(ROOT/SOURCE).read_bytes()
     cpu=min(os.sched_getaffinity(0)); os.sched_setaffinity(0,{cpu})
