@@ -264,15 +264,21 @@ pub fn checked_pfifo_interrupts(
     io: &mut impl Bar0,
     saved: &mut PfifoInterrupts,
 ) -> Option<(u32, u32)> {
-    saved.scheduler = io.rd(PFIFO_SCHEDULER_REG);
-    saved.intr_en = io.rd(PFIFO_INTR_EN_0);
-    saved.pbdmas = (io.rd(PFIFO_CFG0) & 0xff).min(u32::from(PFIFO_MAX_PBDMAS)) as u8;
-    let before_pbdma = io.rd(PBDMA_INTR_EN_0);
+    let read = |value| (!is_pri_fault_word(value)).then_some(value);
+    saved.scheduler = read(io.rd(PFIFO_SCHEDULER_REG))?;
+    saved.intr_en = read(io.rd(PFIFO_INTR_EN_0))?;
+    saved.pbdmas = (read(io.rd(PFIFO_CFG0))? & 0xff).min(u32::from(PFIFO_MAX_PBDMAS)) as u8;
+    let before_pbdma = read(io.rd(PBDMA_INTR_EN_0))?;
     for i in 0..usize::from(saved.pbdmas) {
         let base = PBDMA_BASE + (i as u32) * PBDMA_STRIDE;
-        saved.pbdma_rmw[i] = io.rd(base + PBDMA_INTR_RMW_OFF);
-        saved.pbdma_en0[i] = io.rd(base + PBDMA_INTR_EN_0_OFF);
-        saved.pbdma_en1[i] = io.rd(base + PBDMA_INTR_EN_1_OFF);
+        saved.pbdma_rmw[i] = read(io.rd(base + PBDMA_INTR_RMW_OFF))?;
+        saved.pbdma_en0[i] = read(io.rd(base + PBDMA_INTR_EN_0_OFF))?;
+        // EN_1 legitimately holds all ones when every source is enabled.
+        let en1 = io.rd(base + PBDMA_INTR_EN_1_OFF);
+        if super::bar0_poll::is_pri_error_word(en1) {
+            return None;
+        }
+        saved.pbdma_en1[i] = en1;
     }
     if io.failed() {
         return None;
@@ -281,7 +287,10 @@ pub fn checked_pfifo_interrupts(
     io.wr(PFIFO_INTR_EN_0, PFIFO_INTR_ENABLE_MASK);
     for i in 0..usize::from(saved.pbdmas) {
         let base = PBDMA_BASE + (i as u32) * PBDMA_STRIDE;
-        io.wr(base + PBDMA_INTR_RMW_OFF, saved.pbdma_rmw[i] & PBDMA_INTR_ENABLE_MASK);
+        io.wr(
+            base + PBDMA_INTR_RMW_OFF,
+            saved.pbdma_rmw[i] & PBDMA_INTR_ENABLE_MASK,
+        );
         io.wr(base + PBDMA_INTR_EN_0_OFF, PBDMA_INTR_ENABLE_MASK);
         io.wr(base + PBDMA_INTR_EN_1_OFF, u32::MAX);
     }

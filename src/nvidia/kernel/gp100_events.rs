@@ -1007,22 +1007,27 @@ pub(crate) fn start(pci: *mut c_void) {
     // saved configuration is restored at `stop` or on a failed arm; pending status stays.
     let mut saved = ns::PfifoInterrupts::zeroed();
     let mut pfifo_saved = false;
+    let mut rc = 0;
     if owned_stall & ns::PFIFO_STALL_BIT != 0 {
-        let (pfifo_after, pbdma_before) = ns::enable_pfifo_interrupts(&mut io, &mut saved);
-        // SAFETY: `pci` is a live PCI adapter handle; notes are emitted outside `EventsLock`.
-        unsafe {
-            nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_BEFORE, saved.intr_en);
-            nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_AFTER, pfifo_after);
-            nv_rs_bringup_note(pci, note::PBDMA0_INTR_EN_BEFORE, pbdma_before);
-        }
+        if let Some((pfifo_after, pbdma_before)) = ns::checked_pfifo_interrupts(&mut io, &mut saved)
         {
+            // SAFETY: `pci` is live and notes are emitted outside `EventsLock`.
+            unsafe {
+                nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_BEFORE, saved.intr_en);
+                nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_AFTER, pfifo_after);
+                nv_rs_bringup_note(pci, note::PBDMA0_INTR_EN_BEFORE, pbdma_before);
+            }
             let _lock = EventsLock::acquire();
             e.store_pfifo_saved(&saved);
+            pfifo_saved = true;
+        } else {
+            rc = EIO;
         }
-        pfifo_saved = true;
     }
-    // SAFETY: `irq` was returned by `nv_rs_irq_prepare` and `EventsLock` is not held.
-    let rc = unsafe { nv_rs_irq_arm(irq) };
+    if rc == 0 {
+        // SAFETY: `irq` was returned by `nv_rs_irq_prepare` and `EventsLock` is not held.
+        rc = unsafe { nv_rs_irq_arm(irq) };
+    }
     if rc != 0 {
         {
             let _lock = EventsLock::acquire();

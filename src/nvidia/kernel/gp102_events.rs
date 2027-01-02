@@ -1051,12 +1051,14 @@ pub(crate) fn start(pci: *mut c_void, with_node_lock: &mut dyn FnMut(&mut dyn Fn
     // arm; pending status stays.
     if owned_stall & ns::PFIFO_STALL_BIT != 0 {
         let mut saved = ns::PfifoInterrupts::zeroed();
-        if nv_rs_core::gpu::gp100_nonstall::checked_pfifo_interrupts(&mut io, &mut saved).is_some() {
+        let configured =
+            nv_rs_core::gpu::gp100_nonstall::checked_pfifo_interrupts(&mut io, &mut saved).is_some();
+        if configured {
             let lock = EventsLock::acquire();
             // SAFETY: `lock` is held and `slot_idx < MAX_GP102`.
             unsafe { entry_mut(&lock, slot_idx) }.store_pfifo_saved(&saved);
         }
-        if io.failed {
+        if !configured || io.failed {
             let _ = close_slot(pci, false, false, with_node_lock);
             // SAFETY: `pci` is a live PCI adapter handle.
             unsafe { nv_rs_bringup_note(pci, note::START, errno_note(EIO)) };
@@ -1742,6 +1744,35 @@ mod tests {
         release_stopped(f.pci);
         assert_eq!(io.rd(PFIFO_SCHEDULER_REG), 42);
         assert_eq!(io.rd(0x4_014c), 17);
+    }
+
+    #[test]
+    fn pfifo_pri_fault_rejects_snapshot_before_writes_or_arm() {
+        for offset in [
+            PFIFO_CFG0,
+            PFIFO_SCHEDULER_REG,
+            PFIFO_INTR_EN_0,
+            0x4_013c,
+            0x4_010c,
+            0x4_014c,
+        ] {
+            let f = TestFixture::new(19, mode::GR_STALL, 0, 0, 0);
+            program_valid_ptop(f.pci);
+            let mut io = Io::new(f.pci);
+            io.wr(PFIFO_CFG0, 1);
+            io.wr(PFIFO_SCHEDULER_REG, 42);
+            io.wr(offset, 0xbadf_5000);
+            assert!(!start(f.pci, &mut |op| op()));
+            let (mut prepares, mut arms, mut closes) = (0, 0, 0);
+            // SAFETY: host fixture counters point to live locals.
+            unsafe { fixture_gp102_irq_counts(&mut prepares, &mut arms, &mut closes) };
+            assert_eq!((prepares, arms, closes), (1, 0, 1));
+            release_stopped(f.pci);
+            assert_eq!(io.rd(offset), 0xbadf_5000);
+            if offset != PFIFO_INTR_EN_0 {
+                assert_eq!(io.rd(PFIFO_INTR_EN_0), 0);
+            }
+        }
     }
 
     #[test]
