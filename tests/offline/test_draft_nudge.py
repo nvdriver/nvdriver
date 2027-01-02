@@ -2,6 +2,7 @@ import importlib.util
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from subprocess import TimeoutExpired
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("draft_nudge", ROOT / "tools/draft_nudge.py")
@@ -77,6 +78,17 @@ class Nudge(unittest.TestCase):
         f.run()
         self.assertEqual((f.labeled, f.finished, f.posted), ([1], [123], []))
 
+    def test_closed_draft_pending_comment_is_not_processed(self):
+        comment = {"id": 123, "user": "github-actions[bot]", "created_at": "2027-01-02T00:00:00Z",
+                   "body": dn.MARKER + "\n" + dn.PENDING}
+        for labels in ([], [dn.LABEL]):
+            with self.subTest(labels=labels):
+                f = Fake([pr(1, labels=labels)], {1: [comment]})
+                snapshots = iter([f.prs, []])
+                f.fetch = lambda repo: next(snapshots)
+                f.run()
+                self.assertEqual((f.labeled, f.finished, f.posted, f.unlabeled), ([], [], [], []))
+
     def test_exempt_label_and_ready_pr_skipped(self):
         f = Fake([pr(1, labels=["keep-open"]), pr(2, draft=False)])
         f.run()
@@ -124,6 +136,35 @@ class Nudge(unittest.TestCase):
         f = Fake([pr(1, labels=["draft-stale"])], {1: c})
         f.run()
         self.assertEqual(f.unlabeled, [])
+
+    def test_selected_prs_no_longer_open_drafts_are_skipped(self):
+        f = Fake([pr(1), pr(2), pr(3)])
+        snapshots = iter([f.prs, [pr(1, draft=False), pr(3)]])
+        f.fetch = lambda repo: next(snapshots)
+        f.run()
+        self.assertEqual(f.posted, [3])
+
+    def test_ready_draft_does_not_consume_limit(self):
+        f = Fake([pr(1), pr(2), pr(3)])
+        snapshots = iter([f.prs, [pr(1, draft=False), pr(2), pr(3)]])
+        f.fetch = lambda repo: next(snapshots)
+        f.run(limit=1)
+        self.assertEqual(f.posted, [2])
+
+    def test_completed_pending_nudge_skips_later_unlabeled_draft_at_limit(self):
+        comment = {"id": 123, "user": "github-actions[bot]", "created_at": "2027-01-02T00:00:00Z",
+                   "body": dn.MARKER + "\n" + dn.PENDING}
+        f = Fake([pr(1), pr(2)], {1: [comment]})
+        comments = f.comments
+
+        def fetch_comments(repo, number):
+            if number == 2:
+                raise TimeoutExpired("fake comments", 120)
+            return comments(repo, number)
+
+        f.comments = fetch_comments
+        self.assertEqual(f.run(limit=1), 0)
+        self.assertEqual((f.labeled, f.finished, f.posted), ([1], [123], []))
 
     def test_never_closes(self):
         src = (ROOT / "tools/draft_nudge.py").read_text()

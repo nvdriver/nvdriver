@@ -127,14 +127,20 @@ def run(repo: str, days: int, limit: int, dry: bool, now: datetime | None = None
     for p in prs:
         if not p["isDraft"] or EXEMPT in p["labels"]:
             continue
+        if remaining == 0 and LABEL not in p["labels"]:
+            continue
         cs = fetch_comments(repo, p["number"])
         pending = [c for c in cs if c["user"] == "github-actions[bot]" and MARKER in c["body"] and PENDING in c["body"]]
         if not pending or answered(cs, p["author"]):
             continue
+        if not any(
+            current["number"] == p["number"] and current["isDraft"]
+            and EXEMPT not in current["labels"]
+            for current in fetch(repo)
+        ):
+            continue
         c = pending[-1]
         if LABEL not in p["labels"]:
-            if remaining == 0:
-                continue
             print(f"#{p['number']}: complete pending nudge")
             if not dry:
                 do_label(repo, p["number"])
@@ -151,9 +157,16 @@ def run(repo: str, days: int, limit: int, dry: bool, now: datetime | None = None
     # the marker is only looked up for old drafts without a label (few API calls)
     old = [p for p in prs if p["isDraft"] and LABEL not in p["labels"] and EXEMPT not in p["labels"]
            and now - parse_time(p["updatedAt"]) >= timedelta(days=days)]
-    for p in old:
-        p["hasMarker"] = any(MARKER in c["body"] for c in fetch_comments(repo, p["number"]))
-    todo = select(old, now, days, remaining)
+    todo = []
+    if remaining:
+        for p in old:
+            p["hasMarker"] = any(MARKER in c["body"] for c in fetch_comments(repo, p["number"]))
+        todo = select(old, now, days, len(old))
+    if todo:
+        # Refresh eligibility once before posting; GitHub does not make the read
+        # and subsequent comment atomic.
+        eligible = {p["number"] for p in fetch(repo) if wants_nudge(p, now, days)}
+        todo = [p for p in todo if p["number"] in eligible][:remaining]
     for p in todo:
         print(f"#{p['number']}: nudge (updated {p['updatedAt']})")
         if not dry:
@@ -180,8 +193,18 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     try:
         return run(a.repo, a.days, a.limit, dry=os.environ.get("DRY") == "1")
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+    except subprocess.CalledProcessError as e:
         print(f"failed: {getattr(e, 'stderr', e)}", file=sys.stderr)
+        return 1
+    except subprocess.TimeoutExpired as e:
+        # Keep this local: the Draft Nudge workflow checks out only this script.
+        detail = e.stderr
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", errors="replace")
+        message = f"GitHub API command timed out after {e.timeout} seconds"
+        if detail:
+            message += f": {detail.rstrip()}"
+        print(f"failed: {message}", file=sys.stderr)
         return 1
 
 

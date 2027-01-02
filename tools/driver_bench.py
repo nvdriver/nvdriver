@@ -141,8 +141,17 @@ AGENT_HELP = ("Running this as an AI agent? Read `driver_bench.py --list --json`
               "without their consent.")
 
 
-def test_list():
-    return "\n".join(f"  {name:<18} {description}" for name, description in TEST_HELP.items())
+def test_list(include_metrics=False):
+    lines = []
+    for name, description in TEST_HELP.items():
+        line = f"  {name:<18} {description}"
+        if include_metrics:
+            metrics = ", ".join(f"{metric['name']} ({metric['unit']}, "
+                                f"{metric['direction'] if metric['ranked'] else 'unranked'})"
+                                for metric in catalogue_metrics(name))
+            line += f" | Metrics: {metrics}"
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def llm_case(case):
@@ -179,6 +188,7 @@ def test_catalogue():
             "typical_seconds": 300 if name == "llm" else 10 if name == "module" else 5,
             "ask_user": questions.get(name, ""),
             "extra_opt_ins": extra_opt_ins.get(name, []),
+            "metrics": catalogue_metrics(name),
         }
         for name, description in TEST_HELP.items()
     ]
@@ -228,6 +238,25 @@ def metric_units(name):
     if name.endswith("_pages_per_s"):
         return "pages/s", "higher"
     return "us", "lower"
+
+
+def catalogue_metrics(name):
+    cases = GROUPS["LLM"] if name == "llm" else (name,)
+    metrics = []
+    for case in cases:
+        for metric in metric_names(case):
+            unit, direction = metric_units(metric)
+            metrics.append({"name": metric, "unit": unit, "direction": direction,
+                            "ranked": not metric_comparison_exception(metric)})
+    return metrics
+
+
+def metric_comparison_exception(name):
+    if name.startswith("llm_") and name.endswith("_load_ms"):
+        return "not comparable"
+    if name.endswith("_model_mib"):
+        return "buffer size differs"
+    return None
 
 
 def order_statistics(ordered):
@@ -1356,6 +1385,9 @@ def validate(report):
                 page = row.get("page_bytes")
                 if page is not None and (type(page) is not int or page <= 0):
                     raise ValueError(f"invalid page size for {name}")
+                fallbacks = row.get("fallbacks", [])
+                if not isinstance(fallbacks, list) or not all(isinstance(item, dict) for item in fallbacks):
+                    raise ValueError(f"invalid allocation fallbacks for {name}")
                 number(row["value"], name)
                 count += 1
             else:
@@ -1395,7 +1427,7 @@ def human_value(value, unit):
     return f"{Decimal(f'{value:.3g}'):f} {unit}"
 
 
-def cell(entry):
+def cell(entry, name=""):
     if not entry:
         return "missing"
     summary = entry["stats"]
@@ -1407,17 +1439,29 @@ def cell(entry):
     successes = sum("value" in trial for trial in entry["trials"])
     count = f", {successes}/{entry['requested']}" if successes != entry["requested"] else ""
     unit = entry["unit"]
-    return f"{human_value(summary['median'], unit)} (p95 {human_value(summary['p95'], unit)}{count})"
+    text = f"{human_value(summary['median'], unit)} (p95 {human_value(summary['p95'], unit)}{count})"
+    case = "_".join(name.split("_", 3)[:3])
+    if case.startswith("vram_") and case in CASES:
+        sizes = {trial["bytes"] for trial in entry["trials"]
+                 if "value" in trial and trial.get("bytes") is not None}
+        if sizes and sizes != {CASES[case][1]}:
+            actual = ", ".join(f"{size:,}" for size in sorted(sizes))
+            text += f" · measured {actual} bytes"
+    return text
 
 
 def llm_workload(data):
+    def digest_key(value):
+        digest = share.digest(value)
+        return digest.lower() if digest is not None else value
+
     runtime = data.get("runtime", {})
     artifacts = data.get("artifacts", {})
     # Different source and release builds can target different GPU
     # instructions even when they share a llama.cpp commit.
-    return (data.get("model", {}).get("sha256"), data.get("compute_capability"),
+    return (digest_key(data.get("model", {}).get("sha256")), data.get("compute_capability"),
             runtime.get("tag"), runtime.get("origin"), runtime.get("version"),
-            {key: value["sha256"] for key, value in artifacts.items() if key != "model"})
+            {key: digest_key(value["sha256"]) for key, value in artifacts.items() if key != "model"})
 
 
 def group_metrics(names):
@@ -1520,11 +1564,12 @@ def metric_comparison(a, b, min_effect, context=None):
     rows = {}
     for name in a["metrics"].keys() | b["metrics"].keys():
         left, right = a["metrics"].get(name), b["metrics"].get(name)
+        exception = metric_comparison_exception(name)
         have_left, have_right = (bool(entry and entry["stats"]) for entry in (left, right))
         # The cache state during the timed load cannot be confirmed, so keep
         # the raw timings visible and unranked.
-        if (have_left or have_right) and name.startswith("llm_") and name.endswith("_load_ms"):
-            rows[name] = (None, "not comparable")
+        if (have_left or have_right) and exception == "not comparable":
+            rows[name] = (None, exception)
             continue
         if not (have_left and have_right):
             rows[name] = (None, "failed on one side" if have_left != have_right else "unavailable")
@@ -1543,14 +1588,14 @@ def metric_comparison(a, b, min_effect, context=None):
         median_b, p95_b = comparison_stats(right)
         delta = median_b - median_a
         spread = max(p95_a - median_a, p95_b - median_b)
-        ratio = bb["median"] / aa["median"]
+        ratio = number(bb["median"] / aa["median"], f"{name} ratio")
         if name in failed_metrics or left["status"] != "ok" or right["status"] != "ok":
             verdict = "partial"
         elif (100 * abs(delta) <= median_a * Fraction(str(min_effect)) or
               (median_a / 2 <= median_b <= 2 * median_a and abs(delta) <= spread)):
             verdict = "within noise"
-        elif name.endswith("_model_mib"):
-            verdict = "buffer size differs"
+        elif exception:
+            verdict = exception
         else:
             better = (delta > 0) == (left["direction"] == "higher")
             verdict = "better" if better else "worse"
@@ -1594,7 +1639,10 @@ def digest_rows(a, b=None, context=None):
             if not (first and second):
                 verdict = "failed on one side"
             else:
-                verdict = "output matches" if first == second else "output differs"
+                same_digest = first == second or (
+                    share.digest(first) is not None and first.lower() == second.lower()
+                )
+                verdict = "output matches" if same_digest else "output differs"
                 if backend in mismatches:
                     verdict += " (different workloads)"
         yield escape_md(backend), escape_md(first or "missing"), escape_md(second or "missing"), verdict
@@ -1634,12 +1682,12 @@ def render_tables(a, b=None, min_effect=DEFAULT_MIN_EFFECT, context=None):
             lines.extend(("| Metric | Result |", "| --- | ---: |"))
         for name in members:
             label = escape_md(name) + (" [1]" if name in flagged else "")
-            first = cell(a["metrics"].get(name))
+            first = cell(a["metrics"].get(name), name)
             if b:
                 ratio, verdict = rows[name]
                 if verdict == "not comparable":
                     verdict = f"{verdict} [{cache_note}]"
-                second = cell(b["metrics"].get(name))
+                second = cell(b["metrics"].get(name), name)
                 lines.append(f"| {label} | {first} | {second} | "
                              f"{ratio_text(ratio) if ratio is not None else '—'} | {verdict} |")
             else:
@@ -1676,6 +1724,15 @@ def compare(a, b, min_effect=DEFAULT_MIN_EFFECT):
     return render_tables(a, b, min_effect)
 
 
+def read_compare_capture(path):
+    try:
+        report = loads(path.read_text())
+        validate(report)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+    return report
+
+
 def sharing_header(runs):
     lines = []
     for index, run in enumerate(runs):
@@ -1683,8 +1740,9 @@ def sharing_header(runs):
         label = ("A", "B")[index] if len(runs) == 2 else "Run"
         cc = driver["compute_capability"]
         gpu = [driver["architecture"], f"compute {cc[0]}.{cc[1]}" if cc else None,
-               human_value(driver["vram_bytes"] / cuda.MIB, "MiB") if driver["vram_bytes"] else None,
+               human_value(driver["vram_bytes"] / cuda.MIB, "MiB") if driver["vram_bytes"] is not None else None,
                driver["pci_device_id"]]
+        cuda_api = driver["cuda_driver_api"]
         tool_line = f"Benchmark tool {tool['version'] or 'unknown'}"
         if commit := tool["git_commit"]:
             tool_line += f" · git `{commit}`"
@@ -1693,7 +1751,7 @@ def sharing_header(runs):
             f"{tool_line}  ",
             f"Module version {driver['module_version'] or 'unknown'} · "
             f"{driver['distro'] or 'unknown distro'} {driver['distro_version'] or ''} · "
-            f"kernel {driver['kernel']} · CUDA driver API {driver['cuda_driver_api'] or 'unknown'}  ",
+            f"kernel {driver['kernel']} · CUDA driver API {cuda_api if cuda_api is not None else 'unknown'}  ",
             f"{persistence_label(driver)}  ",
         ))
         options = ["python3 tools/driver_bench.py run"]
@@ -1725,14 +1783,23 @@ def sharing_header(runs):
     return "\n".join(lines) + "\n"
 
 
+def llm_excluded_by_settings(settings):
+    args = argparse.Namespace(**({"skip": [], "llm": True} | settings))
+    # Older captures may omit --only, which can select LLM without --llm.
+    if "only" not in settings:
+        args.llm = True
+    return selection_reason(args, "llm_cuda") is not None
+
+
 def field_report_tables(original, runs, min_effect, context, comparison):
     llm_names = {name for case in GROUPS["LLM"] for name in metric_names(case)}
     opted_out = [
-        not run.get("llm") and all(
+        llm_excluded_by_settings(shared["settings"])
+        and not run.get("llm") and all(
             trial.get("error", {}).get("code") == "user_skipped"
             for name in llm_names & run["metrics"].keys() for trial in run["metrics"][name]["trials"]
         )
-        for run in original
+        for run, shared in zip(original, runs, strict=True)
     ]
     if all(opted_out):
         without_llm = [{**run, "metrics": {name: row for name, row in run["metrics"].items()
@@ -1772,7 +1839,7 @@ def write_sharing_report(args):
     outputs = [output / "report.md", output / "result.json"]
     if args.field_report:
         outputs.append(output / "field-report-benchmark.md")
-    if {path.resolve() for path in sources} & {path.resolve() for path in outputs}:
+    if report_overwrites_input(sources, outputs):
         raise ValueError("--out-dir would overwrite an input capture")
     for path in outputs:
         if not path.is_symlink() and path.is_dir():
@@ -1925,8 +1992,22 @@ def parse_args(argv):
     return args
 
 
+def report_overwrites_input(sources, outputs):
+    if {path.resolve() for path in sources} & {path.resolve() for path in outputs}:
+        return True
+    # Resolved spelling can still differ on case-insensitive filesystems. A
+    # separate hard link is safe: save_text replaces only that directory entry.
+    return any(output.exists() and output.samefile(source)
+               and (output.stat().st_nlink == 1
+                    or str(output.resolve()).casefold() == str(source.resolve()).casefold())
+               for output in outputs for source in sources)
+
+
 def save_report(path, report):
-    save_text(path, json.dumps(report, indent=2, allow_nan=False) + "\n")
+    try:
+        save_text(path, json.dumps(report, indent=2, allow_nan=False) + "\n")
+    except OSError as exc:
+        raise OSError(exc.errno, exc.strerror or str(exc), path) from exc
 
 
 def save_text(path, text):
@@ -1937,8 +2018,13 @@ def save_text(path, text):
             stream.write(text)
             stream.close()
             pending.replace(path)
-        finally:
-            pending.unlink(missing_ok=True)
+        except BaseException:
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError:
+                # Preserve the write or replace failure if cleanup also fails.
+                pass
+            raise
 
 
 def main(argv=None):
@@ -1951,7 +2037,7 @@ def main(argv=None):
 
     args = parse_args(argv)
     if args.list:
-        print(json.dumps(test_catalogue(), indent=2) if args.json else test_list())
+        print(json.dumps(test_catalogue(), indent=2) if args.json else test_list(include_metrics=True))
         return 0
     try:
         if args.mode == "check-module":
@@ -1962,7 +2048,9 @@ def main(argv=None):
             print("Reload plan checked. PCI bindings and active references are checked separately at unload.")
             return 0
         if args.mode == "compare":
-            print(compare(loads(args.a.read_text()), loads(args.b.read_text()), args.min_effect), end="")
+            baseline = read_compare_capture(args.a)
+            candidate = read_compare_capture(args.b)
+            print(render_tables(baseline, candidate, args.min_effect), end="")
             return 0
         if args.mode == "report":
             write_sharing_report(args)

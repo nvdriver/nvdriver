@@ -109,12 +109,18 @@ def collect(root: Path, tmp: Path, tag: str):
         line.split(" ", 1)
         for line in _run_bounded([str(exe)], timeout=PROBE_TIMEOUT, check=True).stdout.splitlines()
     )
+    missing = sorted(ioctls.keys() - numbers.keys())
+    if missing:
+        raise SystemExit(f"{tag}: missing ioctl probe results: {', '.join(missing)}")
     # one number, one command: two names on one number leave the command unidentified
     by_number = {}
     for name, number in numbers.items():
         if number in by_number:
             raise SystemExit(f"{tag}: {by_number[number]} and {name} are both ioctl {int(number):#x}")
         by_number[number] = name
+    unexpected = sorted(numbers.keys() - ioctls.keys())
+    if unexpected:
+        raise SystemExit(f"{tag}: unexpected ioctl probe results: {', '.join(unexpected)}")
     cmd = ["gdb", "-batch", "-nx"]
     for t in types:
         cmd += ["-ex", f"echo @@{t}\\n", "-ex", f"ptype /o {t}"]
@@ -235,8 +241,10 @@ def main() -> int:
         if name not in n6 or name not in n5:
             diffs += 1
             where = "only580" if name not in n6 else "only615"
-            print(f"{where:7s} {int(n5.get(name, n6.get(name))):#010x} {name}")
             layout = (l5 if name not in n6 else l6).get(t)
+            sizes = re.findall(r"total size \(bytes\):\s*(\d+)", layout or "") if name in n6 else []
+            size_note = f" ({sizes[-1]} bytes)" if sizes else ""
+            print(f"{where:7s} {int(n5.get(name, n6.get(name))):#010x} {name}{size_note}")
             if name in args.show and layout:
                 print("        " + layout.replace("\n", "\n        "))
             continue

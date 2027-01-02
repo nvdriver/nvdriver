@@ -328,6 +328,17 @@ class DriverBenchTest(unittest.TestCase):
         right["driver"]["kernel"] = "different kernel"
         self.assertNotIn("| better |", bench.compare(left, right))
 
+    def test_compare_vram_displays_actual_fallback_size(self):
+        name = "vram_3072_mib_first_touch_us"
+        size = 1024 * cuda.MIB
+        left = capture("nvidia", {name: samples([40] * 5, size)})
+        right = capture("nvidia_rs", {name: samples([10] * 5, size)})
+        self.assertIn(
+            f"| {name} | 40 us (p95 40 us) · measured {size:,} bytes | "
+            f"10 us (p95 10 us) · measured {size:,} bytes | 0.250× | better |",
+            bench.compare(left, right),
+        )
+
     def test_compare_cli_uses_saved_json_with_different_reported_vram(self):
         vram = 3_920_000_000
         with tempfile.TemporaryDirectory() as tmp:
@@ -343,6 +354,20 @@ class DriverBenchTest(unittest.TestCase):
         self.assertIn("| 0.500× | better |", result.stdout)
         self.assertIn("1 better / 0 worse / 0 within noise / 0 unavailable", result.stdout)
         self.assertNotIn("different workloads", result.stdout)
+
+    def test_compare_cli_identifies_capture_with_unsupported_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline, candidate = (Path(tmp) / name for name in ("stock.json", "nvdriver.json"))
+            valid = capture("nvidia", {"init_us": samples([10] * 5)})
+            for invalid in (baseline, candidate):
+                with self.subTest(invalid=invalid):
+                    for path in (baseline, candidate):
+                        report = {**valid, "schema": 2} if path == invalid else valid
+                        path.write_text(json.dumps(report))
+                    with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+                        self.assertEqual(bench.main(["compare", str(baseline), str(candidate)]), 1)
+                    self.assertEqual(stdout.getvalue(), "")
+                    self.assertIn(f"{invalid}: unsupported driver benchmark schema", stderr.getvalue())
 
     def test_combined_results_compare_equivalent_pci_id_spellings(self):
         stock = capture("nvidia", {"init_us": samples([40] * 5)})
@@ -581,6 +606,58 @@ class DriverBenchTest(unittest.TestCase):
             self.assertTrue(by_name["module"]["unloads_driver"])
             self.assertIn("--pci-bdf only labels", by_name["module"]["ask_user"])
             self.assertIn("previously unbound", by_name["module"]["ask_user"])
+
+    def test_catalogue_metric_declarations(self):
+        names = {
+            case: [f"{case}_{name}" if case.startswith("vram_") or case in bench.HMM_SIZES else name
+                   for name in declared]
+            for case, (_, _, declared) in bench.CASES.items()
+        }
+        names.update({case: [f"{case}_wall_us"] for case in bench.TOOLS})
+        names["module"] = list(bench.MODULE_METRICS)
+        names["llm"] = [
+            f"llm_{backend}_{name}" for backend in ("cuda", "vulkan") for name in bench.llm.METRICS
+            if backend == "cuda" or name != "cuda_model_mib"
+        ]
+        units = {"us": ("us", "lower"), "s": ("pages/s", "higher"),
+                 "gbps": ("GB/s", "higher"), "tps": ("tokens/s", "higher"),
+                 "ms": ("ms", "lower"), "mib": ("MiB", "lower")}
+        expected = {}
+        for case, metrics in names.items():
+            expected[case] = []
+            for name in metrics:
+                unit, direction = units[name.rsplit("_", 1)[1]]
+                expected[case].append({"name": name, "unit": unit, "direction": direction,
+                                       "ranked": not name.endswith(("_load_ms", "_model_mib"))})
+        self.assertEqual({row["name"]: row["metrics"] for row in bench.test_catalogue()}, expected)
+        lines = [line.partition(" | Metrics: ") for line in bench.test_list(include_metrics=True).splitlines()]
+        self.assertEqual([heading for heading, _, _ in lines], bench.test_list().splitlines())
+        for heading, _, metrics in lines:
+            case = heading.split()[0]
+            self.assertEqual(metrics, ", ".join(
+                f"{metric['name']} ({metric['unit']}, "
+                f"{metric['direction'] if metric['ranked'] else 'unranked'})" for metric in expected[case]))
+
+    def test_catalogue_agrees_with_report_units_and_ranking(self):
+        examples = {
+            "init_us": ("us", "lower", True, "2 ms", "better"),
+            "d2d_gbps": ("GB/s", "higher", True, "2000 GB/s", "worse"),
+            "managed_gpu_first_touch_pages_per_s": ("pages/s", "higher", True, "2 k pages/s", "worse"),
+            "llm_cuda_tg128_tps": ("tokens/s", "higher", True, "2000 tokens/s", "worse"),
+            "llm_cuda_load_ms": ("ms", "lower", False, "2 s", "not comparable"),
+            "llm_cuda_cuda_model_mib": ("MiB", "lower", False, "2000 MiB", "buffer size differs"),
+        }
+        catalogue = {metric["name"]: metric for case in bench.test_catalogue() for metric in case["metrics"]}
+        left, right = (capture(module, {name: samples([value]) for name in examples}, reps=1)
+                       for module, value in (("nvidia", 2000), ("nvidia_rs", 1000)))
+        report = bench.compare(left, right)
+        for name, (unit, direction, ranked, display, verdict) in examples.items():
+            with self.subTest(metric=name):
+                entry = catalogue[name]
+                self.assertEqual((entry["unit"], entry["direction"], entry["ranked"]), (unit, direction, ranked))
+                row = next(line for line in report.splitlines() if line.startswith(f"| {name} |"))
+                self.assertTrue(row.startswith(f"| {name} | {display} ("), row)
+                self.assertEqual(row.split("|")[-2].strip().removesuffix(" [1]"), verdict)
 
     def test_noninteractive_capture_never_prompts(self):
         result = capture("nvidia", {"init_us": samples([100] * 5)})
@@ -1039,6 +1116,17 @@ class DriverBenchTest(unittest.TestCase):
             self.assertEqual(report["stop"], failure)
             self.assertIn(message, output.getvalue())
 
+    def test_compare_llm_workload_ignores_digest_hex_case(self):
+        name = "llm_cuda_tg128_tps"
+        baseline = capture("nvidia", {name: samples([100] * 5)})
+        candidate = capture("nvidia_rs", {name: samples([125] * 5)})
+        for report, model, binary in ((baseline, "ab", "cd"), (candidate, "AB", "CD")):
+            report["llm"] = {"cuda": {"model": {"sha256": model * 32},
+                                     "artifacts": {"llama-bench": {"sha256": binary * 32}}}}
+        self.assertIn("| 1.250× | better |", bench.compare(baseline, candidate))
+        candidate["llm"]["cuda"]["artifacts"]["llama-bench"]["sha256"] = "ef" * 32
+        self.assertIn("| — | different workloads |", bench.compare(baseline, candidate))
+
     def test_compare_llm_rates_and_output_digest(self):
         metric = "llm_cuda_pp512_tps"
         left = capture("nvidia", {metric: samples([200] * 5)})
@@ -1049,6 +1137,8 @@ class DriverBenchTest(unittest.TestCase):
         self.assertIn(f"| {metric} | 200 tokens/s", compared)
         self.assertIn("| 1.100× | better |", compared)
         self.assertIn("output differs", compared)
+        right["llm"]["cuda"]["output_sha256"] = "A" * 64
+        self.assertIn("output matches", bench.compare(left, right))
         note = " ".join(llm.DISCLAIMER)
         self.assertEqual(compared.count(note), 1)
         self.assertLess(compared.index(f"| {metric} |"), compared.index(note))
@@ -1158,6 +1248,15 @@ class DriverBenchTest(unittest.TestCase):
         right = capture("nvidia_rs", {name: samples([0.2] * 4 + [12], 32)})
         self.assertEqual(bench.metric_comparison(left, right, 5)[name][1], "worse")
         self.assertEqual(bench.metric_comparison(left, right, 99)[name][1], "within noise")
+
+    def test_compare_rejects_unrepresentable_bandwidth_ratio(self):
+        name = "d2d_gbps"
+        for stock, candidate in ((1e-300, 1e300), (1e300, 1e-300)):
+            with self.subTest(stock=stock, candidate=candidate):
+                left = capture("nvidia", {name: samples([stock] * 5, 32)})
+                right = capture("nvidia_rs", {name: samples([candidate] * 5, 32)})
+                with self.assertRaisesRegex(ValueError, "invalid d2d_gbps ratio"):
+                    bench.compare(left, right)
 
     def test_effect_floor_is_inclusive_in_both_directions(self):
         name = "warm_context_cycle_us"
@@ -1362,6 +1461,18 @@ class DriverBenchTest(unittest.TestCase):
             self.assertIn("| [single](ada/single.json) |", summary)
             self.assertFalse((destination.parent / "COMBINED.md").exists())
 
+    def test_sharing_report_rejects_non_object_allocation_fallback(self):
+        name = "vram_64_mib_alloc_us"
+        report = capture("nvidia", {name: samples([10] * 5, 64 * cuda.MIB)})
+        report["metrics"][name]["trials"][0]["fallbacks"] = [None]
+        with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()) as stderr:
+            path = Path(tmp) / "capture.json"
+            out = Path(tmp) / "out"
+            path.write_text(json.dumps(report))
+            self.assertEqual(bench.main(["report", str(path), "--out-dir", str(out)]), 1)
+            self.assertIn(f"invalid allocation fallbacks for {name}", stderr.getvalue())
+            self.assertFalse(out.exists())
+
     def test_report_checks_all_output_paths_before_replacing_existing_report(self):
         run = capture("nvidia_rs", {"init_us": samples([40] * 5)})
         with tempfile.TemporaryDirectory() as directory:
@@ -1428,6 +1539,44 @@ class DriverBenchTest(unittest.TestCase):
             self.assertEqual(field.count("--llm --llm-backend cuda"), 1)
             result = json.loads((root / "result.json").read_text())
             self.assertFalse(result["runs"][0]["settings"]["llm"])
+
+    def test_field_report_only_labels_saved_llm_exclusions_as_opted_out(self):
+        for selection, excluded in (
+            ({}, False),
+            ({"llm": False}, False),
+            ({"llm_backend": "cuda"}, False),
+            ({"skip": ["llm"], "llm_backend": "vulkan"}, True),
+            ({"only": ["cold"], "llm_backend": "both"}, True),
+            ({"llm": False, "only": []}, True),
+        ):
+            with self.subTest(selection=selection):
+                run = capture("nvidia", {"init_us": samples([100] * 5)})
+                run["settings"] = {"repetitions": 5, "timeout_s": 30, **selection}
+                with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+                    source = Path(tmp) / "input.json"
+                    source.write_text(json.dumps(run))
+                    self.assertEqual(bench.main(["report", str(source), "--field-report", "--out-dir", tmp]), 0)
+                    field = (Path(tmp) / "field-report-benchmark.md").read_text()
+                self.assertEqual("LLM test: not run (opted out)" in field, excluded)
+                self.assertEqual("LLM greedy output digest unavailable." in field, not excluded)
+
+    def test_field_report_does_not_call_missing_requested_backend_opted_out(self):
+        cuda_metric, vulkan_metric = "llm_cuda_tg128_tps", "llm_vulkan_tg128_tps"
+        a = capture("nvidia", {cuda_metric: samples([100] * 5)})
+        b = capture("nvidia_rs", {vulkan_metric: samples([200] * 5)})
+        b["settings"].update(llm=True, llm_backend="vulkan")
+        for runs in ((a, b), (b, a)):
+            self.assertEqual(bench.metric_comparison(*runs, bench.DEFAULT_MIN_EFFECT),
+                             dict.fromkeys((cuda_metric, vulkan_metric), (None, "failed on one side")))
+        b["metrics"].clear()
+        runs = (a, b)
+        comparison = bench.compare(*runs)
+        context = bench.comparison_context(*runs)
+        for selector in ({"llm": True}, {"llm": False, "only": ["llm"]}):
+            with self.subTest(selector=selector):
+                b["settings"].update(selector)
+                _, note = bench.field_report_tables(runs, runs, bench.DEFAULT_MIN_EFFECT, context, comparison)
+                self.assertNotIn("opted out", note)
 
     def test_sharing_report_renders_legacy_llm_capture_and_preserves_new_metadata(self):
         metric = "llm_cuda_tg128_tps"

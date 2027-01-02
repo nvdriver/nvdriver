@@ -428,6 +428,9 @@ copy `result.json` to the exact suggested repository path printed by the
 tool. If you already generated a local report with `./result.json`, regenerate
 it without the override before using it under `docs/`.
 
+Missing LLM results from older captures do not establish that LLM was opted
+out. The report uses saved test selection to identify an opt-out.
+
 The tool never uploads results. Use the Benchmark field of the existing
 GPU bring-up issue form, or include the result in a field report PR.
 [Contribute benchmark results](../benchmarks/results/README.md) · [Field report guide](FIELD_REPORTS.md)
@@ -435,6 +438,11 @@ GPU bring-up issue form, or include the result in a field report PR.
 ## For AI agents and scripts
 
 - Read `python3 tools/driver_bench.py --list --json` for the test catalogue.
+  Each entry's `metrics` array gives the names, units and directions also
+  shown in the text catalogue. The `llm` entry includes both CUDA and Vulkan
+  metrics. Directions describe capture metadata. The JSON field `ranked`
+  indicates whether a metric can enter speed rankings; the text catalogue
+  labels model load times and model buffer sizes `unranked`.
   Download sizes and timings are estimates for the default test configuration.
 - Ask the user before enabling an opt-in or driver-unloading test. Use
   the catalogue’s `ask_user` text and pass `--yes` only with their consent.
