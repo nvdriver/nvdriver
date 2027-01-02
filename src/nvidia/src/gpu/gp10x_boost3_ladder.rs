@@ -447,13 +447,26 @@ pub struct Boost3Ladder {
     points: [OperatingPoint; MAX_LADDER_POINTS],
     len: usize,
     rated_idx: usize,
+    curve_generation: u64,
 }
 
 impl PartialEq for Boost3Ladder {
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len
-            && self.rated_idx == other.rated_idx
-            && self.points[..self.len] == other.points[..other.len]
+        if self.len != other.len
+            || self.rated_idx != other.rated_idx
+            || self.curve_generation != other.curve_generation
+        {
+            return false;
+        }
+        // Element-by-element comparison avoids slice `==` (`memcmp` GOT relocation) in kernel code.
+        let mut i = 0usize;
+        while i < self.len {
+            if self.points[i] != other.points[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 }
 
@@ -576,7 +589,13 @@ impl Boost3Ladder {
             points: [ZERO_POINT; MAX_LADDER_POINTS],
             len: 0,
             rated_idx: 0,
+            curve_generation: 0,
         }
+    }
+
+    /// Evaluated VF curve generation bound to this ladder (`0` when empty or unbound).
+    pub const fn curve_generation(&self) -> u64 {
+        self.curve_generation
     }
 
     pub const fn len(&self) -> usize {
@@ -592,55 +611,98 @@ impl Boost3Ladder {
         self.get(self.rated_idx)
     }
 
-    /// True when the ladder is populated and its anchored rated point satisfies `required_rated`
-    /// (rail supports `required_rated.rail` and clocks do not exceed `required_rated.clocks`).
-    /// Returns `false` for an empty or stale ladder whose boost rungs may carry voltages below a
-    /// warmer `stored_rated`.
-    pub fn is_fresh_for(&self, required_rated: OperatingPoint) -> bool {
-        self.rated_point().is_some_and(|lr| {
-            rail_supports(lr.rail, required_rated.rail)
-                && clocks_at_or_below(lr.clocks, required_rated.clocks)
-        })
+    /// True when the ladder is populated, bound to the current non-zero evaluated VF
+    /// `curve_generation`, and its anchored rated point satisfies `required_rated` (rail supports
+    /// `required_rated.rail` and clocks do not exceed `required_rated.clocks`). Requiring the
+    /// exact curve generation ensures a warm VF refresh that raises an above-rated row's voltage
+    /// without changing the rated anchor still invalidates stale boost rungs until rebuilt.
+    pub fn is_fresh_for(&self, required_rated: OperatingPoint, curve_generation: u64) -> bool {
+        curve_generation != 0
+            && self.curve_generation == curve_generation
+            && self.rated_point().is_some_and(|lr| {
+                rail_supports(lr.rail, required_rated.rail)
+                    && clocks_at_or_below(lr.clocks, required_rated.clocks)
+            })
     }
 
-    /// Clear the ladder when it is stale relative to `required_rated`, preventing any stale boost
-    /// entries from being read until the ladder is rebuilt against the refreshed VF curve.
+    /// Clear the ladder when it is stale relative to `(required_rated, curve_generation)`,
+    /// preventing any stale boost entries from being read until rebuilt against the new VF curve.
     /// Returns `true` if a populated stale ladder was cleared.
-    pub fn invalidate_if_stale(&mut self, required_rated: OperatingPoint) -> bool {
-        if self.len > 0 && !self.is_fresh_for(required_rated) {
+    pub fn invalidate_if_stale(
+        &mut self,
+        required_rated: OperatingPoint,
+        curve_generation: u64,
+    ) -> bool {
+        if self.len > 0 && !self.is_fresh_for(required_rated, curve_generation) {
             self.len = 0;
             self.rated_idx = 0;
+            self.curve_generation = 0;
             true
         } else {
             false
         }
     }
 
-    /// Return entry `idx` only when the ladder is fresh for `required_rated` (preventing boost
-    /// selection from a stale cold ladder whose above-rated entries sit below a warmer
-    /// `required_rated.rail`).
+    /// Return entry `idx` only when the ladder is fresh for `(required_rated, curve_generation)`
+    /// (preventing boost selection from a stale ladder after any VF refresh).
     pub fn get_for_rated(
         &self,
         idx: usize,
         required_rated: OperatingPoint,
+        curve_generation: u64,
     ) -> Option<OperatingPoint> {
-        if !self.is_fresh_for(required_rated) {
+        if !self.is_fresh_for(required_rated, curve_generation) {
             return None;
         }
         self.get(idx)
     }
 
     /// Like [`Self::cap_index_for_voltage`], but returns `None` when the ladder is stale for
-    /// `required_rated` so callers cannot select boost rungs before rebuilding the ladder.
+    /// `(required_rated, curve_generation)` so callers cannot select boost rungs before rebuilding.
     pub fn cap_index_for_rated_voltage(
         &self,
         required_rated: OperatingPoint,
+        curve_generation: u64,
         vrel_uv: u32,
     ) -> Option<usize> {
-        if !self.is_fresh_for(required_rated) {
+        if !self.is_fresh_for(required_rated, curve_generation) {
             return None;
         }
         Some(self.cap_index_for_voltage(vrel_uv))
+    }
+
+    /// Populate the ladder from an evaluated VF curve and bind it to the caller's non-zero
+    /// `curve_generation` counter. Fails closed (`len = 0, curve_generation = 0`) on error or
+    /// `curve_generation == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn populate_from_curve_for_generation(
+        &mut self,
+        rom: &[u8],
+        fll: &[u8],
+        status: &[u8],
+        regulator: &ThermalVid,
+        rated_peak: OperatingPoint,
+        factory_delta_khz: i32,
+        vrel_uv: u32,
+        curve_generation: u64,
+    ) -> Result<usize, NvStatus> {
+        if curve_generation == 0 {
+            self.len = 0;
+            self.rated_idx = 0;
+            self.curve_generation = 0;
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let n = self.populate_from_curve(
+            rom,
+            fll,
+            status,
+            regulator,
+            rated_peak,
+            factory_delta_khz,
+            vrel_uv,
+        )?;
+        self.curve_generation = curve_generation;
+        Ok(n)
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -648,15 +710,9 @@ impl Boost3Ladder {
     }
 
     pub fn get(&self, idx: usize) -> Option<OperatingPoint> {
-        if idx < self.len {
-            Some(self.points[idx])
-        } else {
-            None
-        }
+        (idx < self.len).then(|| self.points[idx])
     }
 
-    /// Highest ladder index whose core clock is at or below `gpc_khz`, returning `None`
-    /// when the ladder is empty or every populated entry sits strictly above `gpc_khz`.
     pub fn index_at_or_below(&self, gpc_khz: u32) -> Option<usize> {
         self.points
             .iter()
@@ -738,6 +794,7 @@ impl Boost3Ladder {
     ) -> Result<usize, NvStatus> {
         self.len = 0;
         self.rated_idx = 0;
+        self.curve_generation = 0;
 
         if max_boost_gpc2_mhz == 0
             || max_boost_gpc2_mhz > MAX_BOOST3_GPC2_MHZ
@@ -2806,8 +2863,9 @@ mod tests {
             },
         };
         let mut ladder = Boost3Ladder::empty();
-        ladder
-            .populate_from_curve(
+        // Zero generation is rejected and leaves ladder empty.
+        assert_eq!(
+            ladder.populate_from_curve_for_generation(
                 &rom,
                 &fll_group,
                 &cold_status,
@@ -2815,6 +2873,75 @@ mod tests {
                 boot_peak,
                 152_000,
                 1_068_750,
+                0,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(ladder, Boost3Ladder::empty());
+        let gen1 = 1u64;
+        ladder
+            .populate_from_curve_for_generation(
+                &rom,
+                &fll_group,
+                &cold_status,
+                &test_regulator(),
+                boot_peak,
+                152_000,
+                1_068_750,
+                gen1,
+            )
+            .unwrap();
+        assert_eq!(ladder.curve_generation(), gen1);
+        assert!(ladder.is_fresh_for(boot_peak, gen1));
+
+        // Unchanged rated anchor (3164 MHz @ 843.75 mV) with a new evaluated VF generation (`gen2`)
+        // whose above-rated boost row 40 increased from 850 mV to 875 mV: gated lookups for `gen2`
+        // MUST reject the stale `gen1` ladder before rebuilding, even though `rated_point()` matches.
+        let gen2 = 2u64;
+        let boost1_idx = ladder.rated_idx() + 1;
+        let gen1_boost1 = ladder.get_for_rated(boost1_idx, boot_peak, gen1).unwrap();
+        assert_eq!(gen1_boost1.rail.target_uv, 850_000);
+        assert!(!ladder.is_fresh_for(boot_peak, gen2));
+        assert_eq!(ladder.get_for_rated(boost1_idx, boot_peak, gen2), None);
+        assert_eq!(
+            ladder.cap_index_for_rated_voltage(boot_peak, gen2, 1_068_750),
+            None
+        );
+        let mut warm_boost_status = cold_status.clone();
+        for i in 40usize..usize::from(LUT_POINTS) {
+            let off = 0x110 + i * 0xa0;
+            let uv = 450_000 + (i as u32) * 10_000 + 25_000;
+            warm_boost_status[off + 16..off + 20].copy_from_slice(&uv.to_le_bytes());
+        }
+        ladder
+            .populate_from_curve_for_generation(
+                &rom,
+                &fll_group,
+                &warm_boost_status,
+                &test_regulator(),
+                boot_peak,
+                152_000,
+                1_068_750,
+                gen2,
+            )
+            .unwrap();
+        assert!(ladder.is_fresh_for(boot_peak, gen2));
+        let gen2_boost1 = ladder
+            .get_for_rated(ladder.rated_idx() + 1, boot_peak, gen2)
+            .unwrap();
+        assert_eq!(gen2_boost1.rail.target_uv, 875_000);
+
+        // Restore gen1 cold ladder for the warm-rated-shift checks below.
+        ladder
+            .populate_from_curve_for_generation(
+                &rom,
+                &fll_group,
+                &cold_status,
+                &test_regulator(),
+                boot_peak,
+                152_000,
+                1_068_750,
+                gen1,
             )
             .unwrap();
         let mut stored_rated = boot_peak;
@@ -2854,17 +2981,19 @@ mod tests {
             select_rated_operating_point(boot_peak, Some((&ladder, refreshed))),
             warm_live
         );
-        assert!(!ladder.is_fresh_for(refreshed));
-        assert_eq!(ladder.get_for_rated(cold_boost_idx, refreshed), None);
+        let gen3 = 3u64;
+        assert!(!ladder.is_fresh_for(refreshed, gen1));
+        assert!(!ladder.is_fresh_for(refreshed, gen3));
+        assert_eq!(ladder.get_for_rated(cold_boost_idx, refreshed, gen3), None);
         assert_eq!(
-            ladder.cap_index_for_rated_voltage(refreshed, 1_068_750),
+            ladder.cap_index_for_rated_voltage(refreshed, gen3, 1_068_750),
             None
         );
         // Clearing a stale populated ladder via `invalidate_if_stale` makes it compare equal to
         // `Boost3Ladder::empty()` (manual `PartialEq` ignores unpublished trailing slots).
         let mut stale_copy = Boost3Ladder::empty();
         stale_copy
-            .populate_from_curve(
+            .populate_from_curve_for_generation(
                 &rom,
                 &fll_group,
                 &cold_status,
@@ -2872,10 +3001,11 @@ mod tests {
                 boot_peak,
                 152_000,
                 1_068_750,
+                gen1,
             )
             .unwrap();
         assert_eq!(stale_copy, ladder);
-        assert!(stale_copy.invalidate_if_stale(refreshed));
+        assert!(stale_copy.invalidate_if_stale(refreshed, gen3));
         assert!(stale_copy.is_empty());
         assert_eq!(stale_copy, Boost3Ladder::empty());
         // Downward-clock `stored_rated` before ladder rebuild -> stale higher-clock ladder rejected.
@@ -2888,7 +3018,7 @@ mod tests {
         // even when the warm ladder has higher clocks than an earlier downward-refreshed
         // `stored_rated` at a lower voltage (2607 MHz @ 781.25 mV vs 3164 MHz @ 862.5 mV).
         ladder
-            .populate_from_curve(
+            .populate_from_curve_for_generation(
                 &rom,
                 &fll_group,
                 &warm_status,
@@ -2896,16 +3026,17 @@ mod tests {
                 refreshed,
                 152_000,
                 1_068_750,
+                gen3,
             )
             .unwrap();
         let ladder_rated = ladder.rated_point().unwrap();
         assert_eq!(ladder_rated, warm_live);
-        assert!(ladder.is_fresh_for(refreshed));
+        assert!(ladder.is_fresh_for(refreshed, gen3));
         let warm_cap_idx = ladder
-            .cap_index_for_rated_voltage(refreshed, 1_068_750)
+            .cap_index_for_rated_voltage(refreshed, gen3, 1_068_750)
             .unwrap();
         assert!(warm_cap_idx > ladder.rated_idx());
-        let warm_boost = ladder.get_for_rated(warm_cap_idx, refreshed).unwrap();
+        let warm_boost = ladder.get_for_rated(warm_cap_idx, refreshed, gen3).unwrap();
         assert!(warm_boost.rail.target_uv >= warm_live.rail.target_uv);
         // Populated warm ladder takes precedence over cold `stored_rated` (same clocks OR lower
         // clocks from an earlier downward refresh at lower voltage).
