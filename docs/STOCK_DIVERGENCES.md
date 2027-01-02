@@ -7637,6 +7637,20 @@ Existing entries keep their original numbers.
 
 ---
 
+## GK104 offline IRQ servicer
+
+### SD-5549: `gk104_irq_service::clear_pgraph_exception_leaves` clears summary latches without per-GPC/TPC/ROP unit status registers
+
+- **Stock:** `nouveau` `v7.0` `drivers/gpu/drm/nouveau/nvkm/engine/gr/gf100.c` (`gf100_gr_trap`) reads and clears per-GPC, per-TPC, and per-ROP/BE HWW status registers alongside the `PGRAPH_EXCEPTION1` (`0x400118`) and `PGRAPH_EXCEPTION2` (`0x40011c`) summary latches so sub-unit traps do not stay latched.
+- **nvdriver:** `Gk104IrqServicer::clear_pgraph_exception_leaves` clears hub HWW registers and the `0x400118`/`0x40011c`/`0x400108` summary latches only; per-GPC/TPC/ROP sub-unit registers are not yet read or cleared.
+- **Why:** The servicer is currently an offline helper with no runtime callers; topology-aware GPC/TPC/ROP decoding is deferred to a follow-up Phase B slice.
+- **Stock's likely reason:** Guess: hardware keeps `PGRAPH_EXCEPTION1`/`2` asserted until every underlying sub-unit trap status bit is cleared.
+- **Suspect it when:** Once `gk104_irq_service` is wired at runtime, a shader or GPC/TPC/ROP trap keeps `PGRAPH` asserted across `MAX_SERVICE_PASSES` (8 passes) and `thread_service` masks `PGRAPH` in `NV_PMC_INTR_MSK_0`, silencing later GR and FECS interrupts.
+- **Code:** `src/nvidia/src/gpu/gk104_irq_service.rs` (`clear_pgraph_exception_leaves`, comment `stock divergence SD-5549`).
+- **Status:** open. Before wiring a runtime caller, clear the unit status registers or disable unhandled GPC/TPC/ROP exception sources.
+
+---
+
 ## Non-GPL kernel-open adapters (#5214)
 
 ### SD-5223: Non-GPL fallbacks for pre-6.9 primary-GPU detection, bus notifiers, IOMMU domain checks, and Tegra platform driver
@@ -7753,15 +7767,3 @@ Existing entries keep their original numbers.
   with a VBIOS that is not among these.
 - **Code:** `src/nvidia/src/gpu/vfe_eval.rs` (`evaluate`, `boot_uv`; comment `Stock divergence SD-5563`).
 - **Status:** open.
-
-## GK104 offline IRQ servicer
-
-### SD-5549: `gk104_irq_service::clear_pgraph_exception_leaves` clears summary latches without per-GPC/TPC/ROP unit status registers
-
-- **Stock:** `nouveau` `v7.0` `drivers/gpu/drm/nouveau/nvkm/engine/gr/gf100.c` (`gf100_gr_trap`) reads and clears per-GPC, per-TPC, and per-ROP/BE HWW status registers alongside the `PGRAPH_EXCEPTION1` (`0x400118`) and `PGRAPH_EXCEPTION2` (`0x40011c`) summary latches so sub-unit traps do not stay latched.
-- **nvdriver:** `Gk104IrqServicer::clear_pgraph_exception_leaves` clears hub HWW registers and the `0x400118`/`0x40011c`/`0x400108` summary latches only; per-GPC/TPC/ROP sub-unit registers are not yet read or cleared.
-- **Why:** The servicer is currently an offline helper with no runtime callers; topology-aware GPC/TPC/ROP decoding is deferred to a follow-up Phase B slice.
-- **Stock's likely reason:** Guess: hardware keeps `PGRAPH_EXCEPTION1`/`2` asserted until every underlying sub-unit trap status bit is cleared.
-- **Suspect it when:** Once `gk104_irq_service` is wired at runtime, a shader or GPC/TPC/ROP trap keeps `PGRAPH` asserted across `MAX_SERVICE_PASSES` (8 passes) and `thread_service` masks `PGRAPH` in `NV_PMC_INTR_MSK_0`, silencing later GR and FECS interrupts.
-- **Code:** `src/nvidia/src/gpu/gk104_irq_service.rs` (`clear_pgraph_exception_leaves`, comment `stock divergence SD-5549`).
-- **Status:** open. Before wiring a runtime caller, clear the unit status registers or disable unhandled GPC/TPC/ROP exception sources.
