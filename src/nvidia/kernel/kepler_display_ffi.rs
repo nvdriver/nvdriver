@@ -991,6 +991,9 @@ pub unsafe extern "C" fn nv_rs_kepler_display_disable(
 /// Initializes live Kepler GK104 EVO display discovery (VBIOS PROM DCB 4.0 connectors +
 /// live DP AUX HPD & EDID read) and populates `DISP_ENGINE`.
 ///
+/// Returns `-16` (`-EBUSY`) if a Kepler display lease is already active (even for
+/// the same `gpu_id`; call `nv_rs_kepler_fini_display` first).
+///
 /// # Safety
 /// `lease` must remain valid until `nv_rs_kepler_fini_display(gpu_id)` returns
 /// a value other than `-16` (i.e. has actually released the lease).
@@ -1013,7 +1016,7 @@ pub unsafe extern "C" fn nv_rs_kepler_init_display(
     unsafe {
         let _guard = LockGuard::acquire();
         let existing = KEPLER_DISP_LEASE.load(Ordering::Acquire);
-        if !existing.is_null() && KEPLER_DISP_GPU_ID.load(Ordering::Acquire) != gpu_id {
+        if !existing.is_null() {
             return -16; // -EBUSY: single Kepler display instance already active
         }
         KEPLER_DISP_GPU_ID.store(gpu_id, Ordering::Release);
