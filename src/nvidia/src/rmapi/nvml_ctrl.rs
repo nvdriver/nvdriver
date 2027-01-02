@@ -2042,9 +2042,11 @@ fn nth_active_phys_fbpa(active_subp_mask: u32, logical_p: usize) -> usize {
 
 /// 0xc0e10101 `_nv029276rm` -> `_nv044860rm` (`NVC0E1_CTRL_CMD_FB_GET_ECC_COUNTS`, 1040 = 0x410 B).
 /// Verified in `nv-kernel.o_binary` (`0x4908d0`) and `libnvidia-ml.so.580.178.04` (`0xd7580`):
-/// clamps `[ltcSliceCount, subPartitionCount, partitionCount]`, zeroes `params[0x10..0x410]`,
-/// and writes 16 × 64-byte partition blocks where subpartitions `0..subPartitionCount` sit at
-/// `+0x20` and `+0x30` with `{ u64 corrected_sbe (+0x00), u64 uncorrected_dbe (+0x08) }`.
+/// the chip routines `_nv044867rm`/`_nv044868rm`/`_nv044869rm` overwrite the caller header with
+/// their full `[ltcSliceCount, subPartitionCount, partitionCount]` defaults (2, 2, 16/12/8),
+/// then `_nv044860rm` clamps to the hardware geometry, zeroes `params[0x10..0x410]`, and writes
+/// 16 × 64-byte partition blocks where subpartitions `0..subPartitionCount` sit at `+0x20` and
+/// `+0x30` with `{ u64 corrected_sbe (+0x00), u64 uncorrected_dbe (+0x08) }`.
 /// Maps logical partition index `p` to its physical FBPA slot via `active_subp_mask` so
 /// floorswept holes never drop higher active partitions.
 /// Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) when hardware FB geometry is unavailable, or when
@@ -2065,16 +2067,15 @@ pub fn fb_c0e1_get_ecc_counts(
     if !geo.geometry_valid || (geo.dram_ecc_enabled && !live_ecc_valid) {
         return status::NOT_SUPPORTED;
     }
-    let in_slices = get(params, 0x00);
-    let in_subp = get(params, 0x04);
-    let in_part = get(params, 0x08);
-    let parts = in_part.min(geo.partition_count.min(16));
-    let subp = in_subp.min(geo.subpartition_count.min(2));
+    // Stock overwrites the caller's room header from the chip defaults before clamping to
+    // hardware geometry; the geometry is already the clamped authority here.
+    let parts = geo.partition_count.min(16);
+    let subp = geo.subpartition_count.min(2);
     // stock divergence SD-148: 0 slices instead of fabricated zero volatile LTC counts on GP100.
     let slices = if parts == 0 || geo.ltc_ecc_enabled {
         0
     } else {
-        in_slices.min(geo.ltc_slice_count.min(2))
+        geo.ltc_slice_count.min(2)
     };
     zero_slice(&mut params[0x10..0x410]);
     if geo.dram_ecc_enabled && subp > 0 {

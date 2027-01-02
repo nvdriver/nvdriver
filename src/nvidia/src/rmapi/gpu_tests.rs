@@ -2096,13 +2096,16 @@ fn gp100_ecc_counts_come_from_c0e1_without_the_l2_counts() {
         assert_eq!(ask(ctrl_ext10::CMD_CLS_C0E1_0108, &mut enabled), 0);
         assert_eq!(word(&enabled, 0), mask);
 
-        // The request says for how many slices, subpartitions and partitions the client has room.
+        // Stock `_nv044867rm` overwrites the caller header with the chip defaults; a zero
+        // request still returns the full clamped geometry header.
         let mut counts = [0; 0x410];
-        for (index, room) in [2u32, 2, 16].into_iter().enumerate() {
-            counts[4 * index..4 * index + 4].copy_from_slice(&room.to_le_bytes());
-        }
         assert_eq!(ask(ctrl_ext10::CMD_CLS_C0E1_0101, &mut counts), status);
-        assert_eq!([0, 4, 8].map(|at| word(&counts, at)), [slices, 2, 16]);
+        let expected_header = if status == 0 {
+            [slices, 2, 16]
+        } else {
+            [0, 0, 0]
+        };
+        assert_eq!([0, 4, 8].map(|at| word(&counts, at)), expected_header);
         // Partition 3: corrected errors of subpartition 0, uncorrected of subpartition 1. Every other count is 0.
         let part = 0x10 + 3 * 0x40;
         assert_eq!([0x20, 0x38].map(|at| word(&counts, part + at)), [sbe, dbe]);
@@ -48476,11 +48479,9 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
     );
     assert_eq!(word(&mask, 0), 1);
 
-    // 0xc0e10101: clamps to (2, 2, 4) and places { u64 corrected_sbe, u64 uncorrected_dbe } at +0x20/+0x28.
+    // 0xc0e10101: overwrites the caller header with the clamped geometry (2, 2, 4) and places
+    // { u64 corrected_sbe, u64 uncorrected_dbe } at +0x20/+0x28.
     let mut counts = [0xAAu8; 0x410];
-    counts[0..4].copy_from_slice(&2u32.to_le_bytes());
-    counts[4..8].copy_from_slice(&2u32.to_le_bytes());
-    counts[8..12].copy_from_slice(&16u32.to_le_bytes());
     assert_eq!(
         ctrl(
             &mut node,
