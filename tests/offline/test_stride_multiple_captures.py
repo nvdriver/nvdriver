@@ -36,14 +36,25 @@ class StrideCaptureTests(unittest.TestCase):
 
     def test_mixed_line_endings_are_parsed(self):
         data = (
-            "# tool=cuda_stride_sweep version=1\n# sm_mhz_before=400\r\n"
-            "# label=GPU\rsection,span_bytes,stride_bytes,mreads_per_s\r"
+            "# tool=cuda_stride_sweep version=1\r\n"
+            "# label=GPU\r# sm_mhz_before=400\n"
+            "section,span_bytes,stride_bytes,mreads_per_s\r"
             "sweep,1024,64,10\rsweep,2048,64,20\n# sm_mhz_after=400\r\n"
         )
         with patch("builtins.open", side_effect=lambda *args, newline: io.StringIO(data, newline=newline)):
             header, medians, _ = load("capture.csv")
         self.assertEqual(medians, {(1024, 64): 10.0, (2048, 64): 20.0})
         self.assertEqual((header["label"], header["sm_mhz_before"], header["sm_mhz_after"]), ("GPU", "400", "400"))
+
+    def test_cr_after_label_preserves_repetition_validation(self):
+        data = (
+            "# label=GPU\r# grid=1x1 reps=2\n"
+            "section,span_bytes,stride_bytes,rep,mreads_per_s\n"
+            "sweep,1024,64,0,10\n"
+        )
+        with (patch("builtins.open", side_effect=lambda *args, newline: io.StringIO(data, newline=newline)),
+              self.assertRaisesRegex(ValueError, "1 samples, expected 2")):
+            load("capture.csv")
 
     def test_csv_parser_error_is_an_input_error(self):
         data = "section,span_bytes,stride_bytes,mreads_per_s\nsweep,1024,64," + "1" * (csv.field_size_limit() + 1)

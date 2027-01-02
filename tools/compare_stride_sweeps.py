@@ -22,6 +22,7 @@ import csv
 from fractions import Fraction
 import math
 import os
+import re
 import sys
 import tempfile
 
@@ -50,11 +51,11 @@ def load(path):
     lines = []
     for line in text.split("\n" if "\n" in text else "\r"):
         if line.startswith("# label="):
-            # Preserve embedded CR in labels, but stop at the CSV header.
-            label, sep, rest = line.partition("\rsection,")
-            lines.append(label.rstrip("\r"))
-            if sep:
-                lines.extend(("section," + rest).split("\r"))
+            # Keep embedded CR in labels, including run-header text, until metadata or CSV.
+            parts = re.split(r"\r(?=section,|# (?!tool=)\w+=)", line, maxsplit=1)
+            lines.append(parts[0].rstrip("\r"))
+            if len(parts) == 2:
+                lines.extend(parts[1].split("\r"))
         else:
             lines.extend(line.split("\r"))
     for line in lines:

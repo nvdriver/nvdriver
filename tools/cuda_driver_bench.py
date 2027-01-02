@@ -240,7 +240,7 @@ class Cuda:
         def cleanup(_exc_type, primary, _traceback):
             try:
                 self(release, value)
-            except CudaError:
+            except (CudaError, ProbeError):
                 if primary is None:
                     raise
 
