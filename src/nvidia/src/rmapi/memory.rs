@@ -6978,6 +6978,30 @@ impl<A: RmAlloc> Table<A> {
         probe.map(|_| Some(seq))
     }
 
+    /// For a huge unlocked allocation (`>= 512 MiB` and `>= 25%` of the video heap), promotes
+    /// the scrub wait target from `min_seq` to the newest pending scrub fence so the allocation
+    /// wakes after GDDR6 bandwidth has drained instead of waking at 0 MiB headroom behind an
+    /// active multi-GiB background scrub. Returns `None` for smaller allocations or when `min_seq`
+    /// is already at the frontier.
+    pub fn large_alloc_drain_frontier(
+        &self,
+        gpu: u32,
+        block: &[u8],
+        region: &VideoRegion,
+        min_seq: u32,
+    ) -> Option<u32> {
+        let params = Params::read(block);
+        let region_bytes = region.last.saturating_sub(region.base).saturating_add(1);
+        if params.size < (512 << 20)
+            || region_bytes == 0
+            || params.size.saturating_mul(4) < region_bytes
+        {
+            return None;
+        }
+        let (_, newest) = self.pending_seqs(gpu)?;
+        (newest != min_seq && scrub_seq_reached(newest, min_seq)).then_some(newest)
+    }
+
     /// The oldest and the newest seq a live span of `gpu` waits for.
     fn pending_seqs(&self, gpu: u32) -> Option<(u32, u32)> {
         let mut seqs: Option<(u32, u32)> = None;

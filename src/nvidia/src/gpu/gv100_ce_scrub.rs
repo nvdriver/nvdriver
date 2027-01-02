@@ -2581,13 +2581,18 @@ mod tests {
             panic!("unclosed `{sig}` body in ga10x_scrub.rs");
         };
 
+        let helper_at = fn_slice("fn encode_scrub_push_at(");
         let helper = fn_slice("fn encode_scrub_push(");
         let zero_vram = fn_slice("pub(crate) fn zero_vram(");
         let submit_range = fn_slice("pub(crate) fn submit_range(");
 
         assert!(
-            helper.contains("ce::encode_phys_memset_zero_push_pipelined("),
-            "encode_scrub_push must invoke encode_phys_memset_zero_push_pipelined"
+            helper_at.contains("ce::encode_phys_memset_zero_push_pipelined("),
+            "encode_scrub_push_at must invoke encode_phys_memset_zero_push_pipelined"
+        );
+        assert!(
+            helper.contains("encode_scrub_push_at("),
+            "encode_scrub_push must delegate to encode_scrub_push_at"
         );
         assert!(
             zero_vram.contains("encode_scrub_push("),

@@ -19734,7 +19734,7 @@ mod scrub_wait_tests {
             asked.set(0);
             inside.set(*wait == ScrubWait::Inside);
             if !inside.get() && runs.get() <= owes {
-                *wait = ScrubWait::Owed { gpu: 1, seq: 5 };
+                *wait = ScrubWait::Owed { gpu: 1, seq: 5, earliest: 5 };
             }
             7
         };
@@ -22654,14 +22654,19 @@ unsafe fn with_unlocked_scrub_wait<Over: Fn() -> bool>(
                 (*node).classes.scrub_wait = ScrubWait::Outside;
             }
             let result = run();
-            let ScrubWait::Owed { gpu, seq } = mem::take(&mut (*node).classes.scrub_wait) else {
+            let ScrubWait::Owed { gpu, seq, earliest } = mem::take(&mut (*node).classes.scrub_wait) else {
                 return result;
             };
             first_wait.get_or_insert_with(now_ns);
             let checked = parent(node);
             // The lock is retaken without a look at signals: this call never failed with EINTR here. A short wait
             // keeps it, as `poll_sleep` does.
-            let ended = poll_pausing(SCRUB_TIMEOUT_US, waiter(gpu, seq), || pause_without_lock());
+            let mut ended = poll_pausing(SCRUB_TIMEOUT_US, waiter(gpu, seq), || pause_without_lock());
+            // A promoted frontier may outlast the earliest fit. The earliest fit alone may free the memory, so wait
+            // for it too and run again once it has completed.
+            if !ended && earliest != seq {
+                ended = poll_pausing(SCRUB_TIMEOUT_US, waiter(gpu, earliest), || pause_without_lock());
+            }
             if !ended {
                 // The status is that of a wait that failed.
                 return result;

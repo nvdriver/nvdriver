@@ -89,19 +89,86 @@ unsafe fn slot_scratch() -> &'static mut [u32] {
     unsafe { &mut (&mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS))[..PB_SLOT_DWORDS] }
 }
 
+/// Finer 256 MiB push granularity (matching `ce::MAX_CHUNK_BYTES`) so concurrent allocators
+/// unblock as soon as each 256 MiB piece completes instead of waiting for a full 1 GiB push.
+const SCRUB_PUSH_BYTES: u64 = ce::MAX_CHUNK_BYTES;
+
+/// Multi-CE parallel scrubber lanes (up to 4 total: lane 0 + up to 3 extra disjoint-PCE async CEs).
+const MAX_EXTRA_LANES: usize = 3;
+const SCRUB_GROUP_EXTRA_BASE: u32 = 0xcaf0_0110;
+const SCRUB_CHAN_EXTRA_BASE: u32 = 0xbaba_0150;
+const SCRUB_CE_EXTRA_BASE: u32 = 0xbaba_0160;
+const EXTRA_GPFIFO_VA_BASE: u64 = 0x0000_0002_1000_0000;
+const EXTRA_VA_STRIDE: u64 = 0x0010_0000;
+const EXTRA_GPFIFO_ENTRIES: u32 = 1024;
+const EXTRA_PB_OFF: u64 = (EXTRA_GPFIFO_ENTRIES as u64) * 8;
+const EXTRA_PB_BYTES: u64 = PB_SLOT_BYTES * (EXTRA_GPFIFO_ENTRIES as u64);
+const EXTRA_SEM_OFF: u64 = EXTRA_PB_OFF + EXTRA_PB_BYTES;
+const EXTRA_RING_BYTES: u64 = EXTRA_SEM_OFF + 0x1000;
+const EXTRA_GPFIFO_ROOM: u32 = EXTRA_GPFIFO_ENTRIES - 32;
+/// 128 MiB per lane per wave (384 MiB wave across 3 disjoint-PCE lanes).
+const SCRUB_LANE_CHUNK_BYTES: u64 = 128 << 20;
+/// Idle frees at or below 1 GiB stay on lane 0 to avoid multi-CE GDDR6 contention during
+/// immediate client `first_touch`. Larger frees or backlogged queues stripe across all lanes.
+const SCRUB_MULTI_LANE_MIN_BYTES: u64 = 1024 << 20;
+const SCRUB_MULTI_LANE_BACKLOG_PUSHES: u32 = 4;
+/// Minimum bytes per lane before striping; smaller frees stay on lane 0.
+const SCRUB_STRIPE_MIN_PER_LANE: u64 = 0x0010_0000;
+
+/// Chooses whether a scrub submission should stripe across multiple disjoint-PCE CE lanes.
+#[inline]
+const fn should_use_multi_lane(lanes: usize, bytes: u64, inflight_pushes: u32) -> bool {
+    lanes > 1
+        && (bytes > SCRUB_MULTI_LANE_MIN_BYTES
+            || (bytes >= (lanes as u64).saturating_mul(SCRUB_STRIPE_MIN_PER_LANE)
+                && inflight_pushes >= SCRUB_MULTI_LANE_BACKLOG_PUSHES))
+}
+
+/// Bytes each lane but the last takes of a striped `wave`, rounded down to 4 KiB (at least 4 KiB).
+#[inline]
+fn stripe_share(wave: u64, lanes: usize) -> u64 {
+    ((wave / lanes as u64) & !0xfff).max(0x1000)
+}
+
+/// `(offset, len)` of lane `lane` in a striped `wave` across `lanes` lanes. The last lane takes the
+/// remainder so the lanes cover `wave` exactly.
+#[inline]
+fn stripe_span(wave: u64, lanes: usize, lane: usize) -> (u64, u64) {
+    let off = (lane as u64) * stripe_share(wave, lanes);
+    let len = if lane + 1 == lanes {
+        wave - off
+    } else {
+        stripe_share(wave, lanes)
+    };
+    (off, len)
+}
+
 /// Chunks of the last successful [`submit_range`]. Consumed by the caller before the next
-/// submit. 128 entries is 128 GiB at [`ce::MAX_PUSH_BYTES`]. Heaps above that fail the submit
-/// before any push. The PMA spec does not mention this channel limit.
-const NOTED_MAX: usize = 128;
+/// submit. 768 entries is 192 GiB on one lane, or 288 GiB on 3 lanes and 384 GiB on 4 lanes when
+/// a range is striped. Heaps above that fail the submit before any push. The PMA spec does not
+/// mention this channel limit.
+const NOTED_MAX: usize = 768;
 /// Leave GPFIFO entries free: drain before a submit would pass this many in flight.
 /// A slot is reused only after a full lap, which is already complete when fewer
 /// than `GPFIFO_ENTRIES` pushes are outstanding. Not a PMA rule.
 const GPFIFO_ROOM: u32 = GPFIFO_ENTRIES - 32;
 
 const _: () = assert!(PB_OFF % 0x1000 == 0 && RING_BYTES % 0x1000 == 0);
+const _: () = assert!(EXTRA_PB_OFF % 0x1000 == 0 && EXTRA_RING_BYTES % 0x1000 == 0);
+const _: () = assert!(EXTRA_RING_BYTES <= EXTRA_VA_STRIDE);
+const _: () = assert!(EXTRA_GPFIFO_ENTRIES.is_power_of_two());
+const _: () = assert!(NOTED_MAX < EXTRA_GPFIFO_ROOM as usize);
 const _: () = assert!(GPFIFO_ENTRIES.is_power_of_two() && NOTED_MAX < GPFIFO_ROOM as usize);
 const _: () = assert!(ce::LONGEST_COPY_PUSH_DWORDS <= PB_SLOT_DWORDS);
 const _: () = assert!(LONG_PUSH_OFF + (MAX_PUSH_DWORDS as u64) * 4 <= RING_BYTES);
+
+const fn extra_gpfifo_va(idx: usize) -> u64 {
+    EXTRA_GPFIFO_VA_BASE + (idx as u64) * EXTRA_VA_STRIDE
+}
+
+const fn extra_sem_va(idx: usize) -> u64 {
+    extra_gpfifo_va(idx) + EXTRA_SEM_OFF
+}
 
 #[derive(Clone, Copy)]
 struct NotedChunk {
@@ -116,6 +183,25 @@ static mut NOTED: [NotedChunk; NOTED_MAX] = [NotedChunk {
     seq: 0,
 }; NOTED_MAX];
 static mut NOTED_LEN: usize = 0;
+
+/// One extra async CE scrubber lane (disjoint PCE mask from lane 0 and all other extra lanes).
+/// Valid all-zero (`live == false`).
+struct ExtraLane {
+    live: bool,
+    chan_live: bool,
+    engine: u32,
+    chid: u32,
+    work_token: u32,
+    inst_pa: u64,
+    userd_pa: u64,
+    mthd_pa: u64,
+    mthd_size: u64,
+    ring: DmaBuf,
+    gp_put: u32,
+    last_submit: u32,
+    prev_done: u32,
+    busy_floor: u32,
+}
 
 /// Per-GPU internal CE scrubber state. Valid all-zero (`STATE_UNINIT`).
 pub(crate) struct CeScrubber {
@@ -153,20 +239,37 @@ pub(crate) struct CeScrubber {
     /// Monotonic timestamp (`now_ns`) before which a stopped scrubber will not re-run
     /// synchronous `SCRUB_VAS` TLB invalidation retries on ordinary settlement/zero paths.
     vas_retry_after_ns: u64,
+    /// Number of active extra parallel CE lanes (`0..=MAX_EXTRA_LANES`).
+    extra_count: u8,
+    extra: [ExtraLane; MAX_EXTRA_LANES],
 }
 
 impl CeScrubber {
-    /// The instance block and USERD.
-    pub(crate) fn sleep_pages(&self) -> (u64, u64) {
-        (self.inst_pa, self.userd_pa)
+    /// Instance blocks and USERD pages for lane 0 and all extra lanes (`0` = unused).
+    pub(crate) fn sleep_pages(&self) -> [u64; 8] {
+        [
+            self.inst_pa,
+            self.userd_pa,
+            self.extra[0].inst_pa,
+            self.extra[0].userd_pa,
+            self.extra[1].inst_pa,
+            self.extra[1].userd_pa,
+            self.extra[2].inst_pa,
+            self.extra[2].userd_pa,
+        ]
     }
 
-    /// Releases the coherent ring DMA buffer after `gsp.fini()` confirms GSP-RM and falcons
+    /// Releases the coherent ring DMA buffers after `gsp.fini()` confirms GSP-RM and falcons
     /// are stopped (covers the rare case where an earlier `rm_free` failed during runtime).
     #[inline(never)]
     pub(crate) fn free_ring_after_gsp_stop(&mut self, sys: &mut SysPool) {
         if self.ring.live {
             sys.free_dma_buf(&mut self.ring);
+        }
+        for lane in &mut self.extra {
+            if lane.ring.live {
+                sys.free_dma_buf(&mut lane.ring);
+            }
         }
     }
 }
@@ -176,11 +279,25 @@ fn scrub_vas_unretired(g: &Ga10xGpu) -> bool {
 }
 
 fn has_retained_resources(g: &Ga10xGpu) -> bool {
-    g.scrub.ring.live
+    if g.scrub.ring.live
         || g.scrub.inst_pa != 0
         || g.scrub.userd_pa != 0
         || g.scrub.mthd_pa != 0
         || g.scrub.chid != 0
+    {
+        return true;
+    }
+    for lane in &g.scrub.extra {
+        if lane.ring.live
+            || lane.inst_pa != 0
+            || lane.userd_pa != 0
+            || lane.mthd_pa != 0
+            || lane.chid != 0
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Called from `ga10x_objects::retire_vas` (and global OOM quarantine clear) when a
@@ -257,10 +374,54 @@ fn release_resources(g: &mut Ga10xGpu) -> bool {
         g.scrub.chid = 0;
         g.objs.free_internal_chid(chid);
     }
+    for idx in 0..MAX_EXTRA_LANES {
+        if !g.scrub.extra[idx].chan_live {
+            release_extra_lane_resources(g, idx);
+        }
+    }
     true
 }
 
-/// Retires the CE scrubber channel: stops and frees `SCRUB_CLIENT` in GSP-RM and releases
+fn reset_extra_lane_cursor(lane: &mut ExtraLane) {
+    lane.live = false;
+    lane.chan_live = false;
+    lane.gp_put = 0;
+    lane.last_submit = 0;
+    lane.prev_done = 0;
+    lane.busy_floor = 0;
+}
+
+fn release_extra_lane_resources(g: &mut Ga10xGpu, idx: usize) {
+    let inst = g.scrub.extra[idx].inst_pa;
+    if inst != 0 {
+        g.scrub.extra[idx].inst_pa = 0;
+        g.mem.free(inst, 0x1000);
+    }
+    let userd = g.scrub.extra[idx].userd_pa;
+    if userd != 0 {
+        g.scrub.extra[idx].userd_pa = 0;
+        g.mem.free(userd, 0x1000);
+    }
+    let mthd_pa = g.scrub.extra[idx].mthd_pa;
+    if mthd_pa != 0 {
+        let sz = g.scrub.extra[idx].mthd_size;
+        g.scrub.extra[idx].mthd_pa = 0;
+        g.scrub.extra[idx].mthd_size = 0;
+        g.sys.free(mthd_pa, sz);
+    }
+    if g.scrub.extra[idx].ring.live {
+        g.sys.free_dma_buf(&mut g.scrub.extra[idx].ring);
+    }
+    let chid = g.scrub.extra[idx].chid;
+    if chid != 0 {
+        g.scrub.extra[idx].chid = 0;
+        g.objs.free_internal_chid(chid);
+    }
+    g.scrub.extra[idx].live = false;
+    g.scrub.extra[idx].chan_live = false;
+}
+
+/// Retires the CE scrubber channels: stops and frees `SCRUB_CLIENT` in GSP-RM and releases
 /// kernel-side backing only once GSP-RM confirms the free. Returns `true` when retired cleanly.
 /// Sets `needs_release` so the next alloc disarms or holds this gpu. Does not clear `scrub_rc`:
 /// an RC delivered while `rm_free` drains the queue stays for [`take_fault`].
@@ -273,6 +434,17 @@ fn retire(g: &mut Ga10xGpu) -> bool {
         if g.scrub.chan_live {
             let mut stop_p = [1u8]; // NVA06F_CTRL_CMD_STOP_CHANNEL (bImmediate = 1)
             let _ = g.rm_control(SCRUB_CLIENT, SCRUB_CHAN, 0xa06f_0112, &mut stop_p);
+        }
+        for idx in 0..MAX_EXTRA_LANES {
+            if g.scrub.extra[idx].chan_live {
+                let mut stop_p = [1u8];
+                let _ = g.rm_control(
+                    SCRUB_CLIENT,
+                    SCRUB_CHAN_EXTRA_BASE + idx as u32,
+                    0xa06f_0112,
+                    &mut stop_p,
+                );
+            }
         }
         let freed = g.rm_free(SCRUB_CLIENT, 0, SCRUB_CLIENT);
         // Accept OK and already-gone client/object statuses (0x23 INVALID_CLIENT,
@@ -291,6 +463,11 @@ fn retire(g: &mut Ga10xGpu) -> bool {
         }
         g.scrub.client_live = false;
         g.scrub.chan_live = false;
+        for lane in &mut g.scrub.extra {
+            lane.chan_live = false;
+            lane.live = false;
+        }
+        g.scrub.extra_count = 0;
     }
     let clean = release_resources(g);
     g.clear_scrub_watch();
@@ -306,8 +483,8 @@ fn retire(g: &mut Ga10xGpu) -> bool {
 /// (`kbusFlushPcieForBar0Doorbell_GH100`, `channel_utils.c:537`; a stub on the earlier chips). Those chips, and a
 /// USERD page outside the BAR1 window, go through the BAR0 window with a read back and an FB flush:
 /// stock divergence SD-160.
-fn publish_gp_put(g: &mut Ga10xGpu, put: u32) -> Result<(), i32> {
-    let at = g.scrub.userd_pa + USERD_GPPUT_OFF;
+fn publish_gp_put_at(g: &mut Ga10xGpu, userd_pa: u64, put: u32) -> Result<(), i32> {
+    let at = userd_pa + USERD_GPPUT_OFF;
     if g.mem.flush_mode == fw::SysmembarFlush::LegacyUflush && g.mem.wc_wr32(at, put) {
         return Ok(());
     }
@@ -316,18 +493,46 @@ fn publish_gp_put(g: &mut Ga10xGpu, put: u32) -> Result<(), i32> {
     g.fb_flush()
 }
 
-/// Submits `dwords` already encoded in `SCRUB_PB_WORDS` and rings `VF_DOORBELL`.
-/// Does not wait. Records `seq` as [`CeScrubber::last_submit`] after the doorbell.
-#[inline(never)]
-fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
-    let _ = g.drain_gsp_msgq();
-    if g.scrub_rc_pending() {
-        return Err(EIO);
+/// Packs `SCRUB_PB_WORDS[..dwords]` into `SCRUB_PB_BYTES[..dwords * 4]` using volatile byte
+/// stores so LLVM's LoopIdiomRecognize cannot fold the loop into a `memcpy` call / GOT reloc.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock` (serializing `SCRUB_PB_WORDS`/`SCRUB_PB_BYTES`) and
+/// ensures `dwords <= MAX_PUSH_DWORDS`.
+unsafe fn pack_push_words(dwords: usize) -> &'static [u8] {
+    // SAFETY: guaranteed by caller contract above.
+    unsafe {
+        let words = &*core::ptr::addr_of!(SCRUB_PB_WORDS);
+        let bytes = &mut *core::ptr::addr_of_mut!(SCRUB_PB_BYTES);
+        let mut i = 0;
+        while i < dwords {
+            let w = words[i];
+            let dst = bytes.as_mut_ptr().add(i * 4);
+            core::ptr::write_volatile(dst, w as u8);
+            core::ptr::write_volatile(dst.add(1), (w >> 8) as u8);
+            core::ptr::write_volatile(dst.add(2), (w >> 16) as u8);
+            core::ptr::write_volatile(dst.add(3), (w >> 24) as u8);
+            i += 1;
+        }
+        &bytes[..dwords * 4]
     }
+}
+
+fn ring_lane_doorbell(g: &mut Ga10xGpu, userd_pa: u64, put: u32, token: u32) -> Result<(), i32> {
+    fence(Ordering::SeqCst);
+    publish_gp_put_at(g, userd_pa, put)?;
+    // `kfifoUpdateUsermodeDoorbell` flushes the write-combine buffer again before the doorbell
+    // write (620.85.02 `kernel_fifo.c:4187`).
+    fence(Ordering::SeqCst);
+    g.mem.regs.try_wr(VF_DOORBELL, token)
+}
+
+/// Stages `dwords` from `SCRUB_PB_WORDS` into lane 0's ring/GPFIFO without ringing the doorbell.
+#[inline(never)]
+fn stage_push_lane0(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<u32, i32> {
     if dwords == 0 || dwords > MAX_PUSH_DWORDS || !g.scrub.ring.live {
         return Err(EINVAL);
     }
-    let pb_bytes = dwords * 4;
     let slot = u64::from(g.scrub.gp_put & (GPFIFO_ENTRIES - 1));
     let pb_off = if dwords > PB_SLOT_DWORDS {
         LONG_PUSH_OFF
@@ -335,24 +540,10 @@ fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
         PB_OFF + slot * PB_SLOT_BYTES
     };
     let pb_va = SCRUB_GPFIFO_VA + pb_off;
-    // SAFETY: All entry points run under `nv_rs_rmapi_node_lock` (module doc), serializing
-    // access to `SCRUB_PB_WORDS` and `SCRUB_PB_BYTES`, and `dwords <= MAX_PUSH_DWORDS` above.
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock` and `dwords <= MAX_PUSH_DWORDS` above.
     unsafe {
-        let words = &*core::ptr::addr_of!(SCRUB_PB_WORDS);
-        let bytes = &mut *core::ptr::addr_of_mut!(SCRUB_PB_BYTES);
-        let mut i = 0;
-        while i < dwords {
-            let w = words[i];
-            let o = i * 4;
-            bytes[o] = w as u8;
-            bytes[o + 1] = (w >> 8) as u8;
-            bytes[o + 2] = (w >> 16) as u8;
-            bytes[o + 3] = (w >> 24) as u8;
-            i += 1;
-        }
-        g.scrub
-            .ring
-            .write(g.sys.dma_mut(), pb_off, &bytes[..pb_bytes])?;
+        let pb = pack_push_words(dwords);
+        g.scrub.ring.write(g.sys.dma_mut(), pb_off, pb)?;
     }
     let gp = ce::encode_gpfifo_entry_user(pb_va, dwords as u32);
     let mut gp_bytes = [0u8; 8];
@@ -361,35 +552,220 @@ fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
     g.scrub
         .ring
         .write(g.sys.dma_mut(), GPFIFO_OFF + slot * 8, &gp_bytes)?;
-    fence(Ordering::SeqCst);
-
     let next_put = (g.scrub.gp_put + 1) & (GPFIFO_ENTRIES - 1);
-    publish_gp_put(g, next_put)?;
-    // `kfifoUpdateUsermodeDoorbell` flushes the write-combine buffer again before the doorbell write (620.85.02
-    // `kernel_fifo.c:4187`).
-    fence(Ordering::SeqCst);
-    g.mem.regs.try_wr(VF_DOORBELL, g.scrub.work_token)?;
     g.scrub.gp_put = next_put;
     g.scrub.last_submit = seq;
+    Ok(next_put)
+}
+
+/// Stages `dwords` from `SCRUB_PB_WORDS` into extra lane `idx`'s ring/GPFIFO without ringing the
+/// doorbell. When `seed_floor` is `true`, samples the lane's semaphore once to record an idle
+/// `prev_done`/`busy_floor` baseline for wrap-safe multi-lane tracking.
+#[inline(never)]
+fn stage_push_extra(
+    g: &mut Ga10xGpu,
+    idx: usize,
+    dwords: usize,
+    seq: u32,
+    prev_global: u32,
+    seed_floor: bool,
+) -> Result<u32, i32> {
+    if dwords == 0 || dwords > PB_SLOT_DWORDS || !g.scrub.extra[idx].ring.live {
+        return Err(EINVAL);
+    }
+    let slot = u64::from(g.scrub.extra[idx].gp_put & (EXTRA_GPFIFO_ENTRIES - 1));
+    let pb_off = EXTRA_PB_OFF + slot * PB_SLOT_BYTES;
+    let pb_va = extra_gpfifo_va(idx) + pb_off;
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock` and `dwords <= PB_SLOT_DWORDS <= MAX_PUSH_DWORDS`.
+    unsafe {
+        let pb = pack_push_words(dwords);
+        g.scrub.extra[idx].ring.write(g.sys.dma_mut(), pb_off, pb)?;
+    }
+    let gp = ce::encode_gpfifo_entry_user(pb_va, dwords as u32);
+    let mut gp_bytes = [0u8; 8];
+    let _ = fw::wr32(&mut gp_bytes, 0, gp[0]);
+    let _ = fw::wr32(&mut gp_bytes, 4, gp[1]);
+    g.scrub.extra[idx]
+        .ring
+        .write(g.sys.dma_mut(), GPFIFO_OFF + slot * 8, &gp_bytes)?;
+
+    if seed_floor {
+        let prev_lane_submit = g.scrub.extra[idx].last_submit;
+        if read_ring_sem(g, &g.scrub.extra[idx].ring, EXTRA_SEM_OFF) == Some(prev_lane_submit) {
+            // The lane is idle with no GPU write in flight. After a 2^32 sequence wrap, its stale
+            // semaphore payload could match either wave 1 or a later wave in a multi-wave push
+            // (which runs with `seed_floor == false`). Reset it to `prev_global` so it cannot
+            // match any upcoming wave `seq` within `ring_limit`.
+            if prev_lane_submit != prev_global {
+                g.scrub.extra[idx].ring.write(
+                    g.sys.dma_mut(),
+                    EXTRA_SEM_OFF,
+                    &prev_global.to_le_bytes(),
+                )?;
+            }
+            g.scrub.extra[idx].prev_done = prev_global;
+            g.scrub.extra[idx].busy_floor = prev_global;
+        }
+    }
+
+    let next_put = (g.scrub.extra[idx].gp_put + 1) & (EXTRA_GPFIFO_ENTRIES - 1);
+    g.scrub.extra[idx].gp_put = next_put;
+    g.scrub.extra[idx].last_submit = seq;
+    Ok(next_put)
+}
+
+fn flush_dirty_doorbells(g: &mut Ga10xGpu, ring_dirty: &mut [bool; 4]) -> Result<(), i32> {
+    if ring_dirty[0] {
+        let (userd_pa, put, token) = (g.scrub.userd_pa, g.scrub.gp_put, g.scrub.work_token);
+        ring_lane_doorbell(g, userd_pa, put, token)?;
+        ring_dirty[0] = false;
+    }
+    let extra_n = g.scrub.extra_count as usize;
+    for k in 0..extra_n {
+        if ring_dirty[1 + k] {
+            let lane = &g.scrub.extra[k];
+            let (userd_pa, put, token) = (lane.userd_pa, lane.gp_put, lane.work_token);
+            ring_lane_doorbell(g, userd_pa, put, token)?;
+            ring_dirty[1 + k] = false;
+        }
+    }
     Ok(())
+}
+
+/// Ends a failed [`submit_range`]: clears the chunk log, retires the channel and returns `Err(e)`.
+fn fail_submit(g: &mut Ga10xGpu, e: i32) -> Result<(), i32> {
+    // SAFETY: All entry points in this module run under `nv_rs_rmapi_node_lock`, serializing
+    // access to `NOTED_LEN`.
+    unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
+    let _ = retire(g);
+    Err(e)
+}
+
+/// Rings the pending doorbells once the GPFIFO holds `limit` or more pushes in flight, so
+/// staged waves are announced before the loop waits for room.
+fn flush_if_congested(g: &mut Ga10xGpu, ring_dirty: &mut [bool; 4], limit: u32) -> Result<(), i32> {
+    if ring_dirty.iter().any(|&d| d) && inflight(g).is_ok_and(|f| f >= limit) {
+        flush_dirty_doorbells(g, ring_dirty)?;
+    }
+    Ok(())
+}
+
+/// Submits `dwords` already encoded in `SCRUB_PB_WORDS` and rings `VF_DOORBELL`.
+/// Does not wait. Records `seq` as [`CeScrubber::last_submit`] after staging.
+#[inline(never)]
+fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
+    let _ = g.drain_gsp_msgq();
+    if g.scrub_rc_pending() {
+        return Err(EIO);
+    }
+    let (prev_put, prev_submit) = (g.scrub.gp_put, g.scrub.last_submit);
+    let next_put = stage_push_lane0(g, dwords, seq)?;
+    let (userd_pa, token) = (g.scrub.userd_pa, g.scrub.work_token);
+    if let Err(e) = ring_lane_doorbell(g, userd_pa, next_put, token) {
+        g.scrub.gp_put = prev_put;
+        g.scrub.last_submit = prev_submit;
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Submits `dwords` already encoded in `SCRUB_PB_WORDS` on extra lane `idx` and rings `VF_DOORBELL`.
+/// `prev_global` is the global `last_submit` strictly before `seq` (used for wrap-safe busy tracking).
+#[inline(never)]
+fn submit_push_extra(
+    g: &mut Ga10xGpu,
+    idx: usize,
+    dwords: usize,
+    seq: u32,
+    prev_global: u32,
+) -> Result<(), i32> {
+    let _ = g.drain_gsp_msgq();
+    if g.scrub_rc_pending() {
+        return Err(EIO);
+    }
+    let (prev_put, prev_submit, prev_done, prev_floor) = (
+        g.scrub.extra[idx].gp_put,
+        g.scrub.extra[idx].last_submit,
+        g.scrub.extra[idx].prev_done,
+        g.scrub.extra[idx].busy_floor,
+    );
+    let next_put = stage_push_extra(g, idx, dwords, seq, prev_global, true)?;
+    let (userd_pa, token) = (g.scrub.extra[idx].userd_pa, g.scrub.extra[idx].work_token);
+    if let Err(e) = ring_lane_doorbell(g, userd_pa, next_put, token) {
+        g.scrub.extra[idx].gp_put = prev_put;
+        g.scrub.extra[idx].last_submit = prev_submit;
+        g.scrub.extra[idx].prev_done = prev_done;
+        g.scrub.extra[idx].busy_floor = prev_floor;
+        if prev_submit != prev_global {
+            let _ = g.scrub.extra[idx].ring.write(
+                g.sys.dma_mut(),
+                EXTRA_SEM_OFF,
+                &prev_submit.to_le_bytes(),
+            );
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn read_ring_sem(g: &Ga10xGpu, ring: &DmaBuf, sem_off: u64) -> Option<u32> {
+    if g.scrub_rc_pending() || !ring.live {
+        return None;
+    }
+    let v = ring.try_rd32(g.sys.dma(), sem_off).ok()?;
+    // After the load. A failed `dma_rmb` is not a completed fence.
+    g.sys
+        .dma()
+        .sync_cpu_shared(&ring.backing, &ring.mapping, sem_off, 4)
+        .ok()?;
+    Some(v)
+}
+
+#[inline]
+fn older_seq(a: u32, b: u32) -> u32 {
+    if ce::scrub_seq_reached(a, b) {
+        b
+    } else {
+        a
+    }
 }
 
 /// `None`: the ring is dead, an RC is pending, or the DMA read failed. A failed read is not 0.
 /// Seq 0 is a real semaphore value (`scrub_seq_reached(0, u32::MAX)` is true); coercing a
 /// failed read to 0 would grant unzeroed VRAM. Does not require `STATE_ACTIVE` (the init
 /// self-test waits before the state is published).
+/// With extra lanes active, returns the oldest incomplete sequence across all lanes, or
+/// `g.scrub.last_submit` when every lane has completed its last submitted push.
 fn read_sem(g: &Ga10xGpu) -> Option<u32> {
-    if g.scrub_rc_pending() || !g.scrub.ring.live {
-        return None;
+    let s0 = read_ring_sem(g, &g.scrub.ring, SEM_OFF)?;
+    let extra_n = g.scrub.extra_count as usize;
+    if extra_n == 0 {
+        return Some(s0);
     }
-    let v = g.scrub.ring.try_rd32(g.sys.dma(), SEM_OFF).ok()?;
-    let ring = &g.scrub.ring;
-    // After the load. A failed `dma_rmb` is not a completed fence.
-    g.sys
-        .dma()
-        .sync_cpu_shared(&ring.backing, &ring.mapping, SEM_OFF, 4)
-        .ok()?;
-    Some(v)
+    let mut min_busy = if s0 != g.scrub.last_submit {
+        Some(s0)
+    } else {
+        None
+    };
+    for k in 0..extra_n {
+        let lane = &g.scrub.extra[k];
+        if !lane.live {
+            continue;
+        }
+        let sk = read_ring_sem(g, &lane.ring, EXTRA_SEM_OFF)?;
+        if sk != lane.last_submit {
+            let eff = if sk == lane.prev_done {
+                lane.busy_floor
+            } else {
+                sk
+            };
+            min_busy = Some(match min_busy {
+                None => eff,
+                Some(cur) => older_seq(cur, eff),
+            });
+        }
+    }
+    Some(min_busy.unwrap_or(g.scrub.last_submit))
 }
 
 /// Waits until the semaphore has reached `seq` (wrap-safe). Does not retire on timeout.
@@ -451,7 +827,7 @@ fn drain_for(g: &mut Ga10xGpu, chunks: u32, limit: u32) -> Result<(), i32> {
     wait_seq(g, target, SCRUB_TIMEOUT_US)
 }
 
-/// The channel's zeroed USERD page: in the BAR1 window when it has room, where [`publish_gp_put`] writes `GP_PUT` as
+/// The channel's zeroed USERD page: in the BAR1 window when it has room, where [`publish_gp_put_at`] writes `GP_PUT` as
 /// stock does through its BAR1 mapping of USERD; elsewhere in the area otherwise, said once in the log, and `GP_PUT`
 /// then goes through the BAR0 window (stock divergence SD-160).
 #[inline(never)]
@@ -471,16 +847,296 @@ fn alloc_userd(g: &mut Ga10xGpu) -> Option<u64> {
     Some(pa)
 }
 
+/// Greedy multi-lane selector: picks up to 4 exposed non-GR async CEs (`9..=18`) with non-zero,
+/// pairwise-disjoint `pce_mask`, choosing max `count_ones()` then highest engine index per step.
+/// Falls back to 1 lane via `ce::select_async_ce_engine` (`mask = 0`) when no candidate reports a
+/// non-zero mask.
+fn select_async_ce_lanes(
+    runlist: &[u8],
+    runlist_valid: &[bool],
+    mut exposed: impl FnMut(u32) -> bool,
+    mut pce_mask_of: impl FnMut(u32) -> u32,
+) -> ([(u32, u8, u32); 4], usize) {
+    let gr_rl = if runlist_valid.get(1).copied().unwrap_or(false) {
+        runlist.get(1).copied()
+    } else {
+        None
+    };
+    let mut cands = [(0u32, 0u8, 0u32); 10];
+    let mut n = 0usize;
+    for eng in 9u32..=18 {
+        let idx = eng as usize;
+        if !exposed(eng) || !runlist_valid.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some(&rl) = runlist.get(idx) else {
+            continue;
+        };
+        if gr_rl == Some(rl) {
+            continue;
+        }
+        let mask = pce_mask_of(eng);
+        if n < cands.len() {
+            cands[n] = (eng, rl, mask);
+            n += 1;
+        }
+    }
+    let mut picked = [(0u32, 0u8, 0u32); 4];
+    let mut count = 0usize;
+    let mut used_pces = 0u32;
+    let mut chosen_bits = 0u32;
+    while count < 4 {
+        let mut best_i: Option<usize> = None;
+        let mut best_pces = 0u32;
+        for (i, &(_eng, _rl, mask)) in cands.iter().enumerate().take(n) {
+            if (chosen_bits & (1u32 << i)) != 0 {
+                continue;
+            }
+            if mask == 0 || (used_pces & mask) != 0 {
+                continue;
+            }
+            let pces = mask.count_ones();
+            // Higher engine index comes later in `cands`, so `>=` tie-breaks toward higher engine.
+            if pces >= best_pces {
+                best_pces = pces;
+                best_i = Some(i);
+            }
+        }
+        let Some(bi) = best_i else {
+            break;
+        };
+        chosen_bits |= 1u32 << bi;
+        used_pces |= cands[bi].2;
+        picked[count] = cands[bi];
+        count += 1;
+    }
+    if count > 0 {
+        return (picked, count);
+    }
+    if let Some((e, rl)) = ce::select_async_ce_engine(runlist, runlist_valid, exposed) {
+        picked[0] = (e, rl, 0);
+        return (picked, 1);
+    }
+    (picked, 0)
+}
+
+#[cfg(test)]
+fn select_best_async_ce_engine(
+    runlist: &[u8],
+    runlist_valid: &[bool],
+    exposed: impl FnMut(u32) -> bool,
+    pce_mask_of: impl FnMut(u32) -> u32,
+) -> Option<(u32, u8, u32)> {
+    let (lanes, n) = select_async_ce_lanes(runlist, runlist_valid, exposed, pce_mask_of);
+    (n > 0).then_some(lanes[0])
+}
+
+/// Maps a ring DMA buffer into `SCRUB_VAS`, allocates the kernel-privileged CE channel + CE
+/// object, and schedules the channel. Shared by lane 0 (`init_inner`) and extra lanes.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn alloc_ce_channel_objects(
+    g: &mut Ga10xGpu,
+    root: u64,
+    ring_dma: u64,
+    ring_bytes: u64,
+    chan_class: u32,
+    copy_class: u32,
+    mthd_size: u64,
+    engine: u32,
+    chid: u32,
+    gpfifo_va: u64,
+    gpfifo_entries: u32,
+    inst: u64,
+    userd: u64,
+    mthd_pa: u64,
+    chan_h: u32,
+    group_h: u32,
+    ce_h: u32,
+    chan_live: &mut bool,
+) -> Result<(), i32> {
+    let pages = ring_bytes / 0x1000;
+    for page in 0..pages {
+        g.mem.map4k(
+            root,
+            gpfifo_va + page * 0x1000,
+            ring_dma + page * 0x1000,
+            true,
+        )?;
+    }
+    g.fb_flush()?;
+    g.mem.tlb_invalidate(root)?;
+
+    let l = objs::channel_layout(g);
+    let mut pb = crate::ga10x_mem::params(l.bytes.max(120))?;
+    // Kernel-privileged CE channel under SCRUB_DEVICE with implicit physical TSG.
+    {
+        let p = &mut pb.get()[..l.bytes];
+        fw::zero(p);
+        let e = |_| EINVAL;
+        fw::wr64(p, 0x08, gpfifo_va).map_err(e)?;
+        fw::wr32(p, 0x10, gpfifo_entries).map_err(e)?;
+        let flags = (1u32 << 21) | ((chid / 8) << 12) | ((chid % 8) << 8) | (1 << 5);
+        fw::wr32(p, 0x14, flags).map_err(e)?;
+        fw::wr32(p, 0x1c, SCRUB_VAS).map_err(e)?;
+        fw::wr32(p, l.engine_type, engine).map_err(e)?;
+        objs::put_memdesc(p, l.instance_mem, inst, 0x1000, 2, 1)?;
+        objs::put_memdesc(p, l.userd_mem, userd, 0x200, 2, 1)?;
+        objs::put_memdesc(p, l.ramfc_mem, inst, 0x200, 2, 1)?;
+        objs::put_memdesc(p, l.mthdbuf_mem, mthd_pa, mthd_size, 1, 0)?;
+        fw::wr32(p, l.h_phys_channel_group, group_h).map_err(e)?;
+        fw::wr32(p, l.internal_flags, 0x16).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
+        // SAFETY: `nv_rs_os_tgid` reads the current task's thread-group ID.
+        fw::wr32(p, l.process_id, unsafe { objs::nv_rs_os_tgid() }).map_err(e)?;
+        // Preserve `chan_live` whenever `rm_alloc_staged` published the request before a
+        // transport error so callers keep backing and channel IDs reserved until retirement.
+        match g.rm_alloc_staged(SCRUB_CLIENT, SCRUB_DEVICE, chan_h, chan_class, p) {
+            Ok(0) => {
+                *chan_live = true;
+            }
+            Ok(_) => return Err(EIO),
+            Err((e, published)) => {
+                if published {
+                    *chan_live = true;
+                }
+                return Err(e);
+            }
+        }
+    }
+    // Allocate CE class object (`NVC0B5_ALLOCATION_PARAMETERS`: version=1, engineType=engine).
+    {
+        let mut ce_p = [0u8; 8];
+        fw::wr32(&mut ce_p, 0, 1).map_err(|_| EINVAL)?;
+        fw::wr32(&mut ce_p, 4, engine).map_err(|_| EINVAL)?;
+        let st = g.rm_alloc(SCRUB_CLIENT, chan_h, ce_h, copy_class, &mut ce_p)?;
+        if st != 0 {
+            return Err(EIO);
+        }
+    }
+    // Schedule channel (`NVA06F_CTRL_CMD_GPFIFO_SCHEDULE`: bEnable = 1).
+    let mut sched_p = [1u8, 0, 0];
+    let st = g.rm_control(SCRUB_CLIENT, chan_h, 0xa06f_0103, &mut sched_p)?;
+    if st != 0 {
+        return Err(EIO);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn init_extra_lane(
+    g: &mut Ga10xGpu,
+    idx: usize,
+    root: u64,
+    chan_class: u32,
+    copy_class: u32,
+    mthd_size: u64,
+    engine: u32,
+    runlist: u8,
+) -> Result<(), i32> {
+    reset_extra_lane_cursor(&mut g.scrub.extra[idx]);
+    let chid = g.objs.alloc_internal_chid().ok_or(ENOSPC)?;
+    g.scrub.extra[idx].chid = chid;
+    g.scrub.extra[idx].engine = engine;
+    g.scrub.extra[idx].work_token = objs::work_submit_token_for(g, runlist, chid);
+
+    let inst = g.mem.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+    g.scrub.extra[idx].inst_pa = inst;
+    let userd = alloc_userd(g).ok_or(ENOMEM)?;
+    g.scrub.extra[idx].userd_pa = userd;
+    let mthd_pa = g.sys.alloc(mthd_size)?;
+    g.scrub.extra[idx].mthd_pa = mthd_pa;
+    g.scrub.extra[idx].mthd_size = mthd_size;
+
+    g.sys.alloc_dma_buf(&mut g.scrub.extra[idx].ring, EXTRA_RING_BYTES)?;
+    let ring_dma = g.scrub.extra[idx].ring.addr();
+    let va_base = extra_gpfifo_va(idx);
+    let mut chan_live = false;
+    let res = alloc_ce_channel_objects(
+        g,
+        root,
+        ring_dma,
+        EXTRA_RING_BYTES,
+        chan_class,
+        copy_class,
+        mthd_size,
+        engine,
+        chid,
+        va_base,
+        EXTRA_GPFIFO_ENTRIES,
+        inst,
+        userd,
+        mthd_pa,
+        SCRUB_CHAN_EXTRA_BASE + idx as u32,
+        SCRUB_GROUP_EXTRA_BASE + idx as u32,
+        SCRUB_CE_EXTRA_BASE + idx as u32,
+        &mut chan_live,
+    );
+    g.scrub.extra[idx].chan_live = chan_live;
+    res?;
+    g.arm_scrub_watch(chid);
+    // SAFETY: caller holds `nv_rs_rmapi_node_lock`, serializing `SCRUB_PB_WORDS`.
+    let words = unsafe { slot_scratch() };
+    let dwords = ce::encode_init_push_class(copy_class, extra_sem_va(idx), 1, words)
+        .ok_or(EINVAL)?;
+    submit_push_extra(g, idx, dwords, 1, 0)?;
+    if !ga10x_gsp::poll_sleep(INIT_TIMEOUT_US, || {
+        if g.has_pending_gsp_msgq() {
+            let _ = g.drain_gsp_msgq();
+        }
+        if g.scrub_rc_pending() {
+            return true;
+        }
+        read_ring_sem(g, &g.scrub.extra[idx].ring, EXTRA_SEM_OFF) == Some(1)
+    }) || g.scrub_rc_pending()
+    {
+        return Err(ETIMEDOUT);
+    }
+    g.scrub.extra[idx].live = true;
+    g.scrub.extra[idx].last_submit = 1;
+    g.scrub.extra[idx].prev_done = 1;
+    g.scrub.extra[idx].busy_floor = 1;
+    Ok(())
+}
+
 #[inline(never)]
 fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     let (chan_class, copy_class) = g.scrub_ce_classes().ok_or(EINVAL)?;
+    let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
     let exposed = g.mem.exposed_engines();
-    let (engine, runlist) =
-        ce::select_async_ce_engine(&g.runlist, &g.runlist_valid, |e| exposed.contains(e))
-            .ok_or(ENOSPC)?;
+    let runlist_snap = g.runlist;
+    let valid_snap = g.runlist_valid;
+    let (candidates, cand_count) = select_async_ce_lanes(
+        &runlist_snap,
+        &valid_snap,
+        |e| exposed.contains(e),
+        |e| {
+            let mut pce_b = [0u8; 8];
+            let _ = fw::wr32(&mut pce_b, 0, e);
+            let r = g.rm_control_with_copyback(ic, is, 0x2080_2a02, &mut pce_b);
+            let mask = match r {
+                Ok((0, true)) => fw::rd32(&pce_b, 4).unwrap_or(0),
+                _ => 0,
+            };
+            let rl = runlist_snap.get(e as usize).copied().unwrap_or(0xff);
+            ga10x_gsp::note(
+                g.pci,
+                b"CE scrubber candidate (engine, runlist, pce_mask, rc)\0",
+                u64::from(e),
+                u64::from(rl),
+                u64::from(mask),
+                u64::from(r.map(|(st, _)| st).unwrap_or(u32::MAX)),
+            );
+            mask
+        },
+    );
+    if cand_count == 0 {
+        return Err(ENOSPC);
+    }
+    let (engine, runlist, pce_mask0) = candidates[0];
+    let mut pce_union = pce_mask0;
 
     let mut mthd_sz_b = [0u8; 4];
-    let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
     let st = g.rm_control(ic, is, 0x2080_2a08, &mut mthd_sz_b)?;
     let mthd_size = u64::from(nv_rs_core::le::idx::u32(&mthd_sz_b, 0));
     if st != 0 || mthd_size == 0 || mthd_size > 0x4_0000 {
@@ -488,6 +1144,7 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     }
 
     let chid = g.objs.alloc_internal_chid().ok_or(ENOSPC)?;
+    g.clear_scrub_watch();
     g.scrub.chid = chid;
     g.arm_scrub_watch(chid);
     g.scrub.engine = engine;
@@ -502,8 +1159,7 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     g.sys.alloc_dma_buf(&mut g.scrub.ring, RING_BYTES)?;
     let ring_dma = g.scrub.ring.addr();
 
-    let l = objs::channel_layout(g);
-    let mut pb = crate::ga10x_mem::params(l.bytes.max(120))?;
+    let mut pb = crate::ga10x_mem::params(120)?;
 
     // 1. Private internal GSP-RM client, device, subdevice, and kernel-managed VA space.
     {
@@ -534,65 +1190,31 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     g.scrub.vas_space_id = space_id;
     g.scrub.vas_unretired = false;
 
-    // The GPFIFO, one pushbuffer slot per GPFIFO entry, and the semaphore page.
-    let pages = RING_BYTES / 0x1000;
-    for page in 0..pages {
-        g.mem.map4k(
-            root,
-            SCRUB_GPFIFO_VA + page * 0x1000,
-            ring_dma + page * 0x1000,
-            true,
-        )?;
-    }
-    g.fb_flush()?;
-    g.mem.tlb_invalidate(root)?;
-
-    // 3. Kernel-privileged CE channel under SCRUB_DEVICE with implicit physical TSG.
-    {
-        let p = &mut pb.get()[..l.bytes];
-        fw::zero(p);
-        let e = |_| EINVAL;
-        fw::wr64(p, 0x08, SCRUB_GPFIFO_VA).map_err(e)?;
-        fw::wr32(p, 0x10, GPFIFO_ENTRIES).map_err(e)?;
-        let flags = (1u32 << 21) | ((chid / 8) << 12) | ((chid % 8) << 8) | (1 << 5);
-        fw::wr32(p, 0x14, flags).map_err(e)?;
-        fw::wr32(p, 0x1c, SCRUB_VAS).map_err(e)?;
-        fw::wr32(p, l.engine_type, engine).map_err(e)?;
-        objs::put_memdesc(p, l.instance_mem, g.scrub.inst_pa, 0x1000, 2, 1)?;
-        objs::put_memdesc(p, l.userd_mem, g.scrub.userd_pa, 0x200, 2, 1)?;
-        objs::put_memdesc(p, l.ramfc_mem, g.scrub.inst_pa, 0x200, 2, 1)?;
-        objs::put_memdesc(p, l.mthdbuf_mem, g.scrub.mthd_pa, mthd_size, 1, 0)?;
-        fw::wr32(p, l.h_phys_channel_group, SCRUB_GROUP).map_err(e)?;
-        fw::wr32(p, l.internal_flags, 0x16).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
-        // SAFETY: `nv_rs_os_tgid` reads the current task's thread-group ID with no pointer
-        // arguments or memory-safety preconditions.
-        fw::wr32(p, l.process_id, unsafe { objs::nv_rs_os_tgid() }).map_err(e)?;
-        let st = g.rm_alloc(SCRUB_CLIENT, SCRUB_DEVICE, SCRUB_CHAN, chan_class, p)?;
-        if st != 0 {
-            return Err(EIO);
-        }
-        g.scrub.chan_live = true;
-    }
-
-    // 4. Allocate CE class object (`NVC0B5_ALLOCATION_PARAMETERS`: version=1, engineType=engine).
-    {
-        let mut ce_p = [0u8; 8];
-        fw::wr32(&mut ce_p, 0, 1).map_err(|_| EINVAL)?;
-        fw::wr32(&mut ce_p, 4, engine).map_err(|_| EINVAL)?;
-        let st = g.rm_alloc(SCRUB_CLIENT, SCRUB_CHAN, SCRUB_CE, copy_class, &mut ce_p)?;
-        if st != 0 {
-            return Err(EIO);
-        }
-    }
-
-    // 5. Schedule channel (`NVA06F_CTRL_CMD_GPFIFO_SCHEDULE`: bEnable = 1).
-    {
-        let mut sched_p = [1u8, 0, 0];
-        let st = g.rm_control(SCRUB_CLIENT, SCRUB_CHAN, 0xa06f_0103, &mut sched_p)?;
-        if st != 0 {
-            return Err(EIO);
-        }
-    }
+    // The GPFIFO, one pushbuffer slot per GPFIFO entry, semaphore page, CE channel, and schedule.
+    let (inst, userd, mthd_pa) = (g.scrub.inst_pa, g.scrub.userd_pa, g.scrub.mthd_pa);
+    let mut chan_live = false;
+    let res = alloc_ce_channel_objects(
+        g,
+        root,
+        ring_dma,
+        RING_BYTES,
+        chan_class,
+        copy_class,
+        mthd_size,
+        engine,
+        chid,
+        SCRUB_GPFIFO_VA,
+        GPFIFO_ENTRIES,
+        inst,
+        userd,
+        mthd_pa,
+        SCRUB_CHAN,
+        SCRUB_GROUP,
+        SCRUB_CE,
+        &mut chan_live,
+    );
+    g.scrub.chan_live = chan_live;
+    res?;
 
     // 6. Self-test: SET_OBJECT(copy_class) on subchannel 4 + 1-word semaphore release (seq = 1).
     // SAFETY: the caller holds the RM API node's lock, and the scratch is not used past the encoding.
@@ -604,6 +1226,68 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
 
     g.scrub.channel = g.scrub.channel.wrapping_add(1);
     g.scrub.state = STATE_ACTIVE;
+    g.scrub.extra_count = 0;
+    let extra_limit = (cand_count.saturating_sub(1)).min(MAX_EXTRA_LANES);
+    for c_idx in 0..extra_limit {
+        let (eng_k, rl_k, mask_k) = candidates[1 + c_idx];
+        let slot_k = g.scrub.extra_count as usize;
+        if let Err(e) = init_extra_lane(
+            g,
+            slot_k,
+            root,
+            chan_class,
+            copy_class,
+            mthd_size,
+            eng_k,
+            rl_k,
+        ) {
+            ga10x_gsp::note(
+                g.pci,
+                b"CE scrubber extra lane skipped (idx, engine, errno)\0",
+                slot_k as u64,
+                u64::from(eng_k),
+                e as u64,
+                0,
+            );
+            if g.scrub.extra[slot_k].chan_live {
+                let mut stop_p = [1u8];
+                let _ = g.rm_control(
+                    SCRUB_CLIENT,
+                    SCRUB_CHAN_EXTRA_BASE + slot_k as u32,
+                    0xa06f_0112,
+                    &mut stop_p,
+                );
+                let freed = g.rm_free(
+                    SCRUB_CLIENT,
+                    SCRUB_DEVICE,
+                    SCRUB_CHAN_EXTRA_BASE + slot_k as u32,
+                );
+                if matches!(freed, Ok(0 | 0x23 | 0x33 | 0x57)) {
+                    g.scrub.extra[slot_k].chan_live = false;
+                } else {
+                    // Firmware may still reference this lane's backing and channel ID; keep
+                    // them reserved for `retire()` / `free_ring_after_gsp_stop()` and stop
+                    // creating further extra lanes so `slot_k` is never reused.
+                    ga10x_gsp::error(
+                        g.pci,
+                        b"CE scrubber extra lane free failed (idx, status, errno), retaining slot\0",
+                        slot_k as u64,
+                        u64::from(freed.unwrap_or(u32::MAX)),
+                        freed.err().unwrap_or(0) as u64,
+                        0,
+                    );
+                    break;
+                }
+            }
+            if !g.scrub.extra[slot_k].chan_live {
+                g.disarm_scrub_watch(g.scrub.extra[slot_k].chid);
+                release_extra_lane_resources(g, slot_k);
+            }
+            continue;
+        }
+        pce_union |= mask_k;
+        g.scrub.extra_count += 1;
+    }
     ga10x_gsp::note(
         g.pci,
         b"CE scrubber active (engine, class, chid, token)\0",
@@ -612,6 +1296,16 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
         u64::from(chid),
         u64::from(g.scrub.work_token),
     );
+    if g.scrub.extra_count > 0 {
+        ga10x_gsp::note(
+            g.pci,
+            b"CE scrubber multi-lane active (lanes, pce_mask_union, eng1, eng2)\0",
+            u64::from(1 + g.scrub.extra_count),
+            u64::from(pce_union),
+            u64::from(g.scrub.extra[0].engine),
+            u64::from(g.scrub.extra[1].engine),
+        );
+    }
     Ok(())
 }
 
@@ -637,10 +1331,31 @@ fn ensure_init(g: &mut Ga10xGpu) {
 /// scrubber policy (`disable_plc = true`, `use_16b = true`). Stock 580.178.04 `_scrubMemory`
 /// (`kernel/gpu/mem_mgr/mem_scrub.c:1084`) asks for the same pipelined memset; see
 /// [`ce::encode_phys_memset_zero_push_pipelined`] for the completion rule and its evidence.
-fn encode_scrub_push(_g: &mut Ga10xGpu, phys: u64, bytes: u64, seq: u32) -> Option<(usize, u64)> {
+fn encode_scrub_push_at(phys: u64, bytes: u64, sem_va: u64, seq: u32) -> Option<(usize, u64)> {
     // SAFETY: Caller holds exclusive `&mut Ga10xGpu` under the RM API lock, serializing `SCRUB_PB_WORDS`.
     let words = unsafe { slot_scratch() };
-    ce::encode_phys_memset_zero_push_pipelined(phys, bytes, SCRUB_SEM_VA, seq, true, true, words)
+    ce::encode_phys_memset_zero_push_pipelined(
+        phys,
+        bytes.min(SCRUB_PUSH_BYTES),
+        sem_va,
+        seq,
+        true,
+        true,
+        words,
+    )
+}
+
+fn encode_scrub_push(_g: &mut Ga10xGpu, phys: u64, bytes: u64, seq: u32) -> Option<(usize, u64)> {
+    encode_scrub_push_at(phys, bytes, SCRUB_SEM_VA, seq)
+}
+
+#[inline]
+fn ring_limit(g: &Ga10xGpu) -> u32 {
+    if g.scrub.extra_count > 0 {
+        EXTRA_GPFIFO_ROOM
+    } else {
+        GPFIFO_ROOM
+    }
 }
 
 /// Zeroes `[phys, phys + bytes)` of physical VRAM using the hardware CE scrubber when available,
@@ -687,7 +1402,8 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
         if dwords == 0 || covered == 0 {
             return g.mem.zero(cur, rem);
         }
-        if let Err(e) = drain_for(g, 1, GPFIFO_ROOM) {
+        let limit = ring_limit(g);
+        if let Err(e) = drain_for(g, 1, limit) {
             let _ = retire(g);
             return if !g.scrub.client_live {
                 g.mem.zero(cur, rem)
@@ -745,8 +1461,9 @@ pub(crate) fn copy(g: &mut Ga10xGpu, path: ce::CopyPath<'_>) -> ce::ScrubCeOutco
         let Some((dwords, covered)) = encoded.filter(|&(_, n)| n != 0 && n <= bytes - done) else {
             return ce::ScrubCeOutcome::Unavailable;
         };
+        let limit = ring_limit(g);
         if let Err(e) =
-            drain_for(g, 1, GPFIFO_ROOM).and_then(|()| submit_and_wait(g, dwords, seq, SCRUB_TIMEOUT_US))
+            drain_for(g, 1, limit).and_then(|()| submit_and_wait(g, dwords, seq, SCRUB_TIMEOUT_US))
         {
             ga10x_gsp::error(
                 g.pci,
@@ -1020,16 +1737,29 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
     if g.scrub.state != STATE_ACTIVE || !g.scrub.ring.live {
         return Err(EINVAL);
     }
-    let max_bytes = (NOTED_MAX as u64).saturating_mul(ce::MAX_PUSH_BYTES);
+    let _ = g.drain_gsp_msgq();
+    if g.scrub_rc_pending() {
+        return Err(EIO);
+    }
+    let lanes = 1usize + g.scrub.extra_count as usize;
+    let cur_inflight = inflight(g).unwrap_or(0);
+    let use_multi = should_use_multi_lane(lanes, bytes, cur_inflight);
+    let wave_bytes = if use_multi {
+        (lanes as u64).saturating_mul(SCRUB_LANE_CHUNK_BYTES)
+    } else {
+        SCRUB_PUSH_BYTES
+    };
+    let max_bytes = (NOTED_MAX as u64).saturating_mul(wave_bytes);
     // The chunk log cannot name this range. Leave the channel up. The caller
     // sync-zeros this one range; later frees still go through the CE.
     if bytes > max_bytes {
         return Err(ENOMEM);
     }
-    let chunks = ((bytes + ce::MAX_PUSH_BYTES - 1) / ce::MAX_PUSH_BYTES) as u32;
+    let limit = ring_limit(g);
+    let chunks = bytes.div_ceil(wave_bytes) as u32;
     // Nothing of this range is pushed yet, so the caller sync-zeros it and the CE
     // keeps the earlier spans.
-    if let Err(e) = drain_for(g, chunks, GPFIFO_ROOM) {
+    if let Err(e) = drain_for(g, chunks, limit) {
         if e != ETIMEDOUT {
             let _ = retire(g);
         }
@@ -1038,33 +1768,78 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
     let mut cur = base;
     let mut rem = bytes;
     let mut n = 0usize;
+    let mut ring_dirty = [false; 4];
+    let mut extra_seeded = [false; MAX_EXTRA_LANES];
+    let min_stripe = (lanes as u64).saturating_mul(SCRUB_STRIPE_MIN_PER_LANE);
     while rem > 0 {
-        let seq = g.scrub.last_submit.wrapping_add(1).max(1);
-        let Some((dwords, covered)) = encode_scrub_push(g, cur, rem, seq) else {
-            // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-            unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-            let _ = retire(g);
-            return Err(EINVAL);
+        let prev_global = g.scrub.last_submit;
+        let seq = prev_global.wrapping_add(1).max(1);
+        let covered = if use_multi && rem >= min_stripe {
+            let wave = rem.min(wave_bytes);
+            let share = stripe_share(wave, lanes);
+            if n >= NOTED_MAX {
+                return fail_submit(g, EINVAL);
+            }
+            if let Err(e) = flush_if_congested(g, &mut ring_dirty, limit) {
+                return fail_submit(g, e);
+            }
+            if let Err(e) = drain_for(g, 1, limit) {
+                return fail_submit(g, e);
+            }
+            let Some((dwords0, cov0)) = encode_scrub_push_at(cur, share, SCRUB_SEM_VA, seq) else {
+                return fail_submit(g, EINVAL);
+            };
+            if dwords0 == 0 || cov0 != share {
+                return fail_submit(g, EINVAL);
+            }
+            if let Err(e) = stage_push_lane0(g, dwords0, seq) {
+                return fail_submit(g, e);
+            }
+            ring_dirty[0] = true;
+            let extra_n = g.scrub.extra_count as usize;
+            for (k, seeded) in extra_seeded.iter_mut().enumerate().take(extra_n) {
+                let (off, len) = stripe_span(wave, lanes, k + 1);
+                let Some((dw, cov)) =
+                    encode_scrub_push_at(cur.wrapping_add(off), len, extra_sem_va(k), seq)
+                else {
+                    return fail_submit(g, EINVAL);
+                };
+                if dw == 0 || cov != len {
+                    return fail_submit(g, EINVAL);
+                }
+                let seed = !*seeded;
+                if let Err(e) = stage_push_extra(g, k, dw, seq, prev_global, seed) {
+                    return fail_submit(g, e);
+                }
+                *seeded = true;
+                ring_dirty[1 + k] = true;
+            }
+            wave
+        } else {
+            let Some((dwords, covered)) = encode_scrub_push(g, cur, rem, seq) else {
+                return fail_submit(g, EINVAL);
+            };
+            if dwords == 0 || covered == 0 || covered > rem || n >= NOTED_MAX {
+                return fail_submit(g, EINVAL);
+            }
+            if let Err(e) = flush_if_congested(g, &mut ring_dirty, limit) {
+                return fail_submit(g, e);
+            }
+            // A short chunk makes more pushes than `bytes / MAX_PUSH_BYTES`. Drain again so
+            // the GPFIFO is not overrun. The PMA spec does not describe this ring.
+            if let Err(e) = drain_for(g, 1, limit) {
+                return fail_submit(g, e);
+            }
+            if let Err(e) = stage_push_lane0(g, dwords, seq) {
+                return fail_submit(g, e);
+            }
+            ring_dirty[0] = true;
+            covered
         };
-        if dwords == 0 || covered == 0 || covered > rem || n >= NOTED_MAX {
-            // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-            unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-            let _ = retire(g);
-            return Err(EINVAL);
-        }
-        // A short chunk makes more pushes than `bytes / MAX_PUSH_BYTES`. Drain again so
-        // the GPFIFO is not overrun. The PMA spec does not describe this ring.
-        if let Err(e) = drain_for(g, 1, GPFIFO_ROOM) {
-            // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-            unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-            let _ = retire(g);
-            return Err(e);
-        }
-        if let Err(e) = submit_push(g, dwords, seq) {
-            // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc).
-            unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-            let _ = retire(g);
-            return Err(e);
+        // Kick wave 0 immediately so the GPU starts zeroing while waves 1..N are staged;
+        // batch doorbells for all subsequent waves until the end of `submit_range`.
+        if n == 0 && let Err(e) = flush_dirty_doorbells(g, &mut ring_dirty) {
+            return fail_submit(g, e);
         }
         // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc); `n < NOTED_MAX` was
         // verified above.
@@ -1078,6 +1853,9 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
         n += 1;
         cur = cur.wrapping_add(covered);
         rem -= covered;
+    }
+    if let Err(e) = flush_dirty_doorbells(g, &mut ring_dirty) {
+        return fail_submit(g, e);
     }
     // SAFETY: Serialized by `nv_rs_rmapi_node_lock` (module doc); `n <= NOTED_MAX`.
     unsafe {
@@ -1095,7 +1873,13 @@ pub(crate) fn submit_noted(
     bytes: u64,
     note: &mut dyn FnMut(u64, u64, u32) -> bool,
 ) -> bool {
-    let piece_max = (NOTED_MAX as u64).saturating_mul(ce::MAX_PUSH_BYTES);
+    let lanes = 1usize + g.scrub.extra_count as usize;
+    let wave_bytes = if lanes > 1 {
+        SCRUB_PUSH_BYTES.min((lanes as u64).saturating_mul(SCRUB_LANE_CHUNK_BYTES))
+    } else {
+        SCRUB_PUSH_BYTES
+    };
+    let piece_max = (NOTED_MAX as u64).saturating_mul(wave_bytes);
     let mut cur = base;
     let mut rem = bytes;
     while rem > 0 {
@@ -1223,9 +2007,27 @@ pub(crate) mod tests {
                     ce::LAUNCH_DMA_PHYS_MEMSET_PIPELINED_SEM_SYS | ce::LAUNCH_DMA_DISABLE_PLC
                 );
 
-                // Multi-chunk 1 GiB (2 x 512 MiB) scrub: intermediate chunk has no flush/sem, final fuses both.
-                let (dwords2, covered2) =
-                    encode_scrub_push(g, 0x2_0000_0000, 0x4000_0000, 8).expect("encode 1 GiB");
+                // Requests larger than `SCRUB_PUSH_BYTES` (256 MiB) are capped per push so
+                // concurrent allocators unblock per 256 MiB chunk.
+                let (dwords_cap, covered_cap) =
+                    encode_scrub_push(g, 0x2_0000_0000, 0x4000_0000, 8).expect("encode 1 GiB cap");
+                assert_eq!((dwords_cap, covered_cap), (17, SCRUB_PUSH_BYTES));
+
+                // Multi-chunk 1 GiB (2 x 512 MiB) encoder check: intermediate chunk has no
+                // flush/sem, final fuses both.
+                // SAFETY: `SCRUB_PB_WORDS` is exclusively accessed under this test's lock.
+                let (dwords2, covered2) = unsafe {
+                    ce::encode_phys_memset_zero_push_pipelined(
+                        0x2_0000_0000,
+                        0x4000_0000,
+                        SCRUB_SEM_VA,
+                        8,
+                        true,
+                        true,
+                        slot_scratch(),
+                    )
+                }
+                .expect("encode 1 GiB multi-chunk");
                 assert_eq!((dwords2, covered2), (24, 0x4000_0000));
                 // SAFETY: same exclusive test-GPU serialization as above.
                 let snap2 = unsafe { (&(*core::ptr::addr_of!(SCRUB_PB_WORDS)))[..dwords2].to_vec() };
@@ -1628,6 +2430,309 @@ pub(crate) mod tests {
             });
         });
         assert_eq!(unsafe { fixture_pci_close(dma_pci) }, 0);
+    }
+
+    #[test]
+    fn select_best_async_ce_prefers_most_pces_then_higher_engine() {
+        let mut runlist = [0u8; 0x20];
+        let mut valid = [false; 0x20];
+        // GR0 on runlist 0; COPY0 shares GR0 (skipped); COPY2(0xb), COPY3(0xc), COPY4(0xd) async.
+        runlist[1] = 0;
+        valid[1] = true;
+        runlist[9] = 0;
+        valid[9] = true;
+        runlist[0xb] = 8;
+        valid[0xb] = true;
+        runlist[0xc] = 9;
+        valid[0xc] = true;
+        runlist[0xd] = 10;
+        valid[0xd] = true;
+
+        // COPY2 has 1 PCE, COPY3 has 2 PCEs -> picks COPY3.
+        let picked = select_best_async_ce_engine(
+            &runlist,
+            &valid,
+            |e| matches!(e, 9 | 0xb | 0xc | 0xd),
+            |e| match e {
+                0xb => 0x1,
+                0xc => 0x3,
+                0xd => 0x1,
+                _ => 0,
+            },
+        );
+        assert_eq!(picked, Some((0xc, 9, 0x3)));
+
+        // Equal non-zero PCE counts tie-break toward higher engine index (COPY4 over COPY2).
+        let tied = select_best_async_ce_engine(
+            &runlist,
+            &valid,
+            |e| matches!(e, 9 | 0xb | 0xd),
+            |_| 0x1,
+        );
+        assert_eq!(tied, Some((0xd, 10, 0x1)));
+
+        // All zero masks fall back to `ce::select_async_ce_engine` (lowest async = COPY2).
+        let fallback = select_best_async_ce_engine(
+            &runlist,
+            &valid,
+            |e| matches!(e, 9 | 0xb | 0xd),
+            |_| 0,
+        );
+        assert_eq!(fallback, Some((0xb, 8, 0)));
+    }
+
+    #[test]
+    fn select_async_ce_lanes_picks_all_disjoint_pce_engines() {
+        let mut runlist = [0u8; 0x20];
+        let mut valid = [false; 0x20];
+        runlist[1] = 0;
+        valid[1] = true;
+        runlist[0xb] = 8;
+        valid[0xb] = true;
+        runlist[0xc] = 9;
+        valid[0xc] = true;
+        runlist[0xd] = 10;
+        valid[0xd] = true;
+        runlist[0xe] = 11;
+        valid[0xe] = true;
+
+        // Exact TU104 topology: COPY2(0xb)->0x4, COPY3(0xc)->0x8, COPY4(0xd)->0x2.
+        let (lanes, n) = select_async_ce_lanes(
+            &runlist,
+            &valid,
+            |e| matches!(e, 0xb | 0xc | 0xd),
+            |e| match e {
+                0xb => 0x4,
+                0xc => 0x8,
+                0xd => 0x2,
+                _ => 0,
+            },
+        );
+        assert_eq!(n, 3);
+        assert_eq!(lanes[..3], [(0xd, 10, 0x2), (0xc, 9, 0x8), (0xb, 8, 0x4)]);
+
+        // Overlapping mask (0xe shares 0x8 with 0xc) is skipped cleanly.
+        let (lanes2, n2) = select_async_ce_lanes(
+            &runlist,
+            &valid,
+            |e| matches!(e, 0xb | 0xc | 0xd | 0xe),
+            |e| match e {
+                0xb => 0x4,
+                0xc => 0x8,
+                0xd => 0x2,
+                0xe => 0x8,
+                _ => 0,
+            },
+        );
+        assert_eq!(n2, 3);
+        assert_eq!(lanes2[..3], [(0xe, 11, 0x8), (0xd, 10, 0x2), (0xb, 8, 0x4)]);
+    }
+
+    #[test]
+    fn should_use_multi_lane_policy() {
+        // Single-lane GPUs never stripe.
+        assert!(!should_use_multi_lane(1, 3 << 30, 0));
+        assert!(!should_use_multi_lane(1, 3 << 30, 16));
+        // Idle frees <= 1 GiB stay single-lane to prevent GDDR6 contention on first_touch.
+        assert!(!should_use_multi_lane(3, 64 << 20, 0));
+        assert!(!should_use_multi_lane(3, 1024 << 20, 0));
+        assert!(!should_use_multi_lane(3, 1024 << 20, 3));
+        // Large frees (> 1 GiB) always stripe across all disjoint lanes.
+        assert!(should_use_multi_lane(3, (1024 << 20) + 0x1000, 0));
+        assert!(should_use_multi_lane(3, 3072 << 20, 0));
+        // Backlogged queue (>= 4 in flight) stripes eligible frees even when <= 1 GiB.
+        assert!(should_use_multi_lane(3, 64 << 20, 4));
+        assert!(!should_use_multi_lane(3, 0x10_0000, 16));
+    }
+
+    #[test]
+    fn stripe_span_covers_wave_exactly_across_lanes() {
+        // Full 384 MiB wave over 3 lanes: 128 MiB each.
+        let wave = 3 * SCRUB_LANE_CHUNK_BYTES;
+        assert_eq!(stripe_span(wave, 3, 0), (0, 128 << 20));
+        assert_eq!(stripe_span(wave, 3, 1), (128 << 20, 128 << 20));
+        assert_eq!(stripe_span(wave, 3, 2), (256 << 20, 128 << 20));
+
+        // 3 MiB + 4 KiB: shares round down to 1 MiB, the last lane takes the 4 KiB remainder.
+        let wave = (3 << 20) + 0x1000;
+        assert_eq!(stripe_span(wave, 3, 0), (0, 1 << 20));
+        assert_eq!(stripe_span(wave, 3, 1), (1 << 20, 1 << 20));
+        assert_eq!(stripe_span(wave, 3, 2), (2 << 20, (1 << 20) + 0x1000));
+
+        // Lanes are contiguous and their lengths sum to the wave for any size at the striping minimum.
+        for lanes in 2..=4usize {
+            for wave in [
+                (lanes as u64) * SCRUB_STRIPE_MIN_PER_LANE,
+                (lanes as u64) * SCRUB_STRIPE_MIN_PER_LANE + 0x3000,
+                (lanes as u64) * SCRUB_LANE_CHUNK_BYTES,
+            ] {
+                let mut next = 0u64;
+                for lane in 0..lanes {
+                    let (off, len) = stripe_span(wave, lanes, lane);
+                    assert_eq!(off, next);
+                    assert!(len > 0);
+                    next += len;
+                }
+                assert_eq!(next, wave);
+            }
+        }
+    }
+
+    #[test]
+    fn read_sem_handles_mixed_single_lane_and_batched_multi_lane_across_wrap() {
+        with_test_ring(0x7777_00fc, |g| {
+            g.sys
+                .alloc_dma_buf(&mut g.scrub.extra[0].ring, EXTRA_RING_BYTES)
+                .unwrap();
+            let base = u32::MAX - 1;
+            let seq_wave0 = base.wrapping_add(1); // u32::MAX
+            let seq_wave1 = seq_wave0.wrapping_add(1).max(1); // 1 (wrapped past 0)
+            let seq_single = seq_wave1.wrapping_add(1).max(1); // 2
+
+            g.scrub.extra_count = 1;
+            g.scrub.extra[0].live = true;
+            g.scrub.extra[0].last_submit = seq_wave1;
+            g.scrub.extra[0].prev_done = 5;
+            g.scrub.extra[0].busy_floor = base;
+            g.scrub.last_submit = seq_single;
+
+            let set_sem = |g: &mut Ga10xGpu, s0: u32, s1: u32| {
+                let b0 = s0.to_le_bytes();
+                let b1 = s1.to_le_bytes();
+                g.scrub.ring.write(g.sys.dma_mut(), SEM_OFF, &b0).unwrap();
+                g.scrub.extra[0].ring.write(g.sys.dma_mut(), EXTRA_SEM_OFF, &b1).unwrap();
+            };
+
+            // Extra lane still shows idle `prev_done = 5`, lane 0 finished wave 1 -> floor is `base`.
+            set_sem(g, seq_wave1, 5);
+            assert_eq!(read_sem(g), Some(base));
+            // Extra lane finished wave 1, lane 0 still on wave 0 -> returns wave 0.
+            set_sem(g, seq_wave0, seq_wave1);
+            assert_eq!(read_sem(g), Some(seq_wave0));
+            // Both lanes finished their respective last pushes -> returns global `seq_single`.
+            set_sem(g, seq_single, seq_wave1);
+            assert_eq!(read_sem(g), Some(seq_single));
+
+            g.scrub.extra_count = 0;
+            g.scrub.extra[0].live = false;
+            g.sys.free_dma_buf(&mut g.scrub.extra[0].ring);
+        });
+    }
+
+    #[test]
+    fn stage_push_extra_handles_wrapped_seq_matching_stale_payload_and_cursor_reset() {
+        with_test_ring(0x7777_00fd, |g| {
+            g.sys
+                .alloc_dma_buf(&mut g.scrub.extra[0].ring, EXTRA_RING_BYTES)
+                .unwrap();
+
+            // Simulate an extra lane left idle across a full 2^32 sequence wrap with stale sem == 42.
+            g.scrub.extra_count = 1;
+            g.scrub.extra[0].live = true;
+            g.scrub.extra[0].gp_put = 1023;
+            g.scrub.extra[0].last_submit = 42;
+            g.scrub.last_submit = 42;
+            g.scrub
+                .ring
+                .write(g.sys.dma_mut(), SEM_OFF, &42u32.to_le_bytes())
+                .unwrap();
+            g.scrub
+                .extra[0]
+                .ring
+                .write(g.sys.dma_mut(), EXTRA_SEM_OFF, &42u32.to_le_bytes())
+                .unwrap();
+
+            // Stage a wrapped wave with `seq = 42` (`prev_global = 41`): sentinel overwrites stale 42.
+            assert_eq!(stage_push_extra(g, 0, 1, 42, 41, true), Ok(0));
+            assert_eq!(read_ring_sem(g, &g.scrub.extra[0].ring, EXTRA_SEM_OFF), Some(41));
+            assert_eq!(read_sem(g), Some(41));
+
+            // Once GPU finishes the new push and writes 42, `read_sem` reports completion.
+            g.scrub
+                .extra[0]
+                .ring
+                .write(g.sys.dma_mut(), EXTRA_SEM_OFF, &42u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(read_sem(g), Some(42));
+
+            // Two-wave wrapped-seq collision: idle extra lane retains stale 42 while global
+            // wrapped to 40, and waves stage 41 (`seed_floor=true`) and 42 (`seed_floor=false`).
+            g.scrub.extra[0].last_submit = 42;
+            g.scrub.last_submit = 40;
+            g.scrub
+                .ring
+                .write(g.sys.dma_mut(), SEM_OFF, &40u32.to_le_bytes())
+                .unwrap();
+            g.scrub
+                .extra[0]
+                .ring
+                .write(g.sys.dma_mut(), EXTRA_SEM_OFF, &42u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(stage_push_extra(g, 0, 1, 41, 40, true), Ok(1));
+            assert_eq!(read_ring_sem(g, &g.scrub.extra[0].ring, EXTRA_SEM_OFF), Some(40));
+            assert_eq!(stage_push_extra(g, 0, 1, 42, 41, false), Ok(2));
+            assert_eq!(g.scrub.extra[0].last_submit, 42);
+            // Lane 0 finished 42 before extra lane wrote 41: lane must stay busy at floor 40.
+            g.scrub.last_submit = 42;
+            g.scrub
+                .ring
+                .write(g.sys.dma_mut(), SEM_OFF, &42u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(read_sem(g), Some(40));
+            // Extra lane finishes wave 1 (41), then wave 2 (42).
+            g.scrub
+                .extra[0]
+                .ring
+                .write(g.sys.dma_mut(), EXTRA_SEM_OFF, &41u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(read_sem(g), Some(41));
+            g.scrub
+                .extra[0]
+                .ring
+                .write(g.sys.dma_mut(), EXTRA_SEM_OFF, &42u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(read_sem(g), Some(42));
+
+            // Recreating the extra lane resets `gp_put` and completion baselines.
+            g.scrub.extra[0].gp_put = 1023;
+            reset_extra_lane_cursor(&mut g.scrub.extra[0]);
+            assert_eq!(g.scrub.extra[0].gp_put, 0);
+            assert_eq!(g.scrub.extra[0].last_submit, 0);
+            assert_eq!(g.scrub.extra[0].prev_done, 0);
+            assert_eq!(g.scrub.extra[0].busy_floor, 0);
+            assert!(!g.scrub.extra[0].live);
+            assert!(!g.scrub.extra[0].chan_live);
+
+            g.scrub.extra_count = 0;
+            g.sys.free_dma_buf(&mut g.scrub.extra[0].ring);
+        });
+    }
+
+    #[test]
+    fn disarm_scrub_watch_clears_only_retired_lane_watch_and_rc_attribution() {
+        with_test_ring(0x7777_00fe, |g| {
+            g.clear_scrub_watch();
+            g.clear_scrub_rc();
+            g.arm_scrub_watch(10);
+            g.arm_scrub_watch(20);
+            // Case 1: RC only on retired extra lane 20 -> disarming clears watch and latched RC.
+            g.record_scrub_rc_for_test(20);
+            assert!(g.scrub_rc_pending());
+            g.disarm_scrub_watch(20);
+            assert!(!g.scrub_rc_pending());
+            // Reused chid 20 must no longer trigger scrubber retirement.
+            g.record_scrub_rc_for_test(20);
+            assert!(!g.scrub_rc_pending());
+
+            // Case 2: RC on both lane 0 (10) and extra lane 20 -> disarming 20 preserves lane 0's bit.
+            g.arm_scrub_watch(20);
+            g.record_scrub_rc_for_test(10);
+            g.record_scrub_rc_for_test(20);
+            g.disarm_scrub_watch(20);
+            assert!(g.scrub_rc_pending());
+            g.disarm_scrub_watch(10);
+            assert!(!g.scrub_rc_pending());
+        });
     }
 
     #[test]

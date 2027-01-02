@@ -385,7 +385,14 @@ fn a_request_that_may_not_wait_leaves_everything_as_it_was() {
         ask(&mut table, &mut engine, &mut wait),
         Err((status::INSUFFICIENT_RESOURCES, true))
     );
-    assert_eq!(wait, gpu::ScrubWait::Owed { gpu: 7, seq: 1 });
+    assert_eq!(
+        wait,
+        gpu::ScrubWait::Owed {
+            gpu: 7,
+            seq: 1,
+            earliest: 1
+        }
+    );
     assert_eq!((table.scrub_pending(7), engine.rearms), (1, 0));
     assert!(engine.waits.is_empty() && engine.zeros.is_empty());
     assert!(engine.active && !table.video_held(7));
@@ -394,6 +401,128 @@ fn a_request_that_may_not_wait_leaves_everything_as_it_was() {
     wait = gpu::ScrubWait::Outside;
     assert_eq!(ask(&mut table, &mut engine, &mut wait), Ok(waited));
     assert_eq!(wait, gpu::ScrubWait::Outside, "it found the frame clean");
+}
+
+#[test]
+fn large_unlocked_alloc_promotes_scrub_wait_to_frontier_across_wrap() {
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    let big_region = VideoRegion {
+        base: 0,
+        last: 8 * GIB - 1,
+    };
+    let sized_block = |bytes: u64| {
+        let mut block = [0u8; PARAMS];
+        block[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+        block[24..28].copy_from_slice(&(2u32 << 27).to_le_bytes());
+        block[64..72].copy_from_slice(&bytes.to_le_bytes());
+        block[72..80].copy_from_slice(&PAGE_64K.to_le_bytes());
+        block
+    };
+    let setup = |first_seq: u32, newest_seq: u32| {
+        let (mut table, mut engine) = armed();
+        engine.sem = first_seq.wrapping_sub(1);
+        assert!(table.mark_scrubbing(7, 0, 3 * GIB, first_seq));
+        assert!(table.mark_scrubbing(7, 3 * GIB, 5 * GIB, newest_seq));
+        (table, engine)
+    };
+    let geom = memory::PageGeometry::V2_DEFAULT;
+
+    // Small alloc (< 512 MiB) keeps exact earliest_unblock seq.
+    let (mut table, mut engine) = setup(1, 5);
+    let mut small = sized_block(256 * MIB);
+    let mut wait = gpu::ScrubWait::Outside;
+    assert_eq!(
+        gpu::grant_video(
+            &mut table,
+            &mut engine,
+            7,
+            &mut small,
+            &big_region,
+            false,
+            geom,
+            &mut wait
+        ),
+        Err(status::INSUFFICIENT_RESOURCES)
+    );
+    assert_eq!(
+        wait,
+        gpu::ScrubWait::Owed {
+            gpu: 7,
+            seq: 1,
+            earliest: 1
+        }
+    );
+
+    // Large alloc (>= 512 MiB) but < 25% of 8 GiB heap keeps exact earliest_unblock seq.
+    let (mut table, mut engine) = setup(1, 5);
+    let mut med = sized_block(1024 * MIB);
+    let mut wait = gpu::ScrubWait::Outside;
+    assert_eq!(
+        gpu::grant_video(
+            &mut table,
+            &mut engine,
+            7,
+            &mut med,
+            &big_region,
+            false,
+            geom,
+            &mut wait
+        ),
+        Err(status::INSUFFICIENT_RESOURCES)
+    );
+    assert_eq!(
+        wait,
+        gpu::ScrubWait::Owed {
+            gpu: 7,
+            seq: 1,
+            earliest: 1
+        }
+    );
+
+    // Huge alloc (>= 512 MiB and >= 25% of heap) promotes wait to newest frontier (across wrap),
+    // and keeps the earliest-fit seq as the fallback target.
+    let (mut table, mut engine) = setup(u32::MAX, 4);
+    let mut huge = sized_block(3 * GIB);
+    let mut wait = gpu::ScrubWait::Outside;
+    assert_eq!(
+        gpu::grant_video(
+            &mut table,
+            &mut engine,
+            7,
+            &mut huge,
+            &big_region,
+            false,
+            geom,
+            &mut wait
+        ),
+        Err(status::INSUFFICIENT_RESOURCES)
+    );
+    assert_eq!(
+        wait,
+        gpu::ScrubWait::Owed {
+            gpu: 7,
+            seq: 4,
+            earliest: u32::MAX
+        }
+    );
+
+    // Locked wait (`ScrubWait::Inside`) keeps exact earliest_unblock seq even for huge alloc.
+    let (mut table, mut engine) = setup(u32::MAX, 4);
+    engine.timeout_on_wait = true;
+    let mut huge = sized_block(3 * GIB);
+    let mut wait = gpu::ScrubWait::Inside;
+    let _ = gpu::grant_video(
+        &mut table,
+        &mut engine,
+        7,
+        &mut huge,
+        &big_region,
+        false,
+        geom,
+        &mut wait,
+    );
+    assert_eq!(engine.waits.as_slice(), &[u32::MAX]);
 }
 
 /// After a real fault, recovery CPU-zeros at most `RECOVERY_ZERO_BYTES` per call

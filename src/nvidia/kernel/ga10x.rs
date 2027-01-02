@@ -2533,21 +2533,49 @@ impl Ga10xGpu {
         }
     }
 
-    /// Records `chid` as the CE scrubber channel. A later RC event for it sets `scrub_rc`.
+    /// Records `chid` as a watched CE scrubber channel. A later RC event for it sets that slot's
+    /// bit in `scrub_rc_mask`.
     pub(crate) fn arm_scrub_watch(&mut self, chid: u32) {
         if self.gsp.is_null() || chid == 0 {
             return;
         }
+        // SAFETY: `self.gsp` is null-checked above and points to the live GSP state owned by `self`;
+        // `&mut self` gives exclusive access to it.
         unsafe {
             let gsp = &mut *self.gsp;
-            gsp.scrub_watch_chid = chid;
-            gsp.scrub_rc = false;
+            if gsp.scrub_watch_chids.iter().all(|&s| s == 0) {
+                gsp.scrub_rc_mask = 0;
+            }
+            if !gsp.scrub_watch_chids.contains(&chid)
+                && let Some(idx) = gsp.scrub_watch_chids.iter().position(|&s| s == 0)
+            {
+                gsp.scrub_watch_chids[idx] = chid;
+                gsp.scrub_rc_mask &= !(1u8 << idx);
+            }
+        }
+    }
+
+    /// Removes `chid` from the watched CE scrubber slots and clears only that slot's latched RC
+    /// attribution bit, leaving other live lanes' watches and fault bits intact.
+    pub(crate) fn disarm_scrub_watch(&mut self, chid: u32) {
+        if self.gsp.is_null() || chid == 0 {
+            return;
+        }
+        // SAFETY: `self.gsp` is null-checked above and points to the live GSP state owned by `self`;
+        // `&mut self` gives exclusive access to it.
+        unsafe {
+            let gsp = &mut *self.gsp;
+            if let Some(idx) = gsp.scrub_watch_chids.iter().position(|&s| s == chid) {
+                gsp.scrub_watch_chids[idx] = 0;
+                gsp.scrub_rc_mask &= !(1u8 << idx);
+            }
         }
     }
 
     pub(crate) fn clear_scrub_watch(&mut self) {
         if !self.gsp.is_null() {
-            unsafe { (*self.gsp).scrub_watch_chid = 0 };
+            // SAFETY: `self.gsp` is null-checked above and points to the live GSP state owned by `self`.
+            unsafe { (*self.gsp).scrub_watch_chids = [0; 4] };
         }
     }
 
@@ -2564,19 +2592,28 @@ impl Ga10xGpu {
     }
 
     pub(crate) fn scrub_rc_pending(&self) -> bool {
-        !self.gsp.is_null() && unsafe { (*self.gsp).scrub_rc }
+        !self.gsp.is_null() && unsafe { (*self.gsp).scrub_rc_mask != 0 }
     }
 
     pub(crate) fn clear_scrub_rc(&mut self) {
         if !self.gsp.is_null() {
-            unsafe { (*self.gsp).scrub_rc = false };
+            unsafe { (*self.gsp).scrub_rc_mask = 0 };
         }
     }
 
     #[cfg(test)]
     pub(crate) fn set_scrub_rc_for_test(&mut self) {
         if !self.gsp.is_null() {
-            unsafe { (*self.gsp).scrub_rc = true };
+            unsafe { (*self.gsp).scrub_rc_mask |= 0x80 };
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_scrub_rc_for_test(&mut self, chid: u32) {
+        if !self.gsp.is_null() {
+            // SAFETY: `self.gsp` is null-checked above and points to the live GSP state owned by `self`;
+            // `&mut self` gives exclusive access to it.
+            unsafe { (*self.gsp).record_scrub_rc(chid) };
         }
     }
 
@@ -5490,10 +5527,21 @@ impl Ga10xGpu {
 
     /// The pages in the kernel side's area that a copy engine changes when its channel leaves the engine: the instance
     /// blocks and USERD of the kernel side's own channels, 0 for none.
-    pub(crate) fn sleep_channel_pages(&self) -> [u64; 4] {
-        let (inst, userd) = self.scrub.sleep_pages();
+    pub(crate) fn sleep_channel_pages(&self) -> [u64; 10] {
+        let sp = self.scrub.sleep_pages();
         let ch = &self.uvm_kchan.ch;
-        [inst, userd, ch.inst, if ch.userd_sysmem { 0 } else { ch.userd & !0xfff }]
+        [
+            sp[0],
+            sp[1],
+            sp[2],
+            sp[3],
+            sp[4],
+            sp[5],
+            sp[6],
+            sp[7],
+            ch.inst,
+            if ch.userd_sysmem { 0 } else { ch.userd & !0xfff },
+        ]
     }
 
     /// GSP-RM saves itself and boots from the save area, before the kernel side has any object in it.

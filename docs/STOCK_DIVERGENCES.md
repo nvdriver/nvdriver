@@ -1140,9 +1140,14 @@ Existing entries keep their original numbers.
   its own GPFIFO entry, which ends in a host semaphore release (`channelAddHostSema`, `RELEASE_WFI_DIS`) that
   only frees the entry. The finish payload is released once, by the last launch of the memset. On Hopper and
   later, a fast-scrubber channel uses `MEMORY_SCRUB_ENABLE` launches instead (`channelFillPbFastScrub`).
-- **nvdriver:** one GPFIFO entry holds a push of up to 1 GiB: launches of up to 512 MiB with 16-byte elements or
-  256 MiB with 8-byte or 1-byte ones, and a 1-byte tail. Every push releases its own payload on its last launch.
-  There is no host semaphore; a push slot is reused once its payload has been seen. The fast scrubber is not used.
+- **nvdriver:** one GPFIFO entry holds a push of up to `SCRUB_PUSH_BYTES` (256 MiB per single-lane push; launches of up
+  to 256 MiB with 16-byte, 8-byte, or 1-byte elements, and a 1-byte tail). When the scrubber has multiple disjoint-PCE
+  CE lanes active (e.g. TU104: `COPY4` `0x2`, `COPY3` `0x8`, `COPY2` `0x4`) and `should_use_multi_lane` enables
+  striping (requests larger than 1 GiB or backlog `>= 4` inflight pushes), waves stripe across lanes at
+  `SCRUB_LANE_CHUNK_BYTES` (128 MiB/lane) with Wave 0 rung immediately and later waves using batched doorbells
+  (`flush_dirty_doorbells`). Idle requests `<= 1 GiB` stay on 1 CE to avoid GDDR6 contention on first touch. Every push
+  releases its own payload on its last launch. There is no host semaphore; a push slot is reused once its payload has
+  been seen. The fast scrubber is not used.
 - **Not a divergence:** the completion rule. Launches before the last are `PIPELINED` without flush or semaphore
   (`LAUNCH_DMA` `0x04002581`), the last one adds the SYS flush and the one-word release (`0x0400258d`), and a
   payload counts as completion of everything before it. The words are the same bits as stock's
@@ -1155,7 +1160,8 @@ Existing entries keep their original numbers.
 - **Suspect it when:** VRAM handed out after a scrub is not zero, above all at a 256 or 512 MiB boundary, in the
   last 1 to 15 bytes, or in a range that does not start on 16 bytes; or a scrub times out on Hopper or later.
 - **Code:** `src/nvidia/src/gpu/gv100_ce_scrub.rs` (`encode_phys_memset_zero_push_pipelined`, comment
-  `stock divergence SD-50`), `src/nvidia/kernel/ga10x_scrub.rs` (`encode_scrub_push`).
+  `stock divergence SD-50`), `src/nvidia/kernel/ga10x_scrub.rs` (`encode_scrub_push`, `SCRUB_PUSH_BYTES`,
+  `SCRUB_LANE_CHUNK_BYTES`, `should_use_multi_lane`, `flush_dirty_doorbells`, `pack_push_words`).
 - **Status:** open. A readback right after the payload was observed found no uncleared word on TU106 (GSP-RM 580.178.04)
   and AD102 (GSP-RM 620.85.02), 2026-12-22, PR #2165. It sampled `submit_range` pushes; other chips were not tested.
 
@@ -1205,7 +1211,9 @@ Existing entries keep their original numbers.
   writing all that time: class 0x40 asks for the read lock (`resource_list.h:576`), but `apiLockMask` has only
   `RS_API_CTRL` (`system.c:423`), so `serverAllocResourceLookupLockFlags` takes the write lock (`alloc_free.c:1723`).
 - **nvdriver:** on a GPU with GSP-RM, `NV_ESC_RM_ALLOC` of class 0x40 waits up to 1 ms under the lock, or 50 us when
-  somebody wants it. After that others get the lock. When the scrub has ended the request runs again with its original
+  somebody wants it. For huge unlocked `ScrubWait::Owed` allocations (`>= 512 MiB` and `>= 25%` of heap),
+  `Table::large_alloc_drain_frontier` promotes the wait target to the newest pending scrub frontier while keeping
+  `earliest_unblock` and small/locked waits unchanged. After that others get the lock. When the scrub has ended the request runs again with its original
   arguments. A handle that the driver picks is the same one, unless another thread of the program was given one
   meanwhile. If another program has taken the memory, the request waits again. A run that starts 2 s or more after the
   first wait began waits under the lock, so that the request cannot lose for ever. Each wait ends after 2 s and then
@@ -1219,7 +1227,8 @@ Existing entries keep their original numbers.
 - **Suspect it when:** two programs ask for the last free memory, and the one that asked first gets `NV_ERR_NO_MEMORY`,
   or with `gtt=1` system memory, which is slower and comes without an error; or an allocation takes more than 2 s.
 - **Code:** `src/nvidia/kernel/rmapi_node.rs` (`with_unlocked_scrub_wait`, comment `stock divergence SD-278`),
-  `src/nvidia/src/rmapi/gpu.rs` (`ScrubWait`, `grant_video`).
+  `src/nvidia/src/rmapi/gpu.rs` (`ScrubWait`, `grant_video`),
+  `src/nvidia/src/rmapi/memory.rs` (`Table::large_alloc_drain_frontier`).
 - **Status:** open. Measured on an RTX 4090, 6 driver loads per build: beside a program that allocates and frees 4 GiB in
   a loop, `GPU_GET_ID` waits 0.08 ms at most (96 ms before, stock 131 ms).
 
@@ -5748,7 +5757,7 @@ Existing entries keep their original numbers.
   (`NV_ESC_RM_FREE` of a VIDHEAP allocation) cost about 15 us more than stock over Thunderbolt (five uncached reads per
   scrub submit instead of none); or, on the BAR1 path, a scrub push that the CE never starts (a scrub timeout, the
   scrubber retired) on a chip whose BAR1 writes reach video memory after the BAR0 doorbell.
-- **Code:** `src/nvidia/kernel/ga10x_scrub.rs` (`publish_gp_put`, `alloc_userd`, comments `stock divergence SD-160`).
+- **Code:** `src/nvidia/kernel/ga10x_scrub.rs` (`publish_gp_put_at`, `alloc_userd`, comments `stock divergence SD-160`).
 - **Status:** open.
 
 ## VBIOS BIT token admission
