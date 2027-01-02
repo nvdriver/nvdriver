@@ -1273,6 +1273,27 @@ class DriverBenchTest(unittest.TestCase):
             self.assertEqual(problem["code"], "bar1_unsupported")
             self.assertIn("not supported by this CUDA/driver", bench.describe(problem))
 
+    def test_shared_header_keeps_every_mebibyte_of_gpu_memory(self):
+        # The last pair is what one RTX 5070 Ti reported under each driver.
+        for stock_bytes, run_bytes, stock_size, run_size in (
+            (4096 * cuda.MIB, 8192 * cuda.MIB, "4096 MiB", "8192 MiB"),
+            (16376 * cuda.MIB, 24564 * cuda.MIB, "16376 MiB", "24564 MiB"),
+            (16608985088, 16606101504, "15840 MiB", "15837 MiB"),
+        ):
+            with self.subTest(stock=stock_size, run=run_size), tempfile.TemporaryDirectory() as tmp:
+                sources = []
+                for module, size in (("nvidia", stock_bytes), ("nvidia_rs", run_bytes)):
+                    item = capture(module, {"init_us": samples([100000] * 5)})
+                    item["driver"]["vram_bytes"] = size
+                    sources.append(Path(tmp) / f"{module}.json")
+                    sources[-1].write_text(json.dumps(item))
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(bench.main(["report", *map(str, sources), "--field-report",
+                                                 "--out-dir", tmp]), 0)
+                for name in ("report.md", "field-report-benchmark.md"):
+                    text = (Path(tmp) / name).read_text()
+                    self.assertEqual(re.findall(r"\d+ MiB", text), [stock_size, run_size])
+
     def test_sharing_scrubs_raw_metadata_and_renders_field_report(self):
         secret = ("GPU-b97868b4-39cb-4d5c-b2bd-0ab5af60d25e", "SN-884432", "host-private",
                   "private-alice", "/home/private-alice/models", "10.0.0.201",

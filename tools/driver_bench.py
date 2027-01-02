@@ -1683,7 +1683,8 @@ def sharing_header(runs):
         label = ("A", "B")[index] if len(runs) == 2 else "Run"
         cc = driver["compute_capability"]
         gpu = [driver["architecture"], f"compute {cc[0]}.{cc[1]}" if cc else None,
-               human_value(driver["vram_bytes"] / cuda.MIB, "MiB") if driver["vram_bytes"] else None,
+               # An exact capacity, not a sample: three significant digits would misstate it.
+               f"{driver['vram_bytes'] / cuda.MIB:.0f} MiB" if driver["vram_bytes"] else None,
                driver["pci_device_id"]]
         tool_line = f"Benchmark tool {tool['version'] or 'unknown'}"
         if commit := tool["git_commit"]:
