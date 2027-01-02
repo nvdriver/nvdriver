@@ -8516,17 +8516,23 @@ int main(void) {{
     assert(calls[2].data == 0x1401U);
     assert(calls[3].data == 0x0a04U);
 
-    /* 7. CHANNEL_EQUALIZATION with CR_DONE_LANE=0 reduces rate to RBR, then retries once there. */
+    /* 7. CHANNEL_EQUALIZATION with CR_DONE_LANE=0 tries faster rates on fewer lanes after RBR. */
     reset_mock();
     default_reply.st = 0xffffU;
     default_reply.err = NV0073_DP_ERR_CHANNEL_EQUALIZATION;
     st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err, 0ULL, 0x1eU, NULL, NULL);
-    assert(st == 0xffffU && call_n == 4U);
-    assert(calls[0].data == 0x1404U);
-    assert(calls[1].data == 0x0a04U);
-    assert(calls[2].data == 0x0604U);
-    assert((calls[2].cmd & NV0073_DP_CMD_FALLBACK_CONFIG) == 0U);
-    assert(calls[3].data == 0x0604U && (calls[3].cmd & NV0073_DP_CMD_FALLBACK_CONFIG) != 0U);
+    {{
+        const u32 expected[] = {{
+            0x1404U, 0x0a04U, 0x0604U,
+            0x1e02U, 0x1402U, 0x0a02U, 0x0602U,
+            0x1e01U, 0x1401U, 0x0a01U, 0x0601U, 0x0601U
+        }};
+        assert(st == 0xffffU && call_n == sizeof(expected) / sizeof(expected[0]));
+        for (u32 i = 0U; i < call_n; i++) {{
+            assert(calls[i].data == expected[i]);
+            assert(!!(calls[i].cmd & NV0073_DP_CMD_FALLBACK_CONFIG) == (i == call_n - 1U));
+        }}
+    }}
 
     /* 8. Fake link training never walks lowerConfig; FEC-bad never returns 0. */
     reset_mock();
