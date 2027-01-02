@@ -48281,6 +48281,7 @@ mod tests {
         // SAFETY: host test IRQ slot simulator in `tests/kernel-unit/ffi.c`; freed before return.
         let owner = unsafe { nv_rs_test_irq_alloc() };
         assert!(!owner.is_null());
+        // SAFETY: `owner` is a live test IRQ slot, and `FLAKY_REARM_OPS` and `fail_rearm` outlive it.
         unsafe {
             assert_eq!(
                 nv_rs_irq_bind(
