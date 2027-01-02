@@ -1,7 +1,9 @@
 import importlib.util
+import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))  # pr_dupes imports its sibling pr_labels
@@ -12,6 +14,53 @@ _spec.loader.exec_module(pd)
 
 def pr(n, files, title="t"):
     return {"number": n, "title": title, "files": files}
+
+
+class FetchOpen(unittest.TestCase):
+    def test_refuses_open_pr_listing_only_above_limit(self):
+        listing = [{"number": number, "title": "test", "changedFiles": 0, "files": []}
+                   for number in range(1, 1002)]
+        for count in (999, 1000, 1001):
+            with self.subTest(count=count), patch.object(
+                pd, "_gh", return_value=json.dumps(listing[:count])
+            ) as gh:
+                if count <= 1000:
+                    self.assertEqual(len(pd.fetch_open("example/repo")), count)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "listing exceeds 1000"):
+                        pd.fetch_open("example/repo")
+                gh.assert_called_once_with([
+                    "pr", "list", "-R", "example/repo", "--state", "open", "--limit", "1001",
+                    "--json", "number,title,files,changedFiles",
+                ])
+
+    def test_paginates_truncated_lists_and_rejects_incomplete_results(self):
+        listing = [{"number": 12, "title": "test", "changedFiles": 2, "files": [{"path": "a"}]}]
+        first, second = [{"filename": "a"}], [{"filename": "b"}]
+        for pages in ([first, second], [first], [first, first]):
+            with self.subTest(pages=pages), patch.object(
+                pd, "_gh", side_effect=[json.dumps(listing), json.dumps(pages)]
+            ) as gh:
+                if pages == [first, second]:
+                    self.assertEqual(pd.fetch_open("example/repo"), [pr(12, ["a", "b"], "test")])
+                else:
+                    with self.assertRaisesRegex(SystemExit, "incomplete or duplicate"):
+                        pd.fetch_open("example/repo")
+                self.assertEqual(gh.call_args.args[0], [
+                    "api", "--paginate", "--slurp", "repos/example/repo/pulls/12/files?per_page=100",
+                ])
+
+
+class PaginateHost(unittest.TestCase):
+    def test_host_prefixed_repo_uses_hostname_for_pages(self):
+        listing = [{"number": 12, "title": "test", "changedFiles": 2, "files": [{"path": "a"}]}]
+        pages = [{"filename": "a"}, {"filename": "b"}]
+        with patch.object(pd, "_gh", side_effect=[json.dumps(listing), json.dumps([pages])]) as gh:
+            self.assertEqual(pd.fetch_open("ghe.example/example/repo"), [pr(12, ["a", "b"], "test")])
+            self.assertEqual(gh.call_args.args[0], [
+                "api", "--hostname", "ghe.example", "--paginate", "--slurp",
+                "repos/example/repo/pulls/12/files?per_page=100",
+            ])
 
 
 class Pairs(unittest.TestCase):

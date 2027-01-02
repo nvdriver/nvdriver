@@ -6,8 +6,8 @@ commented. With --label (needs --apply) both PRs of each listed pair get the
 label `duplicate-candidate`; remove it by hand if the pair is not a duplicate.
 
 Overlap is the Jaccard index of the two file sets after dropping filtered
-paths (see tools/pr_labels.py). The GitHub list API returns at most 100 files
-per PR, so very large PRs are compared on their first 100 files.
+paths (see tools/pr_labels.py). File lists are verified before comparison.
+The tool compares up to 1000 open PRs and fetches one extra to detect overflow.
 
   python3 tools/pr_dupes.py                  # table to stdout
   python3 tools/pr_dupes.py --out dupes.md --top 50
@@ -23,6 +23,7 @@ import sys
 from pr_labels import is_ignored
 
 LABEL = "duplicate-candidate"
+OPEN_PR_LIMIT = 1000
 
 
 def file_set(files: list[str]) -> frozenset[str]:
@@ -71,11 +72,32 @@ def _gh(args: list[str]) -> str:
                           timeout=300).stdout
 
 
+def _api_repo(repo: str) -> tuple[list[str], str]:
+    # `gh -R` accepts HOST/OWNER/REPO; the REST path needs OWNER/REPO plus --hostname.
+    parts = repo.split("/")
+    if len(parts) == 3:
+        return ["--hostname", parts[0]], f"{parts[1]}/{parts[2]}"
+    return [], repo
+
+
 def fetch_open(repo: str) -> list[dict]:
-    raw = json.loads(_gh(["pr", "list", "-R", repo, "--state", "open", "--limit", "1000",
-                          "--json", "number,title,files"]))
-    return [{"number": p["number"], "title": p["title"],
-             "files": [f["path"] for f in p["files"]]} for p in raw]
+    raw = json.loads(_gh(["pr", "list", "-R", repo, "--state", "open", "--limit", str(OPEN_PR_LIMIT + 1),
+                          "--json", "number,title,files,changedFiles"]))
+    if len(raw) > OPEN_PR_LIMIT:
+        raise SystemExit(f"Open PR listing exceeds {OPEN_PR_LIMIT}; comparison would be incomplete")
+    host_args, api_repo = _api_repo(repo)
+    prs = []
+    for pr in raw:
+        number = pr["number"]
+        files = [entry["path"] for entry in pr["files"]]
+        if len(set(files)) != pr["changedFiles"]:
+            pages = json.loads(_gh(["api", *host_args, "--paginate", "--slurp",
+                                    f"repos/{api_repo}/pulls/{number}/files?per_page=100"]))
+            files = [entry["filename"] for page in pages for entry in page]
+        if len(files) != pr["changedFiles"] or len(set(files)) != len(files):
+            raise SystemExit(f"PR #{number}: incomplete or duplicate changed-file list")
+        prs.append({"number": number, "title": pr["title"], "files": files})
+    return prs
 
 
 def main(argv: list[str] | None = None) -> int:
