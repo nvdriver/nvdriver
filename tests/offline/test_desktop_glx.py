@@ -21,7 +21,7 @@ class GlxAcceptanceTests(unittest.TestCase):
         check_one = SCRIPT.split("check_one_card() {", 1)[1].split("\n}", 1)[0]
         script = check + "\ncheck_one_card() {" + check_one + "\n}\n" + r"""
 set -euo pipefail
-PASS=0 FAIL=0 GPU_PROBE_ABORTED="$1"
+PASS=0 FAIL=0 SKIP=0 GPU_PROBE_ABORTED="$1"
 REPO_ROOT=/nonexistent
 EXPECTED_GPU_PATTERN='NVIDIA (RTX|GTX)'
 nvidia_card_count() { echo "$CARDS"; }

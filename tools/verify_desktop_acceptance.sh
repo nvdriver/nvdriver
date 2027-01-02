@@ -7,6 +7,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PASS=0
 FAIL=0
+SKIP=0
 GPU_PROBE_ABORTED=0
 
 check() {
@@ -32,6 +33,12 @@ check() {
             GPU_PROBE_ABORTED=1
         fi
     fi
+}
+
+# A check that does not run is neither a pass nor a failure, but the summary has to show it.
+skip() {
+    echo "SKIP: $*"
+    SKIP=$((SKIP + 1))
 }
 
 check_log_absent() {
@@ -358,7 +365,7 @@ PROBE="${REPO_ROOT}/target/desktop-gl-vk-probe"
 if [ -x "${PROBE}" ]; then
     check --gpu "gl_egl_gbm_probe" run_gl_egl_gbm_probe
 else
-    echo "SKIP: ${PROBE} not built (mkdir -p target && gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl)"
+    skip "${PROBE} not built (mkdir -p target && gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl)"
 fi
 
 # Opt in from the logged-in session with CHECK_GLX=1. A working EGL
@@ -540,7 +547,7 @@ echo "=== 5. Vulkan 1.4 enumeration ==="
 if command -v vulkaninfo >/dev/null 2>&1; then
     check_one_card --gpu "vulkan_nvidia_device" run_vulkan_probe
 else
-    echo "SKIP: vulkaninfo not installed"
+    skip "vulkaninfo not installed"
 fi
 
 echo "=== 5b. VA-API hardware video decode (NVDEC) ==="
@@ -574,7 +581,7 @@ if [ "${REQUIRE_VAAPI}" = "1" ] || {
         FAIL=$((FAIL + 1))
     fi
 else
-    echo "SKIP: vainfo, NVIDIA render node, or NVIDIA VA-API backend (nvidia_drv_video.so) absent"
+    skip "vainfo, NVIDIA render node, or NVIDIA VA-API backend (nvidia_drv_video.so) absent"
 fi
 
 echo "=== 5c. HDMI/DP audio ELD presence ==="
@@ -584,7 +591,7 @@ echo "=== 5c. HDMI/DP audio ELD presence ==="
 if [ "${REQUIRE_AUDIO_ELD}" = "1" ] || [ -n "${EXPECTED_AUDIO_MONITOR:-}" ]; then
     check "hda_hdmi_dp_eld_valid" run_hda_eld_probe
 else
-    echo "SKIP: HDMI/DP audio ELD not required (set REQUIRE_AUDIO_ELD=1 or EXPECTED_AUDIO_MONITOR)"
+    skip "HDMI/DP audio ELD not required (set REQUIRE_AUDIO_ELD=1 or EXPECTED_AUDIO_MONITOR)"
 fi
 
 echo "=== 6. CUDA coexistence while the desktop is active ==="
@@ -615,5 +622,5 @@ print(f"cuda_coexistence=OK count={cnt.value} dev={name.value.decode()}")
 echo "=== 7. Zero GPU Xid errors ==="
 check "zero_xid_errors" check_log_absent 'Xid,|NVRM: Xid' dmesg
 
-echo "=== Summary: ${PASS} passed, ${FAIL} failed ==="
+echo "=== Summary: ${PASS} passed, ${FAIL} failed, ${SKIP} skipped ==="
 [ "${FAIL}" -eq 0 ]

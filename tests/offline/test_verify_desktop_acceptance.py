@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -302,6 +303,49 @@ cat() {
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn("SKIP:", result.stdout)
+
+    def test_summary_counts_checks_that_did_not_run(self) -> None:
+        text = SCRIPT.read_text(encoding="utf-8")
+        # Only the sections with optional checks, and the summary. The probes themselves never start.
+        sections = (
+            text.split('echo "=== 4. ', 1)[1].split("# Opt in from the logged-in session", 1)[0].split("\n", 1)[1]
+            + 'echo "=== 5. ' + text.split('echo "=== 5. ', 1)[1].split('echo "=== 6. ', 1)[0]
+            + 'echo "=== Summary: ' + text.split('echo "=== Summary: ', 1)[1]
+        )
+        stubs = """
+REPO_ROOT=$1
+DRM_SYSFS_ROOT=$1/drm
+find_nvidia_render_node() { return 1; }
+check_one_card() { check "$@"; }
+run_gl_egl_gbm_probe() { return "$probe_status"; }
+run_vulkan_probe() { return "$probe_status"; }
+run_hda_eld_probe() { return "$probe_status"; }
+driver_health_ok() { return 0; }
+"""
+        bash = shutil.which("bash")
+        gl_and_vulkan = ("target/desktop-gl-vk-probe", "bin/vulkaninfo")
+        for tools, audio, status, summary, code in (
+            ((), "0", "0", "0 passed, 0 failed, 4 skipped", 0),
+            (gl_and_vulkan, "0", "0", "2 passed, 0 failed, 2 skipped", 0),
+            (gl_and_vulkan, "1", "0", "3 passed, 0 failed, 1 skipped", 0),
+            (("bin/vulkaninfo",), "0", "1", "0 passed, 1 failed, 3 skipped", 1),
+        ):
+            with self.subTest(tools=tools, audio=audio, status=status), tempfile.TemporaryDirectory() as tmp:
+                for name in ("bin", "target"):
+                    (Path(tmp) / name).mkdir()
+                for name in tools:
+                    (Path(tmp) / name).write_text("#!/bin/sh\nexit 1\n")
+                    (Path(tmp) / name).chmod(0o755)
+                result = subprocess.run(
+                    [bash, "-c", _dispatcher_helpers_snippet() + stubs + sections, "test", tmp],
+                    env={"PATH": f"{tmp}/bin", "REQUIRE_AUDIO_ELD": audio, "probe_status": status},
+                    capture_output=True, text=True, check=False, timeout=10,
+                )
+                self.assertIn(f"=== Summary: {summary} ===", result.stdout, result.stderr)
+                self.assertEqual(result.returncode, code, result.stderr)
+                # The count is the number of lines the user can see.
+                skipped = len(re.findall(r"^SKIP: ", result.stdout, re.M))
+                self.assertIn(f", {skipped} skipped ===", result.stdout)
 
     def test_find_nvidia_render_node_continues_past_card_without_render_node(self) -> None:
         helpers = _source_helpers_snippet()
