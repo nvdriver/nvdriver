@@ -2,7 +2,6 @@
 """Extract original RM GV100 child order/presence; never execute target code."""
 import argparse
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -18,6 +17,7 @@ from _elf64_reader import (
     find_rm_object as _find_rm_object,
     parse_elf64_sections as parse_elf64,
 )
+from _pf_board_oracle_elf import write_or_check_json, write_or_check_text
 
 DEFAULT_ANALYSIS_ROOT = Path.home() / 'nvidia-driver/analysis-580.178.04'
 
@@ -182,16 +182,8 @@ def main(argv=None) -> None:
         + '];\n\n'
         + ''.join('pub static ' + name.upper() + '_DESCRIPTORS:[u32;' + str(len(values)) + ']=[' + ','.join(hex(x) for x in values) + '];\n' for name, values in phases.items())
     )
-    output = ROOT / 'src/nvidia/src/gpu/gv100_data.rs'
-    if args.check:
-        if not output.is_file() or output.read_text(encoding='utf-8') != code:
-            raise SystemExit(f'Stale {output}')
-    else:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(code, encoding='utf-8')
-        report_path = ROOT / 'reports/gpu-gv100-tables.json'
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    write_or_check_text(ROOT / 'src/nvidia/src/gpu/gv100_data.rs', code, args.check, 'GV100 tables')
+    write_or_check_json(ROOT / 'reports/gpu-gv100-tables.json', report, args.check, 'GV100 report')
     print('GV100', len(order), 'order rows', len(presence), 'present classes;', {k: len(v) for k, v in phases.items()})
 
 
