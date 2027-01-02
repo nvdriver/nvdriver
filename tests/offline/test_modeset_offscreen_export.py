@@ -109,7 +109,8 @@ struct nv_rs_kms_device {
     u32 gpu_id, h_client;
     bool rm_open, rm_disp_ready, hw_channels_ready, win_ready[NV_RS_KMS_MAX_HEADS];
     struct { u64 bar1_phys; u32 generic_page_kind, window_channel_class; void *os_device_ptr; } caps;
-    int mem_list; u64 bar1_revoke_epoch; struct ida fb_slot_ida; bool bar1_quiesced;
+    int mem_list; u64 bar1_revoke_epoch; struct ida fb_slot_ida;
+    bool bar1_quiesced;
 };
 struct nv_rs_drm_device { struct nv_rs_kms_device *kms_dev; struct pci_dev *pdev; };
 struct drm_device { struct nv_rs_drm_device *nv; };
