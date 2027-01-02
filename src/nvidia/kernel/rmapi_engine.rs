@@ -192,6 +192,15 @@ pub enum PgraphClearStatus {
     IoError,
 }
 
+/// Result of [`LiveEngine::queue_pascal_mmu_faults_exclusive`]: the units still pending and
+/// whether a register read or acknowledgement failed, so a paused interrupt needs a delayed
+/// retry even when no slot reservation marked a capacity-gated poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PascalMmuQueueResult {
+    pending: u32,
+    io_failed: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Gv100HubFaultCapture {
     Empty,
@@ -14987,20 +14996,21 @@ impl LiveEngine {
     #[inline(never)]
     fn queue_pascal_mmu_faults(&self) -> u32 {
         self.with_pascal_mmu_fault_units_exclusive(|| self.queue_pascal_mmu_faults_exclusive())
-            .unwrap_or(u32::MAX)
+            .map_or(u32::MAX, |result| result.pending)
     }
 
     /// [`Self::queue_pascal_mmu_faults`] with the live interrupt pass already excluded: reads the
     /// units, queues each readable fault and acknowledges only the units read and queued here.
     #[inline(never)]
-    fn queue_pascal_mmu_faults_exclusive(&self) -> u32 {
+    fn queue_pascal_mmu_faults_exclusive(&self) -> PascalMmuQueueResult {
         let Some(units) = self.read_pri_register(0x259c) else {
-            return u32::MAX;
+            return PascalMmuQueueResult { pending: u32::MAX, io_failed: true };
         };
         if units == 0 {
-            return 0;
+            return PascalMmuQueueResult { pending: 0, io_failed: false };
         }
         let mut queued = 0u32;
+        let mut io_failed = false;
         for unit in 0..32u32 {
             if units & (1 << unit) == 0 {
                 continue;
@@ -15014,6 +15024,7 @@ impl LiveEngine {
                 self.read_pci_checked(u64::from(base + 8)),
                 self.read_pci_checked(u64::from(base + 0xc)),
             ) else {
+                io_failed = true;
                 continue;
             };
             let inst_ptr = u64::from(inst & 0x0fff_ffff) << 12;
@@ -15045,9 +15056,9 @@ impl LiveEngine {
         if queued != 0 && self.write_pascal_register(0x259c, queued).is_err() {
             // Not acknowledged: every unit may still be pending. A channel start then goes on to
             // the drop of its own units, which retries the acknowledgement or refuses the start.
-            return units;
+            return PascalMmuQueueResult { pending: units, io_failed: true };
         }
-        units & !queued
+        PascalMmuQueueResult { pending: units & !queued, io_failed }
     }
 
     /// Drops the Maxwell and Pascal MMU faults that still name `instance`, before its block can be used
@@ -15250,22 +15261,35 @@ impl LiveEngine {
         if !irq.pascal_mmu_paused.load(Ordering::Acquire) {
             return false;
         }
+        enum Resume {
+            Done,
+            WaitingForCapacity,
+            Retry,
+        }
         let resumed = self.with_pascal_mmu_fault_units_exclusive(|| {
-            if self.queue_pascal_mmu_faults_exclusive() != 0 {
-                return Some(false);
+            let queue = self.queue_pascal_mmu_faults_exclusive();
+            if queue.pending != 0 {
+                return if queue.io_failed {
+                    Resume::Retry
+                } else {
+                    Resume::WaitingForCapacity
+                };
             }
-            let en = self.read_pri_register(0x2140)?;
+            let Some(en) = self.read_pri_register(0x2140) else {
+                return Resume::Retry;
+            };
             if en & MMU_FAULT == 0 && self.write_pascal_register(0x2140, en | MMU_FAULT).is_err() {
-                return None;
+                return Resume::Retry;
             }
             irq.pascal_mmu_paused.store(false, Ordering::Release);
-            Some(true)
+            Resume::Done
         });
         match resumed {
-            Some(Some(true)) => true,
-            Some(Some(false)) => false,
-            _ => {
-                // The enable did not read or write, or the pass could not be excluded: try again.
+            Some(Resume::Done) => true,
+            Some(Resume::WaitingForCapacity) => false,
+            Some(Resume::Retry) | None => {
+                // A register read or write failed, the units could not be read or acknowledged,
+                // or the pass could not be excluded: try again.
                 #[cfg(not(nv_rs_edu_guest))]
                 if self.gpu_id != 0 {
                     request_pgraph_rc_poll(self.gpu_id, Some(5));
@@ -15796,7 +15820,8 @@ impl LiveEngine {
                 let left = self.queue_pascal_mmu_faults_exclusive();
                 // `u32::MAX`: `0x259c` did not read, so no unit was queued or looked at.
                 // Units left pending after a queue that is full must be dropped for `instance`.
-                left != u32::MAX && (left == 0 || self.drop_pascal_mmu_faults_of_exclusive(instance))
+                left.pending != u32::MAX
+                    && (left.pending == 0 || self.drop_pascal_mmu_faults_of_exclusive(instance))
             });
             if settled != Some(true) {
                 result = status::BUSY_RETRY;
@@ -28098,7 +28123,7 @@ mod tests {
         // Both the queue path and the drop path tried to acknowledge unit 3.
         assert_eq!(mock_writes_to(0x259c), [1 << 3, 1 << 3]);
         mock.with(|m| m.fail_reg_writes.clear());
-        assert_eq!(eng.queue_pascal_mmu_faults_exclusive(), 0);
+        assert_eq!(eng.queue_pascal_mmu_faults_exclusive().pending, 0);
         eng.clear_and_free();
     }
 
@@ -28148,16 +28173,19 @@ mod tests {
             pascal_engine_with_mmu_fault(&mock, &[(0x2140, 0x7fff_ffff & !MMU_FAULT)]);
         eng.irq_ctx_slot = 0;
         let irq = eng.live_irq_ctx().expect("live IRQ context");
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
         // Nothing paused: the poll leaves the enable alone.
         irq.pascal_mmu_paused.store(false, Ordering::Release);
         assert!(!eng.resume_pascal_mmu_irq_if_paused());
         irq.pascal_mmu_paused.store(true, Ordering::Release);
-        // Still no room: unit 3 stays pending and so does the pause.
+        // Still no room: unit 3 stays pending and so does the pause. The slot reservation marks
+        // the capacity-gated poll, so no delayed retry is requested here.
         RC_RING_FULL.with(|f| f.set(true));
         assert!(!eng.resume_pascal_mmu_irq_if_paused());
         assert!(irq.pascal_mmu_paused.load(Ordering::Acquire));
         assert!(mock_writes_to(0x2140).is_empty());
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        assert!(DELAYED_POLL_CALLS.with(|v| v.borrow().is_empty()));
         // Room again: the unit is queued and acknowledged, then the enable goes on.
         RC_RING_FULL.with(|f| f.set(false));
         assert!(eng.resume_pascal_mmu_irq_if_paused());
@@ -28165,6 +28193,30 @@ mod tests {
         assert_eq!(mock_writes_to(0x259c), [1 << 3]);
         assert_eq!(mock_writes_to(0x2140), [0x7fff_ffff]);
         assert_eq!(SCHEDULED_RC.with(|v| v.borrow().len()), 1);
+        eng.clear_and_free();
+    }
+
+    /// When the paused Pascal MMU fault enable cannot be turned on again because `0x259c` does
+    /// not read, the pause stays and the poll requests a delayed retry.
+    #[test]
+    fn pascal_mmu_fault_enable_requests_a_retry_when_the_units_do_not_read() {
+        const MMU_FAULT: u32 = nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT;
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(
+            &mock,
+            &[(0x2140, 0x7fff_ffff & !MMU_FAULT), (0x259c, u32::MAX)],
+        );
+        eng.irq_ctx_slot = 0;
+        let irq = eng.live_irq_ctx().expect("live IRQ context");
+        irq.pascal_mmu_paused.store(true, Ordering::Release);
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        assert!(!eng.resume_pascal_mmu_irq_if_paused());
+        assert!(irq.pascal_mmu_paused.load(Ordering::Acquire));
+        assert!(mock_writes_to(0x259c).is_empty());
+        assert!(mock_writes_to(0x2140).is_empty());
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        assert_eq!(DELAYED_POLL_CALLS.with(|v| v.borrow().clone()), [(eng.gpu_id, 5)]);
+        irq.pascal_mmu_paused.store(false, Ordering::Release);
         eng.clear_and_free();
     }
 
