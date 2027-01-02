@@ -598,6 +598,7 @@ impl GpuTable {
         dst.status = entries.status;
         dst.confirmed_absent = entries.confirmed_absent;
         dst.carve_unverified = entries.carve_unverified;
+        dst.fallback_recovered = entries.fallback_recovered;
         dst.count = entries.count;
         let mut i = 0usize;
         while i < INFOROM_PBL_MAX_ENTRIES {
@@ -645,6 +646,9 @@ impl GpuTable {
         dst.carve_unverified = latest.status != NvStatus::OK
             || latest.carve_unverified
             || !dst.same_retired_pages(latest);
+        if !dst.carve_unverified {
+            dst.fallback_recovered = false;
+        }
     }
     pub fn clock_log(&self, gpu_id: u32) -> Option<&ClockLog> {
         Some(&self.clock_logs[self.slot_of_gpu(gpu_id)?])

@@ -1626,6 +1626,19 @@ fn for_each_unique_pfn(lists: &[&[u32]], mut f: impl FnMut(u32)) {
     }
 }
 
+/// True when `(gpu, base)` is already present in `entries`, using an indexed loop to avoid
+/// `memcmp`.
+fn retired_pages_contains(entries: &[(u32, u64)], gpu: u32, base: u64) -> bool {
+    let mut i = 0usize;
+    while i < entries.len() {
+        if entries[i].0 == gpu && entries[i].1 == base {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn visit_scatter_chain<A: RmAlloc>(
     scatters: &Slab<ScatterSegment, 0, A>,
     scatter_id: u32,
@@ -5422,6 +5435,41 @@ impl<A: RmAlloc> Table<A> {
         for_each_unique_pfn(lists, |pfn| {
             let base = u64::from(pfn) << 12;
             let _ = self.retired_pages.try_push((gpu, base));
+        });
+        Ok(())
+    }
+
+    /// Appends any not-yet-excluded retired PFNs for `gpu` without removing existing exclusions
+    /// (monotonic union, used when a later InfoROM `PBL` scan discovers additional retired pages
+    /// beyond an earlier unverified fallback scan).
+    ///
+    /// Reserves storage before mutating the ledger so an OOM error leaves both the existing
+    /// retired-page list and occupancy cache coherent.
+    pub fn add_retired_pfn_lists(&mut self, gpu: u32, lists: &[&[u32]]) -> Result<(), NvStatus> {
+        let existing_len = self.retired_pages.len();
+        let mut add_count = 0usize;
+        for_each_unique_pfn(lists, |pfn| {
+            let base = u64::from(pfn) << 12;
+            if !retired_pages_contains(self.retired_pages.as_slice(), gpu, base) {
+                add_count += 1;
+            }
+        });
+        if add_count == 0 {
+            return Ok(());
+        }
+        if !self
+            .retired_pages
+            .reserve_total(existing_len.saturating_add(add_count))
+        {
+            return Err(status::NO_MEMORY);
+        }
+        self.video_epoch = self.video_epoch.wrapping_add(1);
+        self.invalidate_video_cache(gpu);
+        for_each_unique_pfn(lists, |pfn| {
+            let base = u64::from(pfn) << 12;
+            if !retired_pages_contains(&self.retired_pages.as_slice()[..existing_len], gpu, base) {
+                let _ = self.retired_pages.try_push((gpu, base));
+            }
         });
         Ok(())
     }

@@ -1463,6 +1463,11 @@ pub struct PblEntries {
     /// skipping a corrupt current `PBL` block: still applied for VRAM page retirement, but not
     /// trusted to authorize PMU I2C top-VRAM carving.
     pub carve_unverified: bool,
+    /// `true` when this list originated from a JFFS fallback copy and has not yet been confirmed
+    /// or replaced by a clean non-fallback scan. Unlike a cleanly verified list (`SD-111`), a
+    /// fallback-recovered list allows a subsequent clean scan to union in newly discovered retired
+    /// pages and promote to the authoritative list when it is a superset of the fallback copy.
+    pub fallback_recovered: bool,
     /// Number of valid entries in each array (stock's `validEntries`).
     pub count: usize,
     /// 28-bit 4 KiB page frame numbers with ECC on (reply `+0`).
@@ -1484,6 +1489,7 @@ impl PblEntries {
         status: Self::NOT_READ,
         confirmed_absent: false,
         carve_unverified: false,
+        fallback_recovered: false,
         count: 0,
         ecc_on: [0; INFOROM_PBL_MAX_ENTRIES],
         ecc_off: [0; INFOROM_PBL_MAX_ENTRIES],
@@ -1500,6 +1506,7 @@ impl PblEntries {
         self.status = Self::NOT_READ;
         self.confirmed_absent = false;
         self.carve_unverified = false;
+        self.fallback_recovered = false;
         self.count = 0;
     }
     /// True when retired-page state is verified safe for VRAM carving: either a clean
@@ -1519,6 +1526,30 @@ impl PblEntries {
         let mut i = 0usize;
         while i < self.count {
             if self.ecc_on[i] != other.ecc_on[i] || self.ecc_off[i] != other.ecc_off[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    /// True when every `(ecc_on, ecc_off)` retired-page entry in `subset` is present in `self`,
+    /// using indexed loops to avoid `memcmp`.
+    pub fn contains_all_retired_pages(&self, subset: &Self) -> bool {
+        if self.count > INFOROM_PBL_MAX_ENTRIES || subset.count > INFOROM_PBL_MAX_ENTRIES {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < subset.count {
+            let mut found = false;
+            let mut j = 0usize;
+            while j < self.count {
+                if self.ecc_on[j] == subset.ecc_on[i] && self.ecc_off[j] == subset.ecc_off[i] {
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found {
                 return false;
             }
             i += 1;
@@ -1620,6 +1651,7 @@ pub fn parse_inforom_pbl_entries_with_checksum(
     out.status = NvStatus::OK;
     out.confirmed_absent = false;
     out.carve_unverified = false;
+    out.fallback_recovered = false;
     Ok((header, valid))
 }
 

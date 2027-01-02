@@ -6740,8 +6740,10 @@ unsafe fn apply_live_inforom_retired_pages(
                     }
                     if matches!(res, BlockFsPblRead::FoundFallback(_)) {
                         // Preserve conservative VRAM page retirement from the recovered older copy,
-                        // while keeping PMU I2C carve eligibility fail-closed.
+                        // while keeping PMU I2C carve eligibility fail-closed and marking the list
+                        // eligible for monotonic union/promotion if a later clean scan succeeds.
                         scratch.pbl.carve_unverified = true;
+                        scratch.pbl.fallback_recovered = true;
                     }
                 }
                 BlockFsPblRead::NotPresent => {
@@ -6790,38 +6792,38 @@ unsafe fn apply_live_inforom_retired_pages(
     // only to another list, not to a failed read (stock divergence SD-111). On reactivation, a clean
     // `OK` scan with identical exclusions clears `carve_unverified`, whereas a failed, fallback, or
     // conflicting scan sets `carve_unverified = true` while keeping retained pages excluded.
+    //
+    // A list recovered only via JFFS fallback (for example, when an early Stage 1 scan hits a
+    // transient read error) must not block a later scan from excluding newly discovered retired
+    // pages: keep every already-excluded page in the allocator ledger and union in the new scan's
+    // pages. If a clean scan returns a superset of the fallback list, promote it to the
+    // authoritative `PBL` state so both `0x20801322` and carve verification reflect the clean list.
     if node.gpus.pbl_status(gpu_id) == nv_rs_abi::NvStatus::OK
         && (node.gpus.pbl_entries(gpu_id).is_some()
             || scratch.pbl.status != nv_rs_abi::NvStatus::OK)
     {
+        let retained_fallback = node
+            .gpus
+            .pbl_entries(gpu_id)
+            .is_some_and(|p| p.fallback_recovered);
+        if retained_fallback && scratch.pbl.status == nv_rs_abi::NvStatus::OK {
+            let can_promote = !scratch.pbl.carve_unverified
+                && node
+                    .gpus
+                    .pbl_entries(gpu_id)
+                    .is_some_and(|retained| scratch.pbl.contains_all_retired_pages(retained));
+            exclude_pbl_retired_pages(node, gpu_id, ecc_enabled, &scratch.pbl, true)?;
+            if can_promote {
+                node.gpus.set_pbl_entries(gpu_id, &scratch.pbl);
+            } else {
+                node.gpus.reconcile_retained_pbl_carve(gpu_id, &scratch.pbl);
+            }
+            return Ok(());
+        }
         node.gpus.reconcile_retained_pbl_carve(gpu_id, &scratch.pbl);
         return Ok(());
     }
-    let count = scratch
-        .pbl
-        .count
-        .min(nv_rs_core::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES);
-    let excluded = if count == 0 {
-        Ok(())
-    } else {
-        let res = match ecc_enabled {
-            Some(true) => node
-                .classes
-                .memory
-                .set_retired_pfns(gpu_id, &scratch.pbl.ecc_on[..count]),
-            Some(false) => node
-                .classes
-                .memory
-                .set_retired_pfns(gpu_id, &scratch.pbl.ecc_off[..count]),
-            // stock divergence SD-237: when ECC mode is still unknown on a first
-            // activation, exclude both ECC-on and ECC-off PFNs of every entry.
-            None => node.classes.memory.set_retired_pfn_lists(
-                gpu_id,
-                &[&scratch.pbl.ecc_on[..count], &scratch.pbl.ecc_off[..count]],
-            ),
-        };
-        res.map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
-    };
+    let excluded = exclude_pbl_retired_pages(node, gpu_id, ecc_enabled, &scratch.pbl, false);
     // The same entries answer FB_GET_OFFLINED_PAGES (0x20801322) for this GPU, but only pages
     // that the allocator now excludes (stock divergence SD-104).
     if excluded.is_err() {
@@ -6829,6 +6831,40 @@ unsafe fn apply_live_inforom_retired_pages(
     }
     node.gpus.set_pbl_entries(gpu_id, &scratch.pbl);
     excluded
+}
+
+/// Applies `pbl`'s retired PFNs to `node.classes.memory` for `gpu_id`, selecting ECC-on, ECC-off,
+/// or both when ECC mode is unknown (`SD-237`). When `append` is true, unions new PFNs into the
+/// existing ledger without removing previously excluded pages.
+#[cfg(not(nv_rs_edu_guest))]
+fn exclude_pbl_retired_pages(
+    node: &mut Node,
+    gpu_id: u32,
+    ecc_enabled: Option<bool>,
+    pbl: &nv_rs_core::gpu::vbios_devinit::PblEntries,
+    append: bool,
+) -> Result<(), i32> {
+    let count = pbl
+        .count
+        .min(nv_rs_core::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES);
+    if count == 0 {
+        return Ok(());
+    }
+    let on = &pbl.ecc_on[..count];
+    let off = &pbl.ecc_off[..count];
+    let lists: &[&[u32]] = match ecc_enabled {
+        Some(true) => &[on],
+        Some(false) => &[off],
+        // stock divergence SD-237: when ECC mode is still unknown on a first
+        // activation, exclude both ECC-on and ECC-off PFNs of every entry.
+        None => &[on, off],
+    };
+    let res = if append {
+        node.classes.memory.add_retired_pfn_lists(gpu_id, lists)
+    } else {
+        node.classes.memory.set_retired_pfn_lists(gpu_id, lists)
+    };
+    res.map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
 }
 
 /// Reads `facts.ecc_control_register()` (`0x9a_0470` on GP102 per `_nv044321rm`, `0x9a_050c` on
@@ -12636,14 +12672,15 @@ pub(crate) fn test_gp106_vbios_chain(kind_0x70: &[u8; 2]) -> std::vec::Vec<u8> {
     rom
 }
 
-/// Builds a GP106 no-RI VBIOS ROM carrying a v2.01 JFFS `PBL` with an optional single retired
-/// `pfn` (`None` = verified empty PBL) and an optional corrupt seq-2 current block.
+/// Builds a GP106 no-RI VBIOS ROM carrying a v2.01 JFFS `PBL` with up to 20 retired `pfns`
+/// (empty slice = verified empty PBL) and an optional corrupt seq-2 current block.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
-fn test_gp106_jffs_pbl_rom(
+fn test_gp106_jffs_pbl_rom_entries(
     gp106_rom: &[u8],
-    pfn: Option<u32>,
+    pfns: &[u32],
     append_corrupt_seq2: bool,
 ) -> std::vec::Vec<u8> {
+    assert!(pfns.len() <= 20, "PBL v2.01 holds at most 20 entries");
     let area = 0x4_0000usize;
     let mut img = std::vec![0xffu8; 0x4_2000];
     img[..gp106_rom.len()].copy_from_slice(gp106_rom);
@@ -12656,10 +12693,12 @@ fn test_gp106_jffs_pbl_rom(
     pbl[4] = 1;
     pbl[5..7].copy_from_slice(&336u16.to_le_bytes());
     pbl[8] = 16;
-    if let Some(pfn) = pfn {
-        pbl[9] = 1;
-        pbl[11..15].copy_from_slice(&pfn.to_le_bytes());
-        pbl[171..175].copy_from_slice(&((1u32 << 29) | pfn).to_le_bytes());
+    pbl[9] = pfns.len() as u8;
+    for (idx, &pfn) in pfns.iter().enumerate() {
+        let on_off = 11 + idx * 8;
+        let off_off = 171 + idx * 8;
+        pbl[on_off..on_off + 4].copy_from_slice(&pfn.to_le_bytes());
+        pbl[off_off..off_off + 4].copy_from_slice(&((1u32 << 29) | pfn).to_le_bytes());
     }
     for (idx, chunk) in pbl.chunks(112).enumerate() {
         let at = area + (idx + 1) * 0x80;
@@ -12686,6 +12725,23 @@ fn test_gp106_jffs_pbl_rom(
         img[bad_seq2 + 8] = 1; // bad checksum
     }
     img
+}
+
+/// Builds a GP106 no-RI VBIOS ROM carrying a v2.01 JFFS `PBL` with an optional single retired
+/// `pfn` (`None` = verified empty PBL) and an optional corrupt seq-2 current block.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+fn test_gp106_jffs_pbl_rom(
+    gp106_rom: &[u8],
+    pfn: Option<u32>,
+    append_corrupt_seq2: bool,
+) -> std::vec::Vec<u8> {
+    let single = pfn.unwrap_or(0);
+    let pfns: &[u32] = if pfn.is_some() {
+        core::slice::from_ref(&single)
+    } else {
+        &[]
+    };
+    test_gp106_jffs_pbl_rom_entries(gp106_rom, pfns, append_corrupt_seq2)
 }
 
 /// End-to-end activation check for consumer/mining Pascal boards (e.g. P106-090, #3753):
@@ -13295,6 +13351,144 @@ fn stage1_vram_carve_constraints_refreshes_pbl_on_reactivation() {
         assert_eq!(res, Ok(()));
         assert_eq!(retired, std::vec![0x0012_3400u64 << 12]);
         assert!(node.gpus.pbl_carve_verified(gpu_id));
+
+        nv_rs_test_pci_gpu_id_set(u32::MAX);
+        fixture_prom_set(ptr::null(), 0);
+        fixture_mmio_disable();
+        fixture_pci_close(pci);
+    }
+}
+
+/// An early Stage 1 scan that falls back to an older JFFS PBL copy `[A]` (declining Stage 1) must
+/// not block a subsequent clean activation scan from excluding newer retired page `B`:
+/// - clean superset `[A, B]` excludes both `A` and `B`, promotes `PBL` state (`0x20801322`), and
+///   restores carve verification;
+/// - clean disjoint `[C]` keeps both `A` and `C` excluded while keeping carve eligibility
+///   fail-closed (`carve_unverified = true`).
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn stage1_fallback_pbl_does_not_block_later_clean_activation_retirements() {
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let probe_boot0 = 0x1360_00a1u32;
+    let gp106_rom = test_gp106_vbios_chain(b"BV");
+    let pfn_a = 0x0012_3400u32;
+    let pfn_b = 0x0012_3500u32;
+    let pfn_c = 0x0012_3600u32;
+    let fallback_a_rom = test_gp106_jffs_pbl_rom_entries(&gp106_rom, &[pfn_a], true);
+    let clean_ab_rom = test_gp106_jffs_pbl_rom_entries(&gp106_rom, &[pfn_a, pfn_b], false);
+    let clean_c_rom = test_gp106_jffs_pbl_rom_entries(&gp106_rom, &[pfn_c], false);
+
+    // SAFETY: `test_node` exclusively owns `Node`, `_pool` serializes `INFOROM_SCAN_SCRATCH` and
+    // the global MMIO/PROM fixtures, and all ROM buffers outlive `fixture_prom_set`.
+    unsafe {
+        let node_ptr = test_node.node;
+        let pci = fixture_pci_create();
+        fixture_mmio_enable();
+        fixture_mmio_set(0x0, probe_boot0);
+        fixture_mmio_set(0x4, 0x0000_0000);
+
+        let setup_gpu = |dev: u8| -> u32 {
+            let gpu_id = add_test_gpu(node_ptr, dev, 0x1c09, probe_boot0);
+            (*node_ptr).gpus.facts_mut(gpu_id).unwrap().video =
+                Some(nv_rs_core::rmapi::memory::VideoRegion {
+                    base: 0,
+                    last: (6u64 << 30) - nv_rs_core::mmu::vram::STOCK_GP106_6G_RESERVED_BYTES - 1,
+                });
+            nv_rs_test_pci_gpu_id_set(gpu_id);
+            gpu_id
+        };
+
+        let run_stage1 = |image: &[u8]| -> (Result<(), Stage1CarveSkip>, std::vec::Vec<u64>) {
+            fixture_prom_set(image.as_ptr(), image.len());
+            let mut retired =
+                crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+            let mut reserved =
+                crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+            let res = stage1_vram_carve_constraints(pci, &mut retired.0, &mut reserved.0);
+            (res, retired.0.as_slice().to_vec())
+        };
+
+        let run_activation_scan = |gpu_id: u32, image: &[u8]| {
+            fixture_prom_set(image.as_ptr(), image.len());
+            let node = &mut *node_ptr;
+            let vbios_absent = matches!(
+                inforom::locate_ri_inforom(0x130, 6, probe_boot0, pci, false),
+                inforom::RiLocate::ConfirmedAbsent
+            );
+            populate_live_inforom(gpu_id, pci, &mut node.gpus.facts_mut(gpu_id).unwrap().props);
+            (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).vbios_inforom_absent = vbios_absent;
+            assert_eq!(
+                apply_live_inforom_retired_pages(node, gpu_id, Some(false), pci, true),
+                Ok(())
+            );
+        };
+
+        // 1. Early Stage 1 fallback `[A]` declines Stage 1 and excludes `A`, then clean activation
+        //    `[A, B]` excludes both `A` and `B`, promotes `PBL`, and restores carve verification.
+        let gpu_a = setup_gpu(0x28);
+        let (res, _) = run_stage1(&fallback_a_rom);
+        assert_eq!(res, Err(Stage1CarveSkip::PblScanUnavailable));
+        assert!(!(*node_ptr).gpus.pbl_carve_verified(gpu_a));
+        assert!(
+            (*node_ptr)
+                .classes
+                .memory
+                .retired_pages()
+                .contains(&(gpu_a, u64::from(pfn_a) << 12))
+        );
+
+        run_activation_scan(gpu_a, &clean_ab_rom);
+        assert!((*node_ptr).gpus.pbl_carve_verified(gpu_a));
+        assert!(
+            (*node_ptr)
+                .classes
+                .memory
+                .retired_pages()
+                .contains(&(gpu_a, u64::from(pfn_a) << 12))
+        );
+        assert!(
+            (*node_ptr)
+                .classes
+                .memory
+                .retired_pages()
+                .contains(&(gpu_a, u64::from(pfn_b) << 12))
+        );
+        assert_eq!(
+            (*node_ptr)
+                .gpus
+                .pbl_entries(gpu_a)
+                .map(|p| (p.count, p.ecc_off[0], p.ecc_off[1])),
+            Some((2, pfn_a, pfn_b))
+        );
+        let (res, retired) = run_stage1(&clean_ab_rom);
+        assert_eq!(res, Ok(()));
+        assert_eq!(
+            retired,
+            std::vec![u64::from(pfn_a) << 12, u64::from(pfn_b) << 12]
+        );
+
+        // 2. Early Stage 1 fallback `[A]` followed by a clean disjoint `[C]` excludes both `A` and
+        //    `C` while keeping carve eligibility fail-closed (`carve_unverified = true`).
+        let gpu_b = setup_gpu(0x29);
+        let (res, _) = run_stage1(&fallback_a_rom);
+        assert_eq!(res, Err(Stage1CarveSkip::PblScanUnavailable));
+        run_activation_scan(gpu_b, &clean_c_rom);
+        assert!(!(*node_ptr).gpus.pbl_carve_verified(gpu_b));
+        assert!(
+            (*node_ptr)
+                .classes
+                .memory
+                .retired_pages()
+                .contains(&(gpu_b, u64::from(pfn_a) << 12))
+        );
+        assert!(
+            (*node_ptr)
+                .classes
+                .memory
+                .retired_pages()
+                .contains(&(gpu_b, u64::from(pfn_c) << 12))
+        );
 
         nv_rs_test_pci_gpu_id_set(u32::MAX);
         fixture_prom_set(ptr::null(), 0);
