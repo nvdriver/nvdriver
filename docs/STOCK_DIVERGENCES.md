@@ -684,9 +684,9 @@ Existing entries keep their original numbers.
   restore whose readback failed), `settle()` and `stop()` put every clock back to the VBIOS's first, because finishing
   that move would write its end over the VBIOS's word in one write. From 80 °C, or without a temperature, the clocks go
   back to the VBIOS's until the chip is at 70 °C, also when that move broke off. When a step of that way back breaks
-  off after the core clock has fallen, `settle()` puts the core clock and then every other request of this driver back
-  to the VBIOS's words at once, as `stop()` does, and returns the error, so a follower that is refused or cannot be
-  read does not hold the others up. While the card is
+  off, at any request and whether or not the core clock had fallen, `settle()` puts the core clock and then every other
+  request of this driver back to the VBIOS's words at once, as `stop()` does, and returns the error, so a follower
+  that is refused or cannot be read, or a core step that is not taken, does not hold the others up. While the card is
   hot, a restore that broke off is retried request by request, also while a follower is refused. No voltage regulator
   is written. A card whose four requests are not the known words of the VBIOS is left alone. No runtime path calls it
   yet.

@@ -411,12 +411,11 @@ impl OpenLoop {
         cool
     }
 
-    /// A hot card goes back to the VBIOS's clocks, one step at a time. When a step of that way back
-    /// breaks off after the core clock has fallen, every later call would finish that same step and
-    /// break off again at the same request, with the clocks of this driver still raised: they are put
-    /// back as [`stop`](OpenLoop::stop) does, core clock first, and the error is returned. A request
-    /// that holds somebody else's word stays. A core clock that did not fall is left for the next
-    /// call to finish.
+    /// A hot card goes back to the VBIOS's clocks, one step at a time. When a step breaks off, at
+    /// whichever request and before or after the core clock has fallen, every request of this driver
+    /// goes back to its VBIOS word in one move instead, as [`stop`](OpenLoop::stop) does: lower is
+    /// safe in one move, and the step that broke off would only break off again. A request that holds
+    /// somebody else's word stays, and the error of the step is returned.
     fn recover<I: RegisterIo>(
         &mut self,
         io: &mut I,
@@ -426,10 +425,7 @@ impl OpenLoop {
             return Ok(());
         }
         let descent = self.go(io, ndiv(self.own.boot[0]), delay_us);
-        if descent.is_err()
-            && self.target < self.now
-            && io.read32(CLOCKS[0].request) == Ok(self.word(0, self.target))
-        {
+        if descent.is_err() {
             let _ = self.restore_all(io, delay_us);
         }
         descent
@@ -1257,9 +1253,11 @@ mod tests {
         let mut card = Card::new();
         let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
         clocks.settle(&mut card, Some(40), nap).unwrap();
-        card.unread = Some(CLOCKS[0].request);
+        // Neither the step down nor the restore after it can read the core request.
+        card.unreadable = Some(CLOCKS[0].request);
         assert!(clocks.settle(&mut card, Some(HOT_C), nap).is_err());
         assert_eq!(card.multipliers()[0], 80);
+        card.unreadable = None;
         clocks.settle(&mut card, Some(75), nap).unwrap();
         assert_eq!(card.multipliers(), [32, 60, 60, 65]);
     }
@@ -1289,6 +1287,31 @@ mod tests {
         card.words.insert(CLOCKS[0].request, VBIOS[0]);
         clocks.settle(&mut card, Some(40), nap).unwrap();
         assert_eq!((clocks.ndiv(), card.multipliers()), (80, [80, 77, 79, 72]));
+    }
+
+    #[test]
+    fn a_hot_core_that_does_not_take_the_next_step_goes_back_in_one_move() {
+        // #5140 review: the write of 76, the first step down of a hot card, fails every time. The
+        // core clock does not stay at 80: the restore writes 32 at once, the core clock first and
+        // the others after it, and a hot card stays there.
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        card.write_fault = Some((CLOCKS[0].request, 76));
+        card.writes.clear();
+        let error = Error::Register(NvStatus(0x52));
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Err(error));
+        assert_eq!((clocks.ndiv(), card.multipliers()), (32, [32, 60, 60, 65]));
+        let mut writes = vec![(CLOCKS[0].request, clocks.word(0, 76))];
+        writes.extend(FOUND);
+        assert_eq!(card.writes, writes);
+        card.writes.clear();
+        assert_eq!(clocks.settle(&mut card, Some(HOT_C), nap), Ok(()));
+        assert!(card.writes.is_empty());
+        // Once the fault is gone and the card is cool, it climbs again.
+        card.write_fault = None;
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        assert_eq!(card.multipliers(), [80, 77, 79, 72]);
     }
 
     #[test]
