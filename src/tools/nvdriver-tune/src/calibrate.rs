@@ -3331,6 +3331,7 @@ pub fn handle_fault_event<B: TuneBackend>(
 /// across moves, never demotes a replacement occupant, and cannot reverse or corrupt a reset
 /// even if calibration later rebuilds that GPU's profile.
 struct BoundFaultEvent {
+    family: GpuFamily,
     gpu_id: String,
     event: FaultEvent,
     observed_reset_gen: u64,
@@ -3364,6 +3365,7 @@ fn drain_and_stamp_faults<B: TuneBackend>(
                 }
                 let observed_reset_gen = store.effective_reset_gen(&gpu.id);
                 retry_events.push_back(BoundFaultEvent {
+                    family: gpu.family,
                     gpu_id: gpu.id.clone(),
                     event,
                     observed_reset_gen,
@@ -3423,7 +3425,7 @@ fn process_retry_events<B: TuneBackend>(
             }
             Err(e) => {
                 eprintln!("nvdriver-tune: fault demotion failed before save (retrying): {e}");
-                if store.profiles.get(&item.gpu_id).is_some_and(|p| p.vf.is_some()) {
+                if item.family == GpuFamily::Tu102 {
                     deferred.push_back(item);
                     continue;
                 }
@@ -3958,6 +3960,13 @@ mod tests {
                 assert_eq!(b.vf.live.get(), [0, 0]);
                 let saved = ProfileStore::load(path).unwrap();
                 assert!(saved.profiles.get(id).is_none_or(|p| p.vf.is_none()));
+                if !reset {
+                    assert_eq!(saved.profiles[&b.gpus[0].id].status, ProfileStatus::Demoted);
+                    *s = saved;
+                    let writes = b.vf.writes.get();
+                    calibrate_gpus(b, s, Some(path), None, false).unwrap();
+                    assert_eq!(b.vf.writes.get(), writes);
+                }
             });
         }
     }
@@ -4108,7 +4117,10 @@ mod tests {
             s.profiles.insert(other.id.clone(), profile);
             b.gpus.push(other);
             b.other_vf.live.set(b.vf.live.get());
-            b.blocked_vf = Some(id.to_owned());
+            let gpu = &mut b.gpus[0];
+            gpu.dsn = None;
+            gpu.id = format!("uuid:{}", gpu.uuid.as_deref().unwrap());
+            b.blocked_vf = Some(gpu.id.clone());
             b.kmsg = b.gpus.iter().map(|g| FaultEvent {
                 bdf: Some(g.bdf.clone()),
                 gpu_id: None,
@@ -4119,11 +4131,29 @@ mod tests {
             flush_kmsg_before_probe(b, s, Some(path), None).unwrap();
             assert_eq!(b.kmsg.len(), 1);
             assert_eq!(b.kmsg[0].bdf.as_ref(), Some(&b.gpus[0].bdf));
-            assert_eq!(b.kmsg[0].bound_gpu_id.as_deref(), Some(id));
+            assert_eq!(b.kmsg[0].bound_gpu_id.as_deref(), Some(b.gpus[0].id.as_str()));
             assert_eq!(b.other_vf.live.get(), [0, 0]);
             let mut queue = VecDeque::new();
             drain_and_stamp_faults(b, s, &mut queue, None);
+            // Queue another fault behind the blocked UUID-bound retry.
+            b.other_vf.live.set(b.vf.live.get());
+            let other = &b.gpus[1];
+            let mut profile = GpuProfile::new_for_gpu(other);
+            profile.vf = s.profiles[id].vf.clone();
+            profile.vf.as_mut().unwrap().pending = false;
+            profile.status = ProfileStatus::Calibrated;
+            s.profiles.insert(other.id.clone(), profile);
+            b.kmsg.push(FaultEvent {
+                bdf: Some(other.bdf.clone()),
+                gpu_id: None,
+                bound_gpu_id: None,
+                kmsg_ts_us: None,
+                kind: FaultKind::SmFault { xid: 13 },
+            });
+            drain_and_stamp_faults(b, s, &mut queue, None);
             process_retry_events(b, s, Some(path), &mut queue, &mut false, None);
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].gpu_id, b.gpus[0].id);
             assert!(s.profiles[id].vf.as_ref().unwrap().pending);
             assert!(s.profiles[&b.gpus[1].id].vf.is_none());
             assert_eq!(b.vf.live.get(), [40, 100]);
@@ -5205,6 +5235,7 @@ mod tests {
 
         backend.fail_next_write = Some(("v100_hbm_ndiv_map".into(), true));
         let mut retry_events = VecDeque::from([BoundFaultEvent {
+            family: GpuFamily::Gv100,
             gpu_id: "dsn:0000000000008899".into(),
             event: FaultEvent {
                 bdf: Some("0000:81:00.0".into()),

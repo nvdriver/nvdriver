@@ -86,6 +86,17 @@ fn persist(
     vf: Option<VfProfile>,
     status: ProfileStatus,
 ) -> io::Result<()> {
+    persist_profiles(store, path, id, vf, status, None)
+}
+
+fn persist_profiles(
+    store: &mut ProfileStore,
+    path: &Path,
+    id: &str,
+    vf: Option<VfProfile>,
+    status: ProfileStatus,
+    current: Option<&DiscoveredGpu>,
+) -> io::Result<()> {
     let p = store
         .profiles
         .get_mut(id)
@@ -94,9 +105,40 @@ fn persist(
     p.vf = vf;
     p.status = status;
     p.updated_epoch = now_epoch();
+    // Commit the verified board's demotion with the removal of its old journal.
+    let alias = current.filter(|gpu| gpu.id != id).and_then(|gpu| {
+        let entry = store.profiles.entry(gpu.id.clone());
+        let old = match entry {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let profile = entry.get_mut();
+                if profile.uuid != gpu.uuid || profile.family != gpu.family
+                    || profile.pci_device != gpu.pci_device || profile.vf.is_some()
+                {
+                    return None;
+                }
+                let old = profile.clone();
+                profile.status = status;
+                profile.updated_epoch = now_epoch();
+                Some(old)
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let profile = entry.insert(crate::profile::GpuProfile::new_for_gpu(gpu));
+                profile.status = status;
+                None
+            }
+        };
+        Some((&gpu.id, old))
+    });
     store.save_atomic_classified(path).map_err(|e| {
         if !e.committed_rename {
             store.profiles.insert(id.to_owned(), previous);
+            if let Some((key, old)) = alias {
+                if let Some(old) = old {
+                    store.profiles.insert(key.clone(), old);
+                } else {
+                    store.profiles.remove(key);
+                }
+            }
         }
         e.io_error
     })
@@ -399,7 +441,8 @@ fn manage_board<B: TuneBackend>(
             } else {
                 ProfileStatus::Unprofiled
             };
-            persist(store, path, &id, None, status)?;
+            let current = (action == VfAction::Fault || (!cleanup && recovering)).then_some(gpu);
+            persist_profiles(store, path, &id, None, status, current)?;
             if !calibrating || recovering {
                 return Ok(!calibrating);
             }
