@@ -52,6 +52,10 @@ Each build is checked against the stock symbol versions (`tools/check_modeset_sy
 installed `nvidia.ko` is not the reference release (`580.178.04`); set `TARGET_STOCK_ABI=580|620|<release>` to make
 it mandatory ([docs/KERNEL_COMPAT.md](KERNEL_COMPAT.md)).
 
+On affected kernels, including releases before 6.15, stock modules importing GPL-only symbols can fail to load
+because they inherit proprietary taint from the bridges. Linux 6.15+ also lacks the bridge export `nv_vma_start_write`
+(SD-5483d in [docs/STOCK_DIVERGENCES.md](STOCK_DIVERGENCES.md)). Use the built-in UVM and display modules there.
+
 ## Missing render node with `modeset=0`
 
 Check PCI presence and driver binding separately from DRM registration. A

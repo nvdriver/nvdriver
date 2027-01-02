@@ -360,9 +360,7 @@ static inline void INIT_DELAYED_WORK(struct delayed_work *dw, work_func_t fn) {
 }
 struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int flags);
 void destroy_workqueue(struct workqueue_struct *wq);
-static inline void INIT_WORK(struct work_struct *w, work_func_t fn) { w->func = fn; }
-bool queue_work(struct workqueue_struct *wq, struct work_struct *work);
-bool flush_work(struct work_struct *work);
+bool flush_delayed_work(struct delayed_work *dw);
 bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay);
 bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay);
 bool cancel_delayed_work_sync(struct delayed_work *dw);
@@ -1127,20 +1125,13 @@ struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int f
     return &g_cleanup_wq;
 }
 void destroy_workqueue(struct workqueue_struct *wq) { (void)wq; }
-static struct work_struct *mock_pending_work;
 static int mock_quarantine_calls;
-bool queue_work(struct workqueue_struct *wq, struct work_struct *work)
+bool flush_delayed_work(struct delayed_work *dw)
 {
-    assert(wq == system_unbound_wq && !mock_pending_work);
-    mock_pending_work = work;
-    return true;
-}
-bool flush_work(struct work_struct *work)
-{
-    if (mock_pending_work != work)
+    if (!dw->pending)
         return false;
-    mock_pending_work = NULL;
-    work->func(work);
+    dw->pending = false;
+    dw->work.func(&dw->work);
     return true;
 }
 bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay) {
@@ -1917,11 +1908,19 @@ static void test_owner_lifecycle_and_diag_open(void)
     mock_quarantine_calls = 0;
     assert(!nv_rs_gpu_owner_aer_quarantine_diagnostic(owner, jiffies));
     assert(!nv_rs_gpu_owner_aer_quarantine_diagnostic(owner, jiffies));
-    assert(mock_pending_work && mock_quarantine_calls == 0);
-    assert(flush_work(mock_pending_work));
+    struct delayed_work *quarantine = M.last_dwork;
+    assert(quarantine && quarantine->pending && quarantine->delay == 0 && mock_quarantine_calls == 0);
+    assert(flush_delayed_work(quarantine));
     assert(nv_rs_gpu_owner_aer_quarantine_diagnostic(owner, jiffies));
     assert(mock_quarantine_calls == 1);
     nv_rs_gpu_owner_set_aer_recovering(owner, false);
+
+    /* The end of a recovery does not wait for a quarantine that is still queued: it can need RM locks. */
+    nv_rs_gpu_owner_set_aer_recovering(owner, true);
+    assert(!nv_rs_gpu_owner_aer_quarantine_diagnostic(owner, jiffies));
+    nv_rs_gpu_owner_set_aer_recovering(owner, false);
+    assert(quarantine->pending && mock_quarantine_calls == 1);
+    assert(flush_delayed_work(quarantine) && mock_quarantine_calls == 2);
 
     /* Diagnostic open/release gating */
     struct inode inode = {0};
@@ -1956,8 +1955,10 @@ static void test_owner_lifecycle_and_diag_open(void)
 
     /* Remove retires GSP DMA, finishes PCI removal, and releases the driver immediately. */
     assert(!nv_rs_gpu_owner_aer_quarantine_diagnostic(owner, jiffies));
+    /* A recovery that ended meanwhile does not hide the queued quarantine from the removal. */
+    nv_rs_gpu_owner_set_aer_recovering(owner, false);
     nv_rs_gpu_owner_remove(owner);
-    assert(mock_quarantine_calls == 2 && !mock_pending_work);
+    assert(mock_quarantine_calls == 3);
     assert(M.hbm_restore_calls == 1 && M.p0_restore_calls == 1);
     assert(pci.removed == true);
     assert(pci.retire_gsp_dma_calls == 1 && pci.finish_remove_calls == 1);

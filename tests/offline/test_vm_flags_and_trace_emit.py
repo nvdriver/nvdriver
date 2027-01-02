@@ -60,6 +60,10 @@ static inline void vm_flags_clear(struct vm_area_struct *vma, vm_flags_t f)
     mock_vm_flags_clear_calls++;
     vma->vm_flags &= ~f;
 }
+static inline void vm_flags_init(struct vm_area_struct *vma, vm_flags_t f)
+{
+    vma->vm_flags = f;
+}
 #endif
 """
 
@@ -148,7 +152,8 @@ int main(void)
     CHECK(vma.vm_flags == ((0x10UL | 0x05UL) & ~0x01UL));
     CHECK(vma.flags == 0x20UL);
 #elif EXPECT_MODE == 3
-    /* Legacy direct bit-op path (< 6.3, no compat probe macros) */
+    /* Legacy direct bit-op path (< 6.3, no compat probe macros), or vm_flags_init() where
+     * vm_flags_set()/vm_flags_clear() would import the GPL-only __vma_start_write() */
     CHECK(mock_set_word_calls == 0);
     CHECK(mock_clear_word_calls == 0);
     CHECK(mock_vm_flags_set_calls == 0);
@@ -376,7 +381,16 @@ class VmFlagsAndTraceEmitHostTests(unittest.TestCase):
                 ["-DLINUX_VERSION_CODE=393472", "-DNV_RS_HAVE_VM_FLAGS_SET=1", "-DEXPECT_MODE=2"],
             ),
             ("vm_flags_set_6_3", ["-DLINUX_VERSION_CODE=393984", "-DEXPECT_MODE=2"]),
-            ("legacy_direct_6_2", ["-DLINUX_VERSION_CODE=393744", "-DEXPECT_MODE=3"]),
+            (
+                "vma_start_write_gpl_6_15",
+                [
+                    "-DLINUX_VERSION_CODE=397056",
+                    "-DNV_RS_HAVE_VM_FLAGS_SET=1",
+                    "-DNV_RS_VMA_START_WRITE_GPL=1",
+                    "-DEXPECT_MODE=3",
+                ],
+            ),
+            ("legacy_direct_6_2",["-DLINUX_VERSION_CODE=393744", "-DEXPECT_MODE=3"]),
         )
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

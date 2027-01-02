@@ -651,7 +651,8 @@ Existing entries keep their original numbers.
 - **Stock:** sends `NV0080_CTRL_CMD_INTERNAL_FIFO_RC_AND_PERMANENTLY_DISABLE_CHANNELS` (`0x00802008`) only for clients
   that imported memory over IMEX (620.85.02 `imex_session_api.c`). It also bars such a client from new allocations (`bActive`), and does not check
   whether the channels stopped.
-- **nvdriver:** root can write 1 to `/sys/kernel/debug/nvidia_rs/<bdf>/end_programs`. The same control then goes out for
+- **nvdriver:** root can write 1 to `/proc/nvidia_rs/<bdf>/end_programs` (or `/sys/kernel/debug/nvidia_rs/<bdf>/end_programs`
+  when built with `NV_RS_GPL_DEBUGFS`). The same control then goes out for
   every client with a channel except the display module's. The write returns `ETIMEDOUT` when a channel has not ended
   1 s after GSP-RM's answer. The status is known on Turing and GA10x only; elsewhere the log counts the channels that
   were not checked. The RM API node's lock is held throughout, so no channel is made or freed meanwhile.
@@ -1874,9 +1875,9 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **nvdriver:** Default non-GPL `KBUILD_MODNAME` builds gate those GPL-only hooks behind opt-in macros (`-DNV_RS_GPL_DMABUF=1`, `-DNV_RS_GPL_MM_REF=1`, `-DNV_RS_GPL_MEMCG=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`) and fall back to non-GPL equivalents.
 - **Why:** Required for #5214 (`LicenseRef-MITNC-1.1` module licensing) so `dmabuf_p2p.o` and `uvm_node.o` import zero `EXPORT_SYMBOL_GPL` kernel symbols.
 - **Stock's likely reason:** Guess: upstream Linux exports DMA-BUF, `mm_struct` lifecycle, `class_create`/`device_create`, and memcg helpers as `EXPORT_SYMBOL_GPL`; stock avoids `modpost` failure via dual MIT/GPL module licensing.
-- **Suspect it when:** Cross-process UVM MM initialization, DMA-BUF P2P export, memcg fault accounting, or `/dev/nvidia-uvm` class-device creation behaves differently on a default non-GPL build.
+- **Suspect it when:** Cross-process UVM MM initialization, DMA-BUF P2P export, memcg fault accounting, or `/dev/nvidia-uvm` class-device creation behaves differently on a default non-GPL build, or `/sys/module/nvidia_uvm` is missing and `cuInit` returns 999.
 - **Code:** `kernel-open/nvidia/dmabuf_p2p.c`, `kernel-open/nvidia/uvm_node.c` (`stock divergence SD-5225`).
-- **Status:** open (opt-in via `-DNV_RS_GPL_DMABUF=1`, `-DNV_RS_GPL_MM_REF=1`, `-DNV_RS_GPL_MEMCG=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_DMABUF=1`, `-DNV_RS_GPL_MM_REF=1`, `-DNV_RS_GPL_MEMCG=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1` only with a GPL-compatible module license). With `LicenseRef-MITNC-1.1`, enabling these hooks fails modpost when they import GPL-only symbols, including the sysfs link helpers.
 
 ### SD-4354: `PageMask::next_coalesced_run` bridges unset pages across contiguous runs for CPU unmaps (helper-only)
 
@@ -3539,7 +3540,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   after an idle time or a monitor is not noticed.
 - **Code**: `rtd3_enable`, `rtd3_idle` and `nv_rs_probe` in `kernel-open/nvidia/pci_driver.c` (comment
   `stock divergence SD-83`), `kernel-open/nvidia/idle_power.c`, `nv_rs_pci_pm_lend` and `nv_rs_pci_pm_hold_acquire` in
-  `pci_adapter.c`, `IdlePolicy` in `src/nvidia/src/gpu/rtd3_pm.rs`. All of it needs `-DNV_RS_GPL_PM_RUNTIME=1` (SD-5223).
+  `pci_adapter.c`, `IdlePolicy` in `src/nvidia/src/gpu/rtd3_pm.rs`. All of it needs `-DNV_RS_GPL_PM_RUNTIME=1` (SD-5223). With `LicenseRef-MITNC-1.1`, `modpost` rejects the GPL-only runtime PM imports.
 - **Status**: Open.
 
 ### SD-5274: the last power level from the firmware is applied again when the GPU starts
@@ -6158,8 +6159,8 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   (`NV_ENABLE_SYSTEM_MEMORY_POOLS_DEFAULT`, `nv-reg.h:1013`). Each has a shrinker (`nv-vm.c:709-723`), and `FB_GET_INFO`
   index `0x44` is the memory in all of them (`nv_get_reclaimable_memory_usage`, `nv-vm.c:1150`). 580.178.04 has neither
   the pools nor the index.
-- **nvdriver:** the pools of larger chunks (`nv_rs_pat_pool`, `nv_rs_wb_ho_pool`) have a shrinker, the order-0 pool
-  (`system_memory_pool_retain_mb`) has none. `0x44` counts the first two. By default the order-0 pool is not used.
+- **nvdriver:** the pools of larger chunks (`nv_rs_pat_pool`, `nv_rs_wb_ho_pool`) have a shrinker where they exist (not
+  in default module builds on Linux 6.7+, SD-5483), the order-0 pool (`system_memory_pool_retain_mb`) has none. `0x44` counts the first two. By default the order-0 pool is not used.
 - **Why:** the index says how much memory the kernel can take back, and it cannot take back the order-0 pool.
 - **Stock's likely reason:** all its pools can shrink, so it needs no distinction.
 - **Suspect it when:** `system_memory_pool_retain_mb` is not 0, and `0x44` is lower than the memory the driver holds; or
@@ -7849,7 +7850,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Stock's likely reason:** Guess: upstream Linux exports these PCI/IOMMU/platform/PM helpers as `EXPORT_SYMBOL_GPL`; stock avoids `modpost` failure via dual MIT/GPL module licensing.
 - **Suspect it when:** A default non-GPL build does not auto-reclaim retained DMA on physical hot-unplug, does not detect IOMMU domain changes on retained claims, does not register the Tegra194 platform driver (`tegra_gv11b=1`), or misses a pre-6.9 non-x86 arbiter-selected primary display GPU.
 - **Code:** `kernel-open/nvidia/pci_adapter.c`, `kernel-open/nvidia/pci_dma_retention.c`, `kernel-open/nvidia/pci_driver.c`, `kernel-open/nvidia/platform_driver.c` (`stock divergence SD-5223`).
-- **Status:** open (opt-in via `-DNV_RS_GPL_BUS_NOTIFIER=1`, `-DNV_RS_GPL_IOMMU=1`, `-DNV_RS_GPL_PLATFORM=1`, `-DNV_RS_GPL_SRIOV=1`, `-DNV_RS_GPL_FLR=1`, `-DNV_RS_GPL_PM_RUNTIME=1`).
+- **Status:** open (GPL-compatible modules only, opt-in via `-DNV_RS_GPL_BUS_NOTIFIER=1`, `-DNV_RS_GPL_IOMMU=1`, `-DNV_RS_GPL_PLATFORM=1`, `-DNV_RS_GPL_SRIOV=1`, `-DNV_RS_GPL_FLR=1`, `-DNV_RS_GPL_PM_RUNTIME=1`).
 
 ### SD-5221: Default non-GPL module builds disable kernel hwmon device registration
 
@@ -7859,7 +7860,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Stock's likely reason:** Upstream Linux exports `hwmon_device_register_with_info` as `EXPORT_SYMBOL_GPL`.
 - **Suspect it when:** `lm-sensors` or `/sys/class/hwmon/` does not show an `nvdriver` hwmon node on a default non-GPL build.
 - **Code:** `kernel-open/nvidia/hwmon_adapter.c` (`stock divergence SD-5221`).
-- **Status:** open (opt-in via `-DNV_RS_GPL_HWMON=1`).
+- **Status:** open (GPL-compatible modules only, opt-in via `-DNV_RS_GPL_HWMON=1`).
 
 ### SD-5243: Non-GPL fallbacks in `rmapi_node.c` for PID namespaces, class/sysfs nodes, IOMMU checks, and `gpu-prio` capability gating
 
@@ -7874,7 +7875,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   freed system memory is rarely reused from the high-order pools, because fresh allocations are single pages and the
   pools only take aligned contiguous runs (at least 32 pages for the write-combined pool, 16 for the write-back pool).
 - **Code:** `kernel-open/nvidia/rmapi_node.c` (`stock divergence SD-5243`; `nv_rs_rmapi_gpu_devnode_create`, `nv_rs_rmapi_gpu_misc_open_entry`).
-- **Status:** open (opt-in via `-DNV_RS_GPL_PID_NS=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`, `-DNV_RS_GPL_IOMMU=1`; the order-0 fallback has no opt-in macro).
+- **Status:** open (GPL-compatible modules only, opt-in via `-DNV_RS_GPL_PID_NS=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`, `-DNV_RS_GPL_IOMMU=1`; the order-0 fallback has no opt-in macro).
 
 ### SD-5247: Default module builds disable HMM/MMU-notifier, kernel tracepoint registration, and HDA codec dynamic-power wake
 
@@ -7885,6 +7886,47 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Suspect it when:** Pageable HMM UVM fault servicing (`uvm_r620_faults=3`) fails to register pageable access, `trace-cmd record -e nvidia_rs` records no events, or HDMI/DP HDA audio codecs stay runtime-suspended during display bring-up on a default module build.
 - **Code:** `kernel-open/nvidia/hmm_adapter.c`, `kernel-open/nvidia/nv_rs_trace.c`, `kernel-open/nvidia/nv_rs_trace.h`, `kernel-open/nvidia/modeset_iface_exports.c` (`stock divergence SD-5247`).
 - **Status:** open (opt-in via `-DNV_RS_GPL_HMM=1`, `-DNV_RS_GPL_TRACEPOINTS=1`, `-DNV_RS_GPL_PM_RUNTIME=1` with a GPL-compatible module license).
+
+### SD-5483: Default module builds have no high-order system-memory pools on Linux 6.7+
+
+- **Stock:** 620.73.04 keeps freed system memory in one pool per page size, each with a shrinker (`nv-vm.c:709-723`). 580.178.04 has no such pools.
+- **nvdriver:** On Linux 6.7+, default non-GPL `KBUILD_MODNAME` builds leave `nv_rs_wb_ho_pool` (and `nv_rs_pat_pool`, already off in these builds, SD-5243) disabled and log it once at load. `wb_highorder_pool_mb` is accepted at load without effect; writing a positive value later returns `EOPNOTSUPP`. Older kernels keep the WB pool.
+- **Why:** `shrinker_alloc`, `shrinker_register` and `shrinker_free` are `EXPORT_SYMBOL_GPL`, and a pool the kernel cannot shrink would hold memory under pressure. Required for #5214.
+- **Stock's likely reason:** Guess: stock can use the shrinker API because its module license is dual MIT/GPL.
+- **Suspect it when:** Large system-memory allocations or context creation are slower than on stock 620 on Linux 6.7+, or the kernel log has `pool unavailable on Linux 6.7+ non-GPL builds`.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_ho_pool_init`, comment `stock divergence SD-5483`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_SHRINKER=1` with a GPL-compatible module license).
+
+### SD-5483b: Default module builds cannot arm the SR-IOV reveal
+
+- **Stock:** Has no counterpart; PCI discovery sees the capabilities as the GPU lists them.
+- **nvdriver:** With `sriov_bdfs` set, default non-GPL `KBUILD_MODNAME` builds warn, load unarmed and leave PCI discovery to the kernel, as stock does. A build with `-DNV_RS_GPL_FTRACE=1` arms the reveal.
+- **Why:** The ftrace registration functions are `EXPORT_SYMBOL_GPL` (#5214). Loading goes on so that an existing module option does not take the GPU away.
+- **Stock's likely reason:** Not applicable, stock does not offer the reveal.
+- **Suspect it when:** `sriov_bdfs` is set, but the GPU shows no SR-IOV capability, `sriov_reveal_armed` reads `N`, and the kernel log has `reveal stays unarmed`.
+- **Code:** `kernel-open/nvidia/sriov_reveal.c` (`nv_rs_sriov_reveal_init`, comment `stock divergence SD-5483b`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_FTRACE=1` with a GPL-compatible module license).
+
+### SD-5483c: Default module builds serve the GSP-RM log and `end_programs` through procfs
+
+- **Stock:** Has no counterpart for these two nvdriver files.
+- **nvdriver:** Default non-GPL `KBUILD_MODNAME` builds create `gsp_logs` and `end_programs` in `/proc/nvidia_rs/<bdf>/`; builds with `-DNV_RS_GPL_DEBUGFS=1` create them in `/sys/kernel/debug/nvidia_rs/<bdf>/`. Modes and contents are the same.
+- **Why:** The debugfs functions are `EXPORT_SYMBOL_GPL`, those of procfs are not (#5214).
+- **Stock's likely reason:** Not applicable, stock does not offer these files.
+- **Suspect it when:** A script does not find `/sys/kernel/debug/nvidia_rs`.
+- **Code:** `kernel-open/nvidia/gsp_log_adapter.c` (comment `stock divergence SD-5483c`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_DEBUGFS=1` with a GPL-compatible module license).
+
+### SD-5483d: Stock bridge loading restrictions and Linux 6.15+ VMA changes
+
+- **Stock:** 580.178.04 exports `nv_vma_start_write()` from `nvidia.ko`; check each stock module for an import on the target kernel.
+- **nvdriver:** Both bridges declare `LicenseRef-MITNC-1.1`. On kernels enforcing proprietary taint inheritance (`kernel/module/main.c`, `inherit_taint`), including affected releases before 6.15, stock UVM and display modules using these bridges inherit proprietary taint. The loader rejects them if they import GPL-only symbols. Stock UVM then cannot satisfy the `libcuda.so` initstate probe and `cuInit` can return 999.
+  Separately, `nvidia_rs_uvm_bridge.ko` exports it on Linux 6.4 to 6.14 only. From 6.15 on, running a stock module that imports it on the bridges is unsupported: it does not load (`Unknown symbol nv_vma_start_write`). `nv_rs_vm_flags_set()` and `nv_rs_vm_flags_clear()` store the flags there with `vm_flags_init()`, without the VMA write lock. Their callers run in `.mmap`, before the VMA is in the tree, or in `.open` during fork, before the child runs.
+- **Why:** From 6.15 on `vma_start_write()` and `vm_flags_set()` import `__vma_start_write()`, which is `EXPORT_SYMBOL_GPL` (#5214).
+- **Stock's likely reason:** Guess: stock's modules also change flags of VMAs that are already in the tree, which needs the lock.
+- **Suspect it when:** `modprobe nvidia_uvm` or `modprobe nvidia_drm` fails on the bridges. Check the kernel log for a GPL-only symbol refusal or an unknown VMA symbol. Stock module loading and `cuInit` are untested for this license change. The offline test covers only the VMA export boundary. `nm -u nvidia-uvm.ko | grep nv_vma_start_write` shows whether that build of the stock module needs the symbol; no stock binary was checked for this entry.
+- **Code:** `kernel-open/modeset_bridge/modeset_bridge.c`, `kernel-open/uvm_bridge/uvm_bridge.c`, `kernel-open/uvm_bridge/uvm_bridge_exports.h`, `kernel-open/nvidia/nv_rs_vm_flags.h` (comment `stock divergence SD-5483d`).
+- **Status:** open (no opt-in macro).
 
 ## Tesla P4 NVML reporting
 

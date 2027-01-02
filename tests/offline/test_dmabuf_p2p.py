@@ -425,6 +425,11 @@ struct vm_area_struct {
     void *vm_private_data;
 };
 
+typedef unsigned long vm_flags_t;
+static inline void vm_flags_clear(struct vm_area_struct *vma, vm_flags_t flags)
+{
+    vma->vm_flags &= ~flags;
+}
 static inline void vm_flags_set(struct vm_area_struct *vma, unsigned long flags)
 {
     vma->vm_flags |= flags;

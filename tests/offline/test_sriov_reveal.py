@@ -394,7 +394,8 @@ static void test_msix_unhide(void)
 
 #if defined(CONFIG_PCI_IOV) && defined(CONFIG_DYNAMIC_FTRACE_WITH_REGS) && \
     defined(CONFIG_HAVE_DYNAMIC_FTRACE_WITH_ARGS) && defined(CONFIG_X86_64) && \
-    defined(NV_RS_SRIOV_HAVE_FTRACE_SET_IP)
+    defined(NV_RS_SRIOV_HAVE_FTRACE_SET_IP) && \
+    (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_FTRACE))
 
 static void test_ftrace_hooks_and_clamping(void)
 {
@@ -525,7 +526,12 @@ static void test_fallback_without_ftrace_helpers(void)
     sriov_bdfs = "";
     assert(nv_rs_sriov_reveal_init() == 0 && !nv_rs_sriov_is_armed());
     sriov_bdfs = "0000:01:00.0";
+#if defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_FTRACE)
+    /* Non-GPL build: reveal is unsupported but loading continues unarmed. */
+    assert(nv_rs_sriov_reveal_init() == 0 && !nv_rs_sriov_is_armed());
+#else
     assert(nv_rs_sriov_reveal_init() == -EOPNOTSUPP && !nv_rs_sriov_is_armed());
+#endif
     nv_rs_sriov_reveal_exit();
     assert(!nv_rs_sriov_is_armed());
 }
@@ -538,7 +544,8 @@ int main(void)
     test_msix_unhide();
 #if defined(CONFIG_PCI_IOV) && defined(CONFIG_DYNAMIC_FTRACE_WITH_REGS) && \
     defined(CONFIG_HAVE_DYNAMIC_FTRACE_WITH_ARGS) && defined(CONFIG_X86_64) && \
-    defined(NV_RS_SRIOV_HAVE_FTRACE_SET_IP)
+    defined(NV_RS_SRIOV_HAVE_FTRACE_SET_IP) && \
+    (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_FTRACE))
     test_ftrace_hooks_and_clamping();
 #else
     test_fallback_without_ftrace_helpers();
@@ -569,6 +576,18 @@ class SriovRevealAdapterTests(unittest.TestCase):
             (
                 "fallback_no_ftrace",
                 [
+                    f"-DLINUX_VERSION_CODE={(6 << 16) + (8 << 8)}",
+                ],
+            ),
+            (
+                "fallback_non_gpl_ftrace",
+                [
+                    "-DCONFIG_PCI_IOV=1",
+                    "-DCONFIG_DYNAMIC_FTRACE_WITH_REGS=1",
+                    "-DCONFIG_HAVE_DYNAMIC_FTRACE_WITH_ARGS=1",
+                    "-DCONFIG_X86_64=1",
+                    "-DCONFIG_X86_KERNEL_IBT=1",
+                    "-DKBUILD_MODNAME=nvidia_rs",
                     f"-DLINUX_VERSION_CODE={(6 << 16) + (8 << 8)}",
                 ],
             ),

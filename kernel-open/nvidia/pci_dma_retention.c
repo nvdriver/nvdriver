@@ -279,7 +279,7 @@ static void __exit nv_rs_pci_claim_exit(void)
 
 module_init(nv_rs_pci_claim_init);
 module_exit(nv_rs_pci_claim_exit);
-MODULE_LICENSE("Dual MIT/GPL");
+MODULE_LICENSE("LicenseRef-MITNC-1.1");
 MODULE_DESCRIPTION("PCI GSP DMA claim retention across nvidia_rs unload");
 #endif
 #else

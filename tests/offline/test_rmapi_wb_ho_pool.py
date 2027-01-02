@@ -3446,6 +3446,111 @@ int main(void)
 """
 
 
+# Pool init and the cap setter of a default module build (KBUILD_MODNAME, no NV_RS_GPL_SHRINKER).
+NON_GPL_HARNESS = r"""
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int64_t s64;
+#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
+#define LINUX_VERSION_CODE KERNEL_VERSION(6, TEST_KERNEL_MINOR, 0)
+#define NV_RS_RHEL_RELEASE_GE(major, minor) 0
+#define POOLS_OFF (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_load_acquire(p) (*(p))
+#define smp_store_release(p, v) (*(p) = (v))
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+#define spin_lock(l) ((void)(l))
+#define spin_unlock(l) ((void)(l))
+#define spin_lock_init(l) ((void)(l))
+#define atomic_set(p, v) (*(p) = (v))
+#define atomic64_set(p, v) (*(p) = (v))
+#define INIT_LIST_HEAD(l) ((void)(l))
+#define INIT_DELAYED_WORK(w, fn) ((void)(w), (void)(fn))
+static int g_infos;
+#define pr_info(...) do { g_infos++; if (0) printf(__VA_ARGS__); } while (0)
+#define pr_warn(...) do { if (0) printf(__VA_ARGS__); } while (0)
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); return 1; } } while (0)
+
+struct kernel_param { void *arg; };
+struct shrink_control { int unused; };
+struct shrinker {
+    unsigned long (*count_objects)(struct shrinker *, struct shrink_control *);
+    unsigned long (*scan_objects)(struct shrinker *, struct shrink_control *);
+    int seeks;
+    long batch;
+};
+struct pool_cfg {
+    const char *name, *label;
+    unsigned int num_orders;
+    bool is_wc;
+    int seeks;
+    unsigned int (*cap_mb_fn)(void);
+};
+struct nv_rs_ho_pool {
+    const struct pool_cfg *cfg;
+    int lock, clean_list[1], dirty_list[1], scrub_work, cap_trim_pending, stopping;
+    unsigned long order_pages[1], pages, in_scrub_pages;
+    s64 total, in_scrub_total, pending_free_total, leaked_total;
+    bool inited;
+#if POOLS_OFF
+    struct shrinker *shrinker;
+#else
+    struct shrinker shrinker;
+    bool shrinker_registered;
+#endif
+};
+static unsigned int cap_mb(void) { return 256; }
+static const struct pool_cfg cfg = { "wb", "WB", 1, false, 1, cap_mb };
+static struct nv_rs_ho_pool nv_rs_wb_ho_pool = { .cfg = &cfg };
+static int nv_rs_rmapi_alloc_lock;
+static int wb_highorder_pool_mb = -1;
+#if POOLS_OFF
+static bool nv_rs_wb_ho_init_ran;
+#else
+static int register_shrinker(struct shrinker *s, const char *fmt, const char *name)
+{
+    (void)s; (void)fmt; (void)name;
+    return 0;
+}
+static unsigned long nv_rs_ho_shrinker_count(struct shrinker *s, struct shrink_control *sc)
+{ (void)s; (void)sc; return 0; }
+static unsigned long nv_rs_ho_shrinker_scan(struct shrinker *s, struct shrink_control *sc)
+{ (void)s; (void)sc; return 0; }
+#endif
+static void nv_rs_ho_scrub_work_fn(void) {}
+static bool nv_rs_pat_wc_supported(void) { return false; }
+static void nv_rs_ho_pool_trim_to(struct nv_rs_ho_pool *p, uint64_t target, bool a, bool b)
+{ (void)p; (void)target; (void)a; (void)b; }
+static int param_set_int(const char *val, const struct kernel_param *kp) { *(int *)kp->arg = atoi(val); return 0; }
+
+/* SLICE */
+
+int main(void)
+{
+    struct kernel_param kp = { .arg = &wb_highorder_pool_mb };
+
+    /* a modprobe option must not stop the load */
+    CHECK(nv_rs_wb_ho_pool_cap_set("64", &kp) == 0 && wb_highorder_pool_mb == 64);
+    nv_rs_ho_pool_init(&nv_rs_wb_ho_pool);
+    CHECK(nv_rs_wb_ho_pool.inited == !POOLS_OFF && g_infos == (POOLS_OFF ? 1 : 0));
+    CHECK(nv_rs_wb_ho_pool.stopping == (POOLS_OFF ? 1 : 0));
+    /* afterwards a cap is refused where no pool can exist; off and auto are accepted */
+    CHECK(nv_rs_wb_ho_pool_cap_set("128", &kp) == (POOLS_OFF ? -EOPNOTSUPP : 0));
+    CHECK(wb_highorder_pool_mb == (POOLS_OFF ? 64 : 128));
+    CHECK(nv_rs_wb_ho_pool_cap_set("0", &kp) == 0 && wb_highorder_pool_mb == 0);
+    CHECK(nv_rs_wb_ho_pool_cap_set("-1", &kp) == 0 && wb_highorder_pool_mb == -1);
+    return 0;
+}
+"""
+
+
 class RmapiWbHoPoolTests(unittest.TestCase):
     def _extract(self, text: str, pattern: str, label: str) -> str:
         match = re.search(pattern, text, re.M | re.S)
@@ -3517,7 +3622,17 @@ class RmapiWbHoPoolTests(unittest.TestCase):
             .replace("/* SLICE_ALLOC */", slice_alloc)
         )
 
-    def _compile_and_run(self, extra_cflags: tuple[str, ...] = ()) -> None:
+    def _build_non_gpl_harness(self) -> str:
+        text = SOURCE.read_text(encoding="utf-8")
+        return NON_GPL_HARNESS.replace("/* SLICE */", "\n".join(
+            self._extract(text, rf"^static {signature}\n\{{.*?^\}}", signature)
+            for signature in (
+                r"int nv_rs_wb_ho_pool_cap_set\(const char \*val, const struct kernel_param \*kp\)",
+                r"void nv_rs_ho_pool_init\(struct nv_rs_ho_pool \*pool\)",
+            )
+        ))
+
+    def _compile_and_run(self, extra_cflags: tuple[str, ...] = (), harness: str | None = None) -> None:
         if os.environ.get("CC", "").strip():
             compiler = cc_cmd()
         else:
@@ -3525,7 +3640,7 @@ class RmapiWbHoPoolTests(unittest.TestCase):
             if cc is None:
                 self.skipTest("no C compiler")
             compiler = [cc]
-        harness = self._build_harness()
+        harness = harness or self._build_harness()
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "wb_ho_pool.c"
             binary = Path(directory) / "wb_ho_pool"
@@ -3548,6 +3663,13 @@ class RmapiWbHoPoolTests(unittest.TestCase):
 
     def test_wb_ho_pool_without_misc_reclaimable_compat(self):
         self._compile_and_run(("-DTEST_NO_MISC_RECLAIMABLE=1",))
+
+    def test_non_gpl_module_build_has_no_pool_from_6_7_on(self):
+        for minor in (6, 7, 12):
+            with self.subTest(kernel=f"6.{minor}"):
+                self._compile_and_run(
+                    ("-DKBUILD_MODNAME=nvidia_rs", f"-DTEST_KERNEL_MINOR={minor}"), self._build_non_gpl_harness()
+                )
 
 
 if __name__ == "__main__":

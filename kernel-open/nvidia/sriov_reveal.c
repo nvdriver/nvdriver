@@ -14,7 +14,9 @@
  *   1. Load nvidia_rs with sriov_bdfs=<bdf> (and optional sriov_vfs=<1..16>)
  *      before PCI core enumeration of the target PF (for example during
  *      boot/initramfs or approved VFIO guest bring-up). Module init arms the
- *      ftrace hooks for PCI discovery.
+ *      ftrace hooks for PCI discovery. The default non-GPL build cannot arm
+ *      reveal (the ftrace APIs are GPL-only): it warns, loads unarmed, and
+ *      stock PCI discovery applies. Reveal needs a build with NV_RS_GPL_FTRACE.
  *   2. PCI core discovery executes pci_configure_ari() and sriov_init() with
  *      the reveal active, populating pdev->is_physfn and sriov->barsz[].
  *      Devices without pdev->is_physfn are rejected with -ENODEV by
@@ -302,7 +304,8 @@ void nv_rs_sriov_maybe_unhide_msix(struct pci_dev *pdev)
 
 #if defined(CONFIG_PCI_IOV) && defined(CONFIG_DYNAMIC_FTRACE_WITH_REGS) && \
     defined(CONFIG_HAVE_DYNAMIC_FTRACE_WITH_ARGS) && defined(CONFIG_X86_64) && \
-    defined(NV_RS_SRIOV_HAVE_FTRACE_SET_IP)
+    defined(NV_RS_SRIOV_HAVE_FTRACE_SET_IP) && \
+    (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_FTRACE))
 
 static notrace bool nv_rs_ftrace_regs_ready(struct ftrace_regs *fregs)
 {
@@ -575,9 +578,17 @@ int nv_rs_sriov_reveal_init(void)
 {
 	sriov_reveal_armed = false;
 	if (sriov_bdfs && sriov_bdfs[0]) {
+#if defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_FTRACE)
+		/* The ftrace registration APIs are GPL-only; a non-GPL build cannot arm reveal.
+		 * Keep loading unarmed so the GPU driver still initializes. stock divergence SD-5483b. */
+		pr_warn("nvidia_rs: sriov_reveal requested for bdfs='%s' but this non-GPL build cannot use the GPL-only ftrace APIs; reveal stays unarmed\n",
+			sriov_bdfs);
+		return 0;
+#else
 		pr_warn("nvidia_rs: sriov_reveal requested for bdfs='%s' but kernel lacks required PCI_IOV/x86_64 ftrace IP-redirect helpers\n",
 			sriov_bdfs);
 		return -EOPNOTSUPP;
+#endif
 	}
 	return 0;
 }

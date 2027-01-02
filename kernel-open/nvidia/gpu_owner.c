@@ -92,7 +92,7 @@ struct nv_rs_gpu_owner {
     bool runtime_stopping;
     bool aer_drain_ok;
     bool aer_quarantine_queued;
-    struct work_struct aer_quarantine_work;
+    struct delayed_work aer_quarantine_work; /* never delayed: flush_delayed_work() is not GPL-only, flush_work() is */
     struct completion aer_quarantine_done;
     struct mutex runtime_gr_reset_lock;
     struct mutex runtime_hshub_lock;
@@ -2124,14 +2124,27 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 #define RUNTIME_REQUEST_PENDING() (READ_ONCE(owner->runtime_stop_req) || \
     atomic_read(&owner->runtime_gr_reset_state) == 1 || \
     READ_ONCE(owner->runtime_hshub_pending_seq) != READ_ONCE(owner->runtime_hshub_done_seq))
-    if (owner->runtime_idle_poll)
+    if (owner->runtime_idle_poll) {
+#ifdef KBUILD_MODNAME
+        /* Non-GPL: __wait_event_hrtimeout uses EXPORT_SYMBOL_GPL hrtimer_init_sleeper;
+         * usleep_range_state() is EXPORT_SYMBOL, sleeps in TASK_IDLE and preserves the 1 ms
+         * activity-poll cadence. A 5.15 kernel without it waits one jiffy, also in TASK_IDLE. */
+#ifdef NV_RS_HAVE_USLEEP_RANGE_STATE
+        if (!RUNTIME_REQUEST_PENDING())
+            usleep_range_state(900, 1100, TASK_IDLE);
+#else
+        wait_event_idle_timeout(owner->runtime_wq, RUNTIME_REQUEST_PENDING(), 1);
+#endif
+#else
         __wait_event_hrtimeout(owner->runtime_wq, RUNTIME_REQUEST_PENDING(),
                                ns_to_ktime(NV_RS_RUNTIME_IDLE_POLL_NS), TASK_IDLE);
-    else
+#endif
+    } else {
         wait_event_idle_timeout(owner->runtime_wq, RUNTIME_REQUEST_PENDING(),
                                 msecs_to_jiffies(owner->runtime_short_wait ?
                                                  NV_RS_RUNTIME_FAST_TICK_MS :
                                                  NV_RS_RUNTIME_TICK_MS));
+    }
 #undef RUNTIME_REQUEST_PENDING
     if (!READ_ONCE(owner->runtime_stop_req) &&
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
@@ -2874,7 +2887,7 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
 
 static void nv_rs_gpu_owner_aer_quarantine_work(struct work_struct *work)
 {
-    struct nv_rs_gpu_owner *owner = container_of(work, struct nv_rs_gpu_owner,
+    struct nv_rs_gpu_owner *owner = container_of(to_delayed_work(work), struct nv_rs_gpu_owner,
                                                  aer_quarantine_work);
 
     nv_rs_gpu_pm_mark_suspend_teardown_skipped(nv_rs_pci_gpu_id(owner->pci));
@@ -2891,7 +2904,7 @@ bool nv_rs_gpu_owner_aer_quarantine_diagnostic(struct nv_rs_gpu_owner *owner,
     if (!owner->aer_quarantine_queued) {
         owner->aer_quarantine_queued = true;
         reinit_completion(&owner->aer_quarantine_done);
-        queue_work(NV_RS_SYSTEM_DFL_WQ, &owner->aer_quarantine_work);
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &owner->aer_quarantine_work, 0);
     }
     now = jiffies;
     if (!time_before(now, deadline))
@@ -3130,7 +3143,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     init_completion(&owner->runtime_hshub_done);
     init_completion(&owner->runtime_stopped);
     init_completion(&owner->aer_quarantine_done);
-    INIT_WORK(&owner->aer_quarantine_work, nv_rs_gpu_owner_aer_quarantine_work);
+    INIT_DELAYED_WORK(&owner->aer_quarantine_work, nv_rs_gpu_owner_aer_quarantine_work);
     init_waitqueue_head(&owner->runtime_bar1_restore_wq);
     atomic_set(&owner->runtime_bar1_restoring, 0);
     atomic_set(&owner->pm_modeset_resume_pending, 0);
@@ -3352,7 +3365,7 @@ void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner)
         misc_deregister(&owner->open_device);
         owner->open_registered = false;
     }
-    flush_work(&owner->aer_quarantine_work);
+    flush_delayed_work(&owner->aer_quarantine_work);
 }
 
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)

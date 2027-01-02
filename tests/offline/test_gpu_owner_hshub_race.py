@@ -38,6 +38,12 @@ struct nv_rs_pci { int id; }; struct task_struct { int id; };
 #define NSEC_PER_MSEC 1000000UL
 #define TASK_IDLE 0x402
 #define ns_to_ktime(ns) (ns)
+#ifdef NV_RS_HAVE_USLEEP_RANGE_STATE
+static int idle_sleeps;
+static void usleep_range_state(unsigned long min, unsigned long max, unsigned int state) {
+    assert(min <= 1000 && max >= 1000 && state == TASK_IDLE); idle_sleeps++;
+}
+#endif
 #define __wait_event_hrtimeout(wq, cond, ns, state) do { \
     assert((ns) == NSEC_PER_MSEC && (state) == TASK_IDLE); \
     wait_event_idle_timeout(wq, cond, (ns) / NSEC_PER_MSEC); \
@@ -120,6 +126,9 @@ int main(int argc, char **argv) {
         waits = 0; assert(H(0x601, 0x602, 0x603, 0x606) == -EINPROGRESS && waits == 2);
         GA(got); assert(got[0] == 0x501 && got[3] == 0x506); HC(-5);
         assert(PW() == 3); GA(got); assert(got[0] == 0x601 && got[1] == 0x602 && got[2] == 0x603 && got[3] == 0x606); HC(0); assert(PW() == 2);
+#ifdef NV_RS_HAVE_USLEEP_RANGE_STATE
+        assert(idle_sleeps > 0);
+#endif
     } else {
         struct req a = { { 0x101, 0x102, 0x103, 0x106 }, 0, 0 }, b = { { 0x201, 0x202, 0x203, 0x206 }, 0, 0 };
         pthread_t ta, tb; assert(!pthread_create(&ta, NULL, thr, &a));
@@ -143,7 +152,7 @@ int main(int argc, char **argv) {
 
 
 class GpuOwnerHshubRaceTests(unittest.TestCase):
-    def _run_mode(self, mode: str) -> None:
+    def _run_mode(self, mode: str, defines: tuple[str, ...] = ()) -> None:
         owner = (ROOT / "kernel-open/nvidia/gpu_owner.c").read_text(encoding="utf-8")
         i = owner.index("enum nv_rs_worker_state {")
         fn_s = owner.index("static struct nv_rs_gpu_owner *find_runtime_owner(")
@@ -153,9 +162,14 @@ class GpuOwnerHshubRaceTests(unittest.TestCase):
         allowed = extract_function(owner, "static bool nv_rs_runtime_hwmon_allowed(")
         funcs = "\n".join([aer, allowed, owner[fn_s:fn_e]])
         c_src = HARNESS.replace("/*STRUCT*/", owner[i:s_end]).replace("/*FUNCS*/", funcs)
-        flags = ("-D_POSIX_C_SOURCE=200809L", "-DNV_RS_MAX_RUNTIME_OWNERS=2", "-O2", "-std=c11", "-pthread")
+        flags = ("-D_POSIX_C_SOURCE=200809L", "-DNV_RS_MAX_RUNTIME_OWNERS=2", "-O2", "-std=c11", "-pthread", *defines)
         with compiled_c_harness("hshub_race", c_src, flags) as exe:
             subprocess.run([str(exe), mode], check=True, timeout=5)
 
     def test_timeouts_and_ordering_preserve_claimed_and_latest_words(self) -> None: self._run_mode("timeout")
     def test_concurrent_hshub_callers_serialized_without_clobber(self) -> None: self._run_mode("concurrent")
+    def test_module_build_idle_poll_sleeps_in_task_idle(self) -> None:
+        # Neither variant may use usleep_range(), which sleeps uninterruptibly; the harness does not define it.
+        for probe in ((), ("-DNV_RS_HAVE_USLEEP_RANGE_STATE",)):
+            with self.subTest(probe=probe):
+                self._run_mode("timeout", ("-DKBUILD_MODNAME=nvidia_rs", *probe))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Decode the debugfs GSP-RM log stream (/sys/kernel/debug/nvidia_rs/<bdf>/gsp_logs).
+"""Decode the GSP-RM log stream (/sys/kernel/debug/nvidia_rs/<bdf>/gsp_logs, or /proc/nvidia_rs/<bdf>/gsp_logs in the default non-GPL build).
 
 The stream is what `Ga10xGsp::log_read` emits: per LibOS log ring a 24-byte header (name NUL-padded
 to 8 bytes, ring byte size LE, qwords lost LE) and the ring: `put: u64` (qwords ever written), then a

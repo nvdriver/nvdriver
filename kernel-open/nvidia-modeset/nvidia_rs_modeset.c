@@ -18963,7 +18963,7 @@ static void __exit nv_rs_modeset_exit(void)
 
 module_init(nv_rs_modeset_init);
 module_exit(nv_rs_modeset_exit);
-MODULE_LICENSE("Dual MIT/GPL");
+MODULE_LICENSE("LicenseRef-MITNC-1.1");
 MODULE_DESCRIPTION("nvdriver standalone modeset & KAPI module (/dev/nvidia-rs-modeset)");
 #if defined(NV_RS_HAVE_MODULE_IMPORT_NS_STR) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 MODULE_IMPORT_NS("DMA_BUF");

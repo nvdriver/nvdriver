@@ -917,7 +917,7 @@ static void nv_rs_acpi_replay_dnotifier(struct pci_dev *pdev)
         spin_unlock_irqrestore(&slot->dnot_lock, flags);
         /* under acpi_slots_lock: an unregister sets `removing` there before it cancels the work */
         if (replay && !atomic_read(&psr_exiting))
-            mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->dnot_work, 0);
+            nv_rs_mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->dnot_work, 0);
         break;
     }
     mutex_unlock(&acpi_slots_lock);

@@ -582,39 +582,31 @@ When it does not own those nodes, `/sys/module/nvidia` does not exist unless pre
 
 ### `cuInit` returns 999 (CUDA_ERROR_UNKNOWN) in a VFIO guest
 
-If `nvidia-smi` works after a manual load (`AUTOLOAD=0`), follow the checks
-for the UVM implementation CUDA uses. The default standalone install builds
-the bridge (`BUILD_BRIDGES=1`) and binds `/dev/nvidia-uvm` to built-in UVM.
-
-- **Built-in UVM** — skip the bridge check and see the device-node repair below.
-- **Stock UVM** — check that both modules are loaded
-  (`lsmod | grep -E '^nvidia_(rs_uvm_bridge|uvm) '`). If the bridge is missing,
-  run `sudo modprobe nvidia_rs_uvm_bridge`. Loading the bridge does not load
-  stock `nvidia_uvm`. If that module is missing, run `sudo modprobe nvidia_uvm`
-  and verify it appears in `lsmod`. Use `ls -L -l /dev/nvidia-uvm` to check that
-  the node has minor 0 and the major registered by stock `nvidia_uvm` for
-  `nvidia-uvm` in `/proc/devices`.
-
-In either case, check that `/dev/nvidia-uvm` exists and is readable and writable
-by the account running CUDA. In the [CMP 70HX field report](https://github.com/nvdriver/nvdriver/issues/2669),
-the CUDA smoke test passed after the bridge and device access were in place.
+Check that `/dev/nvidia-uvm` exists and is readable and writable by the account running CUDA.
 
 Stock `libcuda.so` probes `/sys/module/nvidia_uvm/initstate` during `cuInit`; when the access fails it
 asks `nvidia-modprobe -u` to load stock UVM, and if that cannot load (the usual VFIO guest with stock
-modules unloaded or masked) `cuInit` aborts with 999. When `nvidia_rs.ko` owns the major-195 nodes
-(through the standard registration or `compat_chardev_major=1`), it presents
-`/sys/module/nvidia_uvm` as a link to `/sys/module/nvidia_rs` so the probe sees `live` and uses the
-built-in UVM. The link is a GPL-symbol opt-in: it exists only in a build with `NV_RS_GPL_SYSFS` defined.
-The default build creates no link, whatever `uvm_sysfs_compat` is set to, so the probe above needs that
-opt-in or stock `nvidia_uvm`. With the opt-in, `uvm_sysfs_compat` is on by default; load the module with
-`uvm_sysfs_compat=0` to turn the link off on a host where stock `nvidia_uvm` owns that name. Check with `cat /sys/module/nvidia_uvm/initstate`
-(prints `live`).
+modules unloaded or masked) `cuInit` aborts with 999. Because `nvidia_rs.ko` is licensed under
+`LicenseRef-MITNC-1.1`, Linux `modpost` rejects `EXPORT_SYMBOL_GPL` sysfs calls, so the legacy
+`NV_RS_GPL_SYSFS` symlink path (`/sys/module/nvidia_uvm -> /sys/module/nvidia_rs`) is unavailable in
+`LicenseRef-MITNC-1.1` builds regardless of `uvm_sysfs_compat`. The stock UVM workaround fails when the loader rejects the pairing. On affected kernels,
+including releases before 6.15, stock UVM and display modules inherit proprietary taint
+from their bridges. Linux refuses a tainted module that imports GPL-only kernel symbols.
+On Linux 6.15+ the missing `nv_vma_start_write` export independently blocks stock importers.
+See [SD-5483d](STOCK_DIVERGENCES.md). In these cases built-in UVM alone leaves the probe
+unsatisfied and `cuInit` can still return 999.
 
-**Built-in UVM only.** The `/dev/nvidia-uvm` node must also reach nvdriver's UVM device
-(`/dev/nvidia-rs-uvm`, `tools/bind_dev_nodes.sh` / `tools/vm/run_vfio_guest.py` bind it). A stale
-stock `240:0` node left from a previous stock module load makes `cuInit` fail with 999 again even
-with the sysfs link present; replace it with the bind mount or symlink to `/dev/nvidia-rs-uvm`. When
-the UVM node has stock's kind of number (next section), `nvidia-modprobe` repairs a stale node itself.
+Use built-in UVM and display modules. With stock modules unloaded, use
+`sudo tools/bind_dev_nodes.sh --bind` to point `/dev/nvidia-uvm` at `/dev/nvidia-rs-uvm`
+and replace stale aliases. The script refuses every bind while stock `nvidia_uvm`
+is loaded, including selective binds and restarts of `nvdriver-devnodes.service`.
+
+The bind repairs the device node only. If the initstate file is missing, try
+the mount namespace launcher from the example above, replacing `nvidia-smi`
+with your CUDA workload and using your GPU node and BDF. With built-in UVM,
+`tools/rmapi_namespace_launcher.py` can stage `/dev/nvidia-uvm` from
+`/dev/nvidia-rs-uvm` and provide `/sys/module/nvidia_uvm/initstate` reading
+`live` inside the workload's namespace.
 
 **Stale `/dev/nvidia-modeset` node after a live swap.** After unloading stock `nvidia_modeset`
 without rebooting, devtmpfs can keep stock's old `195:254` `/dev/nvidia-modeset` node even though

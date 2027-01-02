@@ -1909,11 +1909,13 @@ NV_STATUS nvUvmInterfaceCslLogEncryption(UvmCslContext *uvmCslContext,
 }
 EXPORT_SYMBOL(nvUvmInterfaceCslLogEncryption);
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
-/* Stock 580.178.04+ exports nv_vma_start_write() from nvidia.ko when the kernel's
- * __vma_start_write() is GPL-only (Linux 6.19+/7.0). Both stock nvidia-uvm.ko
- * and stock nvidia-drm.ko import it. Exported here once so uvm_bridge and
- * modeset_bridge can stay loaded together without duplicate symbols. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 15, 0)
+/* Stock 580.178.04+ exports nv_vma_start_write() from nvidia.ko; on Linux 6.4..6.14
+ * vma_start_write() is inline/non-GPL. From Linux 6.15 on it calls __vma_start_write(),
+ * which is EXPORT_SYMBOL_GPL and cannot be imported by a LicenseRef-MITNC-1.1 module (nor by
+ * a Dual MIT/GPL module that depends on LicenseRef-MITNC-1.1 nvidia_rs.ko). A stock
+ * nvidia-uvm.ko or nvidia-drm.ko that imports nv_vma_start_write() does not load on the
+ * bridges there: unsupported, stock divergence SD-5483d. */
 void nv_vma_start_write(struct vm_area_struct *vma)
 {
 	vma_start_write(vma);
@@ -1998,6 +2000,6 @@ static int __init nv_rs_uvm_bridge_init(void)
 module_init(nv_rs_uvm_bridge_init);
 module_exit(nv_rs_uvm_bridge_exit);
 
-MODULE_LICENSE("Dual MIT/GPL");
+MODULE_LICENSE("LicenseRef-MITNC-1.1");
 MODULE_AUTHOR("nvdriver");
 MODULE_DESCRIPTION("RM<->UVM nvUvmInterface* 580.178.04 symbol bridge for nvidia_rs.ko");
