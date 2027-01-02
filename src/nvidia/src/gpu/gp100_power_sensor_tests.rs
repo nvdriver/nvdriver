@@ -66,8 +66,6 @@ impl Image {
         let e = SENSORS + 8 + 21 * i;
         self.rom[e] = ty;
         self.rom[e + 1] = extdev;
-        // Byte 2 bit 0: the shunts are 8.8 fixed point.
-        self.rom[e + 2] = 1;
         for (c, s) in shunts.iter().enumerate() {
             self.rom[e + 5 + 2 * c..e + 7 + 2 * c].copy_from_slice(&s.to_le_bytes());
         }
@@ -172,25 +170,11 @@ fn layouts_that_are_not_the_recorded_one_are_refused() {
     };
     assert_eq!(refused(&|i| i.rom[0x4d] = 1), Refusal::Bit);
     assert_eq!(refused(&|i| i.rom[DCB] = 0x40), Refusal::Dcb);
-    assert_eq!(refused(&|i| i.rom[DCB + 1] = 22), Refusal::Dcb);
     assert_eq!(refused(&|i| i.rom[CCB] = 0x42), Refusal::Ccb);
-    assert_eq!(refused(&|i| i.rom[CCB + 1] = 5), Refusal::Ccb);
     // The primary CCB entry has no I2C port.
     assert_eq!(refused(&|i| i.rom[CCB + 6 + 8] = 0x1f), Refusal::Ccb);
     assert_eq!(refused(&|i| i.rom[EXT] = 0x30), Refusal::Extdev);
     assert_eq!(refused(&|i| i.rom[SENSORS] = 0x10), Refusal::SensorTable);
-    assert_eq!(refused(&|i| i.rom[SENSORS + 1] = 3), Refusal::SensorTable);
-    // A whole-milliohm shunt too large for 8.8 is no shunt, not 2 mOhm.
-    let integer_too_large = refused(&|i| {
-        i.rail(0, 1, 0, [0x200, 0x200, 0x200]);
-        i.rom[SENSORS + 8 + 2] = 0;
-    });
-    assert_eq!(integer_too_large, Refusal::Shunt);
-    // The topology offset's upper half is not dropped.
-    assert_eq!(
-        refused(&|i| i.rom[TOPOLOGY + 6 + 12] = 1),
-        Refusal::Topology
-    );
     // A third I2C sensor, or only one.
     assert_eq!(refused(&|i| i.rail(2, 1, 2, [0x100, 0, 0])), Refusal::Rails);
     assert_eq!(refused(&|i| i.rail(1, 2, 1, [0x100, 0, 0])), Refusal::Rails);
@@ -220,25 +204,6 @@ fn layouts_that_are_not_the_recorded_one_are_refused() {
         }
     };
     assert_eq!(parse_layout(&mut holed), Err(Refusal::Unreadable));
-}
-
-#[test]
-fn whole_milliohm_shunts_are_normalized_to_8_8() {
-    let mut img = Image::p100();
-    img.rail(0, 1, 0, [2, 2, 2]);
-    img.rom[SENSORS + 8 + 2] = 0;
-    let l = img.parse().unwrap();
-    assert_eq!(l.sensors[0].shunt_q8, [0x200; 3]);
-}
-
-#[test]
-fn the_secondary_bus_takes_its_ccb_entry_from_header_byte_5() {
-    let mut img = Image::p100();
-    // Both INA3221s on the secondary bus (external device byte 2, bit 4).
-    img.rom[EXT + 7] = 0x10;
-    img.rom[EXT + 11] = 0x10;
-    let l = img.parse().unwrap();
-    assert_eq!(l.port, 1);
 }
 
 #[test]

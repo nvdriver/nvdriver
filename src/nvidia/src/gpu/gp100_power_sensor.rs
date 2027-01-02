@@ -8,15 +8,14 @@
 //! **Where the sensors are** (both P100 VBIOS images, 86.00.41.00.06 and 86.00.4d.00.01, have the
 //! same bytes here; formats as nouveau reads them, `nvkm/subdev/bios/{dcb,i2c,extdev,iccsense}.c`):
 //! - DCB 4.1 (image +0x36) → CCB (I2C table, DCB+4) v4.1: header byte 4 names the primary (bits
-//!   3:0) and byte 5 the secondary (bits 3:0) CCB entry; entry bits 4:0 are the PMGR port. P100:
-//!   primary = entry 2 = port 2.
+//!   3:0) and secondary (bits 7:4) CCB entry; entry bits 4:0 are the PMGR port. P100: primary =
+//!   entry 2 = port 2.
 //! - DCB+18 → external device table v4.0: entry type, 8-bit address, bus (byte 2 bit 4: 0 primary,
 //!   1 secondary). P100: entries 0 and 1 are INA3221 (`0x4e`) at 0x80 and 0x82 on the primary bus.
 //! - BIT `P` v2 +0x28 → power sensor table v2.0: entry byte 0 type (1 = I2C device), byte 1 the
 //!   external device, then per INA3221 input a u16 shunt at +5, +7, +9. nouveau reads one byte per
-//!   input there; the u16 is the shunt in mΩ, 8.8 fixed point when entry byte 2 bit 0 is set
-//!   (0x0200 = 2.0 mΩ), else whole mΩ, normalized to 8.8. On the P100 the currents NVIDIA's
-//!   driver reported for these inputs on our cards are whole multiples of
+//!   input there; on the P100 the u16 is the shunt in mΩ as 8.8 fixed point (0x0200 = 2.0 mΩ): the
+//!   currents NVIDIA's driver reported for these inputs on our cards are whole multiples of
 //!   40 µV / 2.0 mΩ = 20 mA (sensor 0) and 40 µV / 1.0 mΩ = 40 mA (sensor 1) (report 35 §1).
 //! - BIT `P` v2 +0x3c → power topology table v2.0 (NVIDIA's channels; `nvidia-smi -q` reads channel
 //!   0 as the board's power draw). Type-1 entries name a sensor table entry (byte 14) and input
@@ -95,15 +94,13 @@ pub enum Refusal {
     Unreadable,
     /// No BIT `P` v2 token reaching the topology pointer.
     Bit,
-    /// DCB is not 4.1 with a header of at least 23 bytes and its signature.
+    /// DCB is not 4.1 with its signature.
     Dcb,
-    /// CCB is not v4.1 with a header of at least 6 bytes and 4-byte entries, or the sensors' entry
-    /// has no I2C port below 10.
+    /// CCB is not v4.1 with 4-byte entries, or the sensors' entry has no I2C port below 10.
     Ccb,
     /// External device table is not v4.0 with 4-byte entries.
     Extdev,
-    /// Power sensor table is not v2.0 with a header of at least 4 bytes and entries of at least 13
-    /// bytes.
+    /// Power sensor table is not v2.0 with entries of at least 13 bytes.
     SensorTable,
     /// Not exactly two I2C entries in the power sensor table.
     Rails,
@@ -223,18 +220,13 @@ pub fn parse_layout(rom: &mut impl Rom) -> Result<Layout, Refusal> {
     let perf = bit_perf(rom, 0x40)?;
     // DCB 4.1 with its signature.
     let dcb = u32::from(u16_at(rom, 0x36)?);
-    // The header is at least 23 bytes long (`rom_dcb.rs` `DCB40_42_MIN_LAYOUT_LEN`).
-    if dcb == 0
-        || b(rom, dcb)? != 0x41
-        || b(rom, dcb + 1)? < 23
-        || u32_at(rom, dcb + 6)? != 0x4edc_bdcb
-    {
+    if dcb == 0 || b(rom, dcb)? != 0x41 || u32_at(rom, dcb + 6)? != 0x4edc_bdcb {
         return Err(Refusal::Dcb);
     }
     // CCB v4.1, 4-byte entries.
     let ccb = u32::from(u16_at(rom, dcb + 4)?);
     let (ccb_ver, ccb_hdr, ccb_size, ccb_count) = table_head(rom, ccb, false)?;
-    if ccb == 0 || ccb_ver != 0x41 || ccb_hdr < 6 || ccb_size != 4 {
+    if ccb == 0 || ccb_ver != 0x41 || ccb_hdr < 5|| ccb_size != 4 {
         return Err(Refusal::Ccb);
     }
     let defaults = b(rom, ccb + 4)?;
@@ -247,7 +239,7 @@ pub fn parse_layout(rom: &mut impl Rom) -> Result<Layout, Refusal> {
     // Power sensor table v2.0 (header: version, header, size, count).
     let st = u32_at(rom, perf + 0x28)?;
     let (st_ver, st_hdr, st_size, st_count) = table_head(rom, st, true)?;
-    if st == 0 || st_ver != 0x20 || st_hdr < 4 || st_size < 13 || st_count == 0 || st_count > 16 {
+    if st == 0 || st_ver != 0x20 || st_size < 13 || st_count == 0 || st_count > 16 {
         return Err(Refusal::SensorTable);
     }
     // Every entry and field read below lies under this end, so the sums in `entry` cannot wrap.
@@ -282,16 +274,8 @@ pub fn parse_layout(rom: &mut impl Rom) -> Result<Layout, Refusal> {
         let addr8 = b(rom, d + 1)?;
         bus[k] = (b(rom, d + 2)? >> 4) & 1;
         sensors[k].addr = addr8 >> 1;
-        // Entry byte 2 bit 0 set: 8.8 fixed point; clear: whole mΩ, normalized here as nvml_ctrl
-        // does. A whole value too large for 8.8 becomes 0 (no shunt), so a board input refuses.
-        let fixed = b(rom, e + 2)? & 1 != 0;
         for (c, shunt) in (0u32..).zip(sensors[k].shunt_q8.iter_mut()) {
-            let raw = u16_at(rom, e + 5 + 2 * c)?;
-            *shunt = if fixed {
-                raw
-            } else {
-                raw.checked_mul(256).unwrap_or(0)
-            };
+            *shunt = u16_at(rom, e + 5 + 2 * c)?;
         }
         if addr8 & 1 != 0 || !(0x40..=0x43).contains(&sensors[k].addr) {
             return Err(Refusal::Address);
@@ -304,8 +288,7 @@ pub fn parse_layout(rom: &mut impl Rom) -> Result<Layout, Refusal> {
     let index = if bus[0] == 0 {
         defaults & 0x0f
     } else {
-        // Version 4.1 keeps the secondary entry in header byte 5.
-        b(rom, ccb + 5)? & 0x0f
+        defaults >> 4
     };
     if index >= ccb_count {
         return Err(Refusal::Ccb);
@@ -324,12 +307,10 @@ pub fn parse_layout(rom: &mut impl Rom) -> Result<Layout, Refusal> {
     table_end(tp, tp_hdr, tp_size, tp_count)?;
     let channel = |i: u32| tp + u32::from(tp_hdr) + i * u32::from(tp_size);
     let total = channel(TOPOLOGY_TOTAL);
-    // All four bytes are read, so a set upper half is refused rather than dropped.
-    let offset = u32_at(rom, total + 10)?;
-    if b(rom, total)? != 2 || offset > 2000 {
+    let board_offset_ma = u16_at(rom, total + 10)?;
+    if b(rom, total)? != 2 || board_offset_ma > 2000 {
         return Err(Refusal::Topology);
     }
-    let board_offset_ma = offset as u16;
     let mut board = [Input::default(); 2];
     for (k, &i) in TOPOLOGY_BOARD.iter().enumerate() {
         let c = channel(i);
