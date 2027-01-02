@@ -452,6 +452,7 @@ pub fn status_offset(escape: u32, size: usize) -> Option<usize> {
         (escape::RM_FREE, 0x10) => Some(12),
         (escape::RM_CONTROL, 0x20) => Some(28),
         (escape::RM_ALLOC, 0x20) => Some(28),
+        (escape::RM_ALLOC, 0x28) => Some(36),
         (escape::RM_ALLOC, 0x30) => Some(40),
         (escape::RM_CONFIG_GET, 0x14) => Some(0x10),
         (escape::RM_CONFIG_SET, 0x18) => Some(0x14),
@@ -1251,7 +1252,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         // caller), or a GPU whose objects the native server builds, keeps the
                         // table's R580 size. Under the 615 interface the table size is already
                         // 376 and nothing is translated.
-                        let len = if len as usize == r620_translate::SIZE_580_CHANNEL_ALLOC
+                        let len = if top.len() == 0x28
+                            && len as usize == r620_translate::SIZE_580_CHANNEL_ALLOC
+                            && r620_translate::is_channel_alloc_class(class)
+                        {
+                            // R470 `NV_CHANNELGPFIFO_ALLOCATION_PARAMETERS` is 304 B (0x130)
+                            // without the R580 confidential-compute IV/nonce tail.
+                            crate::rmapi::r470_compat::CHANNEL_ALLOC_SIZE as u32
+                        } else if len as usize == r620_translate::SIZE_580_CHANNEL_ALLOC
                             && r620_translate::is_channel_alloc_class(class)
                             && self.userspace_from_r610_for_caller(
                                 file_owner,
@@ -5593,7 +5601,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let result: NvStatus = match escape {
             escape::RM_ALLOC => {
-                let legacy = top.len() == 0x20;
+                // Both 0x20 (NVOS21) and 0x28 (R470 NVOS64 without flags/paramsSize) lack a flags field.
+                let legacy = top.len() == 0x20 || top.len() == 0x28;
                 let mut request = Alloc {
                     root: word(top, 0),
                     parent: word(top, 4),
@@ -11466,5 +11475,23 @@ mod version_negotiation_tests {
         assert_eq!(node.classes.events.generation, gen_before_os_only + 1);
         assert!(find_os_record(&node, client_os_only, 99).is_none());
         assert!(find_os_record(&node, client_live, 88).is_some());
+    }
+
+    #[test]
+    fn r470_rm_alloc_0x28_dispatches_without_panic() {
+        assert_eq!(status_offset(escape::RM_ALLOC, 0x28), Some(36));
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        let mut top = [0u8; 0x28];
+        // Class 0x41 (NV01_ROOT_CLIENT) on control node: runs cleanly and writes status at +36.
+        set_word(&mut top, 0x0c, 0x41);
+        let call = Call {
+            caller: caller_for(1),
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut writes = UserWrites::default();
+        let rc = node.execute_with_file_owner(&call, 1, &mut top, &mut [], &mut writes);
+        assert_eq!(rc, 0);
+        assert_eq!(word(&top, 36), status::OK.0);
     }
 }
