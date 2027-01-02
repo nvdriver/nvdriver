@@ -7290,6 +7290,16 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 
 ## Interrupts and MMU Faults
 
+### SD-3356 — Per-vector IRQ workers
+
+- **Stock:** 580.178.04 registers threaded IRQs during device open (`analysis/closed-driver-580/first-open-spine.md`, line 259).
+- **nvdriver:** Registers with `request_irq` and queues bottom halves on per-vector FIFO workers.
+- **Why:** Returning `IRQ_HANDLED` after queuing avoids false spurious counts when another MSI arrives during a non-oneshot threaded handler.
+- **Stock's likely reason:** The IRQ core manages thread affinity and teardown.
+- **Suspect it when:** Display IRQ unhandled counts rise under load or quiescence waits on a worker.
+- **Code:** `kernel-open/nvidia/irq_adapter.c` (`nv_rs_irq_prepare_internal`).
+- **Status:** open.
+
 ### SD-2209 — GV100 services non-replayable MMU faults via PRI latch (`0x100e4c..0x100e60`) instead of hidden-BAR2 fault buffer 0
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`kgmmuFaultBufferLoad_GV100`, `kgmmuServiceNonReplayableFault_GV100`, `kgmmuServicePriFaults_GV100`, `analysis/closed-driver-580/memory.md:245-247` [T][D]). Stock maps non-replayable fault buffer queue 0 (`0x100e24..0x100e34`) at hidden BAR2 `0x2000000`, enables `0x100a2c` bits 31 (`OTHER_FAULT_NOTIFY`), 29 (`NONREPLAYABLE_FAULT_NOTIFY`), and 30 (`NONREPLAYABLE_OVERFLOW`), copies buffered packets into a shadow queue for UVM/RM handling (`kgmmuServiceNonReplayableFault_GV100`), and falls back to the PRI fault latch (`0x100e4c..0x100e60`, `kgmmuServicePriFaults_GV100` `bNonReplayBufDis` path) whenever buffer 0 is disabled (or for BAR1/BAR2/IFB/PRI faults).

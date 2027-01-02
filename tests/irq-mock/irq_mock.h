@@ -27,6 +27,91 @@ typedef int irqreturn_t;
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define smp_load_acquire(p) (*(p))
 #define smp_store_release(p,v) (*(p)=(v))
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define ERR_PTR(e) ((void *)(intptr_t)(e))
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+struct task_struct { int sched_fifo; unsigned int affinity; };
+struct irq_data { unsigned int effective; };
+struct irq_desc { int lock; struct irq_data irq_data; };
+static struct irq_desc descriptors[2];
+static struct irq_data *irq_get_irq_data(int irq) { return &descriptors[irq - 100].irq_data; }
+typedef unsigned int *cpumask_var_t;
+#define alloc_cpumask_var(mask, flags) (*(mask) = malloc(sizeof(unsigned int)))
+#define free_cpumask_var(mask) free(mask)
+#define raw_spin_lock_irqsave(lock, flags) do { (flags) = 0; assert(!*(lock)); *(lock) = 1; } while (0)
+#define raw_spin_unlock_irqrestore(lock, flags) do { (void)(flags); assert(*(lock)); *(lock) = 0; } while (0)
+static void cpumask_copy(unsigned int *dst, const unsigned int *src)
+{
+    assert(descriptors[0].lock || descriptors[1].lock);
+    *dst = *src;
+}
+static const unsigned int *irq_data_get_effective_affinity_mask(struct irq_data *data)
+{
+    return &data->effective;
+}
+static int set_cpus_allowed_ptr(struct task_struct *task, const unsigned int *mask)
+{
+    for (int i = 0; i < 2; i++) {
+        assert(!descriptors[i].lock);
+        assert(mask != &descriptors[i].irq_data.effective);
+    }
+    task->affinity = *mask;
+    return 0;
+}
+struct kthread_work;
+typedef void (*kthread_work_func_t)(struct kthread_work *work);
+struct kthread_work { kthread_work_func_t func; bool queued; struct kthread_worker *worker; };
+struct kthread_worker { struct task_struct task_storage; struct task_struct *task; struct kthread_work *pending; };
+static int workers_alive, fail_worker = -1, queued_works, flushed_works;
+static struct kthread_worker *kthread_create_worker(unsigned int flags, const char *fmt, int irq)
+{
+    (void)flags; (void)fmt;
+    if (irq - 100 == fail_worker) return ERR_PTR(-ENOMEM);
+    struct kthread_worker *w = calloc(1, sizeof(*w));
+    assert(w);
+    w->task = &w->task_storage;
+    workers_alive++;
+    return w;
+}
+static void sched_set_fifo(struct task_struct *p) { assert(p); p->sched_fifo++; }
+static void kthread_init_work(struct kthread_work *work, kthread_work_func_t fn) { work->func = fn; work->queued = false; }
+static bool kthread_queue_work(struct kthread_worker *w, struct kthread_work *work)
+{
+    assert(w && work && work->func);
+    if (work->queued) return false;
+    work->queued = true;
+    assert(!w->pending);
+    work->worker = w;
+    w->pending = work;
+    queued_works++;
+    return true;
+}
+static void run_pending(struct kthread_worker *worker)
+{
+    struct kthread_work *work = worker->pending;
+    assert(work && work->queued && work->worker == worker);
+    worker->pending = NULL;
+    work->queued = false;
+    work->func(work);
+}
+static void (*flush_running)(struct kthread_work *);
+static void kthread_flush_work(struct kthread_work *work)
+{
+    assert(work);
+    flushed_works++;
+    if (flush_running) flush_running(work);
+    if (work->queued) {
+        assert(work->worker->pending == work);
+        run_pending(work->worker);
+    }
+}
+static void kthread_destroy_worker(struct kthread_worker *w)
+{
+    assert(w && workers_alive > 0 && !w->pending);
+    workers_alive--;
+    free(w);
+}
 struct mutex {int unused;};
 static void mutex_init(struct mutex*m){(void)m;}
 static void mutex_lock(struct mutex*m){(void)m;}
@@ -88,7 +173,7 @@ static int pci_alloc_irq_vectors(struct pci_dev *p, int min,
 
 static void pci_free_irq_vectors(struct pci_dev*p){(void)p;assert(requested_handlers==0);allocated_vectors=0;}
 static int pci_irq_vector(struct pci_dev*p,unsigned int i){(void)p;return 100+(int)i;}
-static int request_threaded_irq(int irq,irqreturn_t(*top)(int,void*),irqreturn_t(*thread)(int,void*),unsigned long flags,const char*name,void*cookie){(void)name;int i=irq-100;if(i==fail_request)return -EBUSY;assert(!((flags&IRQF_SHARED)&&(flags&IRQF_NO_AUTOEN)));handlers[i]=(struct handler){top,thread,cookie,flags,true};requested_handlers++;return 0;}
+static int request_irq(int irq,irqreturn_t(*top)(int,void*),unsigned long flags,const char*name,void*cookie){(void)name;int i=irq-100;if(i==fail_request)return -EBUSY;assert(!((flags&IRQF_SHARED)&&(flags&IRQF_NO_AUTOEN)));handlers[i]=(struct handler){top,NULL,cookie,flags,true};requested_handlers++;return 0;}
 static void synchronize_irq(int irq){(void)irq;syncs++;}
 static void synchronize_hardirq(int irq){(void)irq;hard_syncs++;}
 static void free_irq(int irq,void*cookie){int i=irq-100;assert(handlers[i].used&&handlers[i].cookie==cookie);handlers[i].used=false;requested_handlers--;}
