@@ -44,6 +44,20 @@ class DecodeCaptureTest(unittest.TestCase):
             "errors": [{"name": "NVIDIA_0x02", "errno": 25, "count": 2}],
         })
 
+    def test_unreadable_captures_name_the_file_and_location(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "capture.jsonl"
+            for data, message in (
+                (b'{"seq": 1}\n\n  oops\n', f"{path}:3:3: Expecting value"),
+                (b'{"seq": "\xff"}\n', f"{path}: invalid UTF-8: invalid start byte"),
+            ):
+                path.write_bytes(data)
+                with (self.subTest(data=data),
+                      mock.patch.object(decode_nv_drm, "load_layout", return_value={}),
+                      self.assertRaises(SystemExit) as failure):
+                    decode_nv_drm.main([str(path)])
+                self.assertEqual(failure.exception.code, message)
+
     def test_reads_utf8_device_name_under_ascii_locale(self):
         record = {"seq": 507, "dev": "/dev/dri/réndérD128", "request": "0xc0186455"}
         with tempfile.TemporaryDirectory() as td:

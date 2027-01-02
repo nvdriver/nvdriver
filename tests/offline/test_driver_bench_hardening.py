@@ -1242,6 +1242,20 @@ class ModelPathTest(unittest.TestCase):
 
 
 class CudaWorkerTest(unittest.TestCase):
+    def test_release_failure_surfaces_only_without_a_workload_error(self):
+        cu = cuda.Cuda.__new__(cuda.Cuda)  # No libcuda is loaded.
+        release_error = cuda.CudaError("cuMemFree_v2", 1)
+        workload_error = cuda.CudaError("cuLaunchKernel", 2)
+        for primary, expected in ((workload_error, workload_error), (None, release_error)):
+            with (self.subTest(primary=primary),
+                  patch.object(cuda.Cuda, "__call__", side_effect=release_error) as release):
+                with self.assertRaises(cuda.CudaError) as caught, contextlib.ExitStack() as stack:
+                    self.assertEqual(cu.own(stack, "cuMemFree_v2", 7), 7)
+                    if primary is not None:
+                        raise primary
+                self.assertIs(caught.exception, expected)
+                release.assert_called_once_with("cuMemFree_v2", 7)
+
     def test_failed_unregister_stops_the_workload_and_keeps_the_mapping(self):
         events = []
 

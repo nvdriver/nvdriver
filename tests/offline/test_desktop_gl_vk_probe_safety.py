@@ -91,16 +91,23 @@ void *eglGetProcAddress(const char *name) {
 }
 void *eglGetPlatformDisplay(unsigned int plat, void *nat, const intptr_t *attr) { (void)plat; (void)nat; (void)attr; return (void *)0x201; }
 unsigned int eglInitialize(void *dpy, int *maj, int *min) { (void)dpy; *maj = 1; *min = 5; return 1; }
-unsigned int eglTerminate(void *dpy) { (void)dpy; return strcmp(scenario(), "terminate_failed") != 0; }
+static int g_egl_error = 0x3000;
+/* Fails the call in its own scenario; successful cleanup calls reset the error, as real EGL does. */
+static int egl_fails(const char *name, int error) {
+    int fails = strcmp(scenario(), name) == 0;
+    g_egl_error = fails ? error : 0x3000;
+    return fails;
+}
+unsigned int eglTerminate(void *dpy) { (void)dpy; g_egl_error = 0x3000; return strcmp(scenario(), "terminate_failed") != 0; }
 const char *eglQueryString(void *dpy, int name) { (void)dpy; (void)name; return "MockVendor"; }
 unsigned int eglBindAPI(unsigned int api) { (void)api; return 1; }
 unsigned int eglChooseConfig(void *dpy, const int *attr, void **cfgs, int sz, int *n) { (void)dpy; (void)attr; (void)sz; cfgs[0] = (void *)0x301; *n = 1; return 1; }
-void *eglCreatePbufferSurface(void *dpy, void *cfg, const int *attr) { (void)dpy; (void)cfg; (void)attr; return (void *)0x401; }
-void *eglCreateContext(void *dpy, void *cfg, void *sh, const int *attr) { (void)dpy; (void)cfg; (void)sh; (void)attr; return (void *)0x501; }
-unsigned int eglMakeCurrent(void *dpy, void *d, void *r, void *c) { (void)dpy; (void)d; (void)r; (void)c; return 1; }
-unsigned int eglDestroyContext(void *dpy, void *c) { (void)dpy; (void)c; return 1; }
-unsigned int eglDestroySurface(void *dpy, void *s) { (void)dpy; (void)s; return 1; }
-int eglGetError(void) { return 0x3000; }
+void *eglCreatePbufferSurface(void *dpy, void *cfg, const int *attr) { (void)dpy; (void)cfg; (void)attr; return egl_fails("egl_surface_failed", 0x3003) ? NULL : (void *)0x401; }
+void *eglCreateContext(void *dpy, void *cfg, void *sh, const int *attr) { (void)dpy; (void)cfg; (void)sh; (void)attr; return egl_fails("egl_context_failed", 0x3009) ? NULL : (void *)0x501; }
+unsigned int eglMakeCurrent(void *dpy, void *d, void *r, void *c) { (void)dpy; (void)d; (void)r; (void)c; return !egl_fails("egl_make_current_failed", 0x3002); }
+unsigned int eglDestroyContext(void *dpy, void *c) { (void)dpy; (void)c; g_egl_error = 0x3000; return 1; }
+unsigned int eglDestroySurface(void *dpy, void *s) { (void)dpy; (void)s; g_egl_error = 0x3000; return 1; }
+int eglGetError(void) { return g_egl_error; }
 void *eglCreateSync(void *dpy, unsigned int type, const intptr_t *attr) {
     (void)dpy; (void)type; (void)attr;
     g_sync_create_calls++;
@@ -371,6 +378,19 @@ class DesktopGlVkProbeSafetyTests(unittest.TestCase):
                 self.assertIn("vk_result=SKIP reason=gles_failed", proc.stdout)
                 self.assertEqual(counts["dlopen_calls"], 2)
                 self.assertEqual(counts["dlclose_calls"], 2)
+
+    def test_egl_setup_failures_report_the_call_and_error_before_cleanup(self) -> None:
+        for scenario, call, error in (
+            ("egl_surface_failed", "eglCreatePbufferSurface", "0x3003"),
+            ("egl_context_failed", "eglCreateContext", "0x3009"),
+            ("egl_make_current_failed", "eglMakeCurrent", "0x3002"),
+        ):
+            with self.subTest(scenario=scenario):
+                proc, counts = self._run(["--egl-device"], scenario)
+                self.assertEqual(proc.returncode, 6, msg=proc.stderr)
+                self.assertIn(f"{call} failed: EGL error {error}\n", proc.stderr)
+                self.assertIn("gles_result=FAIL", proc.stdout)
+                self.assertEqual(counts["dlclose_calls"], counts["dlopen_calls"])
 
     def test_gbm_partial_dlopen_closes_already_opened_libraries(self) -> None:
         proc, counts = self._run([], "gbm_partial_dlopen")
