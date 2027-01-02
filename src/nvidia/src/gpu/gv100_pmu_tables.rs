@@ -1793,7 +1793,7 @@ fn vfe_var<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
             o.u8(e + 0x131, vb.b(v + 10)?)?;
         }
         if t == 0x04 {
-            o.u16(e + 0x148, vb.u16(v + 13)?)?;
+            o.u32(e + 0x148, vb.u32(v + 13)?)?; // the PMU reads 32 bits (0x1b918)
             o.u8(e + 0x14d, vb.b(v + 11)?)?;
             if vb.b(v + 12)? & 0x02 != 0 {
                 o.u8(e + 0x144, 1)?;
@@ -1892,7 +1892,7 @@ fn vfe_equ<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
 
 /// What the VPSTATE table must have in its header: version 2.0, at least 11 bytes and a base entry that is not empty, as
 /// in stock (`_nv000271rm` `0x282a6a`, `_nv013055rm` `0x27eb47`, `0x27eb7a`, `0x27ec50`), and a whole word in a sub-entry.
-pub(crate) const fn vpstate_header_is_valid(ver: u8, hs: usize, es: usize, ss: usize) -> bool {
+const fn vpstate_header_is_valid(ver: u8, hs: usize, es: usize, ss: usize) -> bool {
     ver == 0x20 && hs >= 11 && es != 0 && ss >= 4
 }
 
