@@ -11330,7 +11330,7 @@ u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
     if (!alloc || alloc->external_dma) {
-        /* An external-DMA record has no page array to map (stock divergence SD-3756b). */
+        /* An external-DMA record has no page array to map. NvRmMapMemory refuses its UserPages backing before this. */
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
     } else {
         total = alloc->count << PAGE_SHIFT;

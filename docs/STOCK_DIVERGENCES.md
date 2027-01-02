@@ -841,18 +841,6 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_map_video_scatter`, comment `stock divergence SD-3756`).
 - **Status:** open. Covered by a host fixture, not run on hardware.
 
-### SD-3756b: a kernel mapping of external-DMA memory is refused
-
-- **Stock:** `nv_alloc_kernel_mapping` maps system memory from the allocation's page table (580.178.04
-  `nv.c:3722-3737`). What it does for an imported scatterlist has not been checked.
-- **nvdriver:** `nv_rs_rmapi_os_kernel_map_va` returns `NV_ERR_INVALID_ARGUMENT` (0x1f) for a record made by
-  `nv_rs_rmapi_register_external_sgt`, as `nv_rs_rmapi_os_kernel_map` does.
-- **Why:** the record holds only DMA addresses. It has no page array, so a `vmap` of it would read invalid pages.
-- **Stock's likely reason:** Guess: stock keeps a page table entry for each page of an allocation.
-- **Suspect it when:** a kernel client's `NvRmMapMemory` of an imported dma-buf fails with 0x1f.
-- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_kernel_map_va`, comment `stock divergence SD-3756b`).
-- **Status:** open. Covered by a host fixture, not run on hardware.
-
 ### SD-5029 — Saved static BAR1 length in PCI sysfs
 
 - **Stock:** The 580.178.04 Linux PCI driver does not publish a per-binding sysfs field for the verified
