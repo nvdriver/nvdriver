@@ -2550,6 +2550,17 @@ pub fn has_session_for(gpu_id: u32) -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_session(gpu_id) }
 }
 
+/// The generation of `gpu_id`'s live GSP-RM session, or `0` without one. The caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn session_gen_for(gpu_id: u32) -> u64 {
+    // SAFETY: the caller holds the node lock, under which sessions are installed and retired.
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    pool.sessions
+        .iter()
+        .find(|s| s.is_active() && s.gpu_id == gpu_id)
+        .map_or(0, |s| s.session_gen)
+}
+
 /// R620 `MMU_VIDMEM_ACCESS_BIT_BUFFER` class ID for Ampere/Ada (`0xc763`) and
 /// Hopper/Blackwell/Rubin (`0xc863`). Returns `None` on pre-Ampere architectures.
 #[inline]
@@ -6782,19 +6793,25 @@ mod tests {
 
         let gpu_a = 0x0001_0203u32;
         let gpu_b = 0x0001_0204u32;
+        // SAFETY: the quarantine test lock serializes the tests that touch `GSP_SESSIONS`.
         unsafe {
             let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
             pool.sessions[0].active.store(1, Ordering::Relaxed);
             pool.sessions[0].gpu_id = gpu_a;
             pool.sessions[0].pci = ptr::null_mut(); // forces Falcon reset to fail
             pool.sessions[0].family = ArchFamily::Turing;
+            pool.sessions[0].session_gen = 7;
         }
         assert!(has_session_for(gpu_a));
+        #[cfg(not(nv_rs_edu_guest))]
+        assert_eq!((session_gen_for(gpu_a), session_gen_for(gpu_b)), (7, 0));
         assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_a), PM_QUARANTINE_NONE);
 
         // Suspend cleanup must report failure (-EIO) and record permanent quarantine for gpu_a.
         assert_eq!(nv_rs_gpu_pm_suspend_cleanup(gpu_a, false), -5);
         assert!(!has_session_for(gpu_a));
+        #[cfg(not(nv_rs_edu_guest))]
+        assert_eq!(session_gen_for(gpu_a), 0);
         assert_eq!(
             nv_rs_gpu_pm_quarantine_state(gpu_a),
             PM_QUARANTINE_PERMANENT

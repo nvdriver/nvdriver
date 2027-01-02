@@ -142,6 +142,7 @@ extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
 extern int nv_rs_modeset_query_bound_gpu_caps(u32 gpu_id, void *out_caps);
+extern u64 nv_rs_modeset_gsp_session_gen(u32 gpu_id);
 extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
 					       u32 head_or_dpy_mask,
 					       u32 rg_line_num,
@@ -1167,7 +1168,7 @@ struct nv_rs_kms_device {
 	u32 dp_sink_pub_gen[32];
 	u64 dp_sink_pub_epoch;           /* bumped on every DP sink publication (nv_rs_dp_sink_lock) */
 	u32 conn_probe_active;           /* GET_CONNECT_STATE / HPD obs setups in flight (nv_rs_dp_sink_lock) */
-	u32 dp_unclassified_mask;        /* supported displayIds truncated by max_conns (nv_rs_dp_sink_lock) */
+	u32 dp_unclassified_mask;        /* connected displayIds of unknown type or past max_conns (nv_rs_dp_sink_lock) */
 	struct nv_rs_kms_gpu_caps caps;
 	bool notify_ready;
 	void __iomem *disp_bar0;
@@ -1329,85 +1330,89 @@ static bool nv_rs_drm_cbs_set;
 static struct workqueue_struct *nv_rs_kms_wq;
 
 /*
- * GPUs whose removal has begun (nv_rs_ms_cb_remove) and that no probe has brought back: no new KMS device is opened
- * for them. Their live devices carry the mark themselves (nv_rs_kms_device::removing), so no further reference to
- * one is handed out, by an open or by an ioctl's temporary hold, whatever happens to this table. The removal itself
- * retires every modeset file's reference (nv_rs_modeset_revoke_gpu_devices); the DRM device gives its own back when
- * it is unplugged (nv_rs_drm_detach_kms). Under nv_rs_kms_lock.
+ * GPUs whose GSP-RM accepted SET_MANUAL_DISPLAYPORT, each with the GSP-RM session that did. The mode is RM software
+ * state: it outlives a KMS device's close, and ends with that session (GPU reset, suspend, removal), so an entry
+ * counts only while its generation is the GPU's current one. Under nv_rs_dp_sink_lock.
  */
-static u32 nv_rs_dp_manual_latched_gpus[NV_RS_KMS_MAX_GPUS];
-static u32 nv_rs_dp_manual_latched_count;
+static struct nv_rs_kms_dp_manual_latch {
+	u32 gpu_id;
+	u64 gsp_gen;
+} nv_rs_dp_manual_latches[NV_RS_KMS_MAX_GPUS];
+static u32 nv_rs_dp_manual_latch_count;
+
+/* Caller holds nv_rs_dp_sink_lock. */
+static bool kms_gpu_dp_manual_matches_locked(u32 gpu_id, u64 gsp_gen)
+{
+	u32 i;
+
+	for (i = 0; i < nv_rs_dp_manual_latch_count; i++) {
+		if (nv_rs_dp_manual_latches[i].gpu_id == gpu_id)
+			return gsp_gen != 0ULL &&
+			       nv_rs_dp_manual_latches[i].gsp_gen == gsp_gen;
+	}
+	return false;
+}
 
 static bool kms_gpu_dp_manual_is_latched(u32 gpu_id)
 {
-	u32 i;
-	bool latched = false;
+	u64 gsp_gen = nv_rs_modeset_gsp_session_gen(gpu_id);
+	bool latched;
 
-	if (!gpu_id)
-		return false;
 	mutex_lock(&nv_rs_dp_sink_lock);
-	for (i = 0; i < nv_rs_dp_manual_latched_count; i++) {
-		if (nv_rs_dp_manual_latched_gpus[i] == gpu_id) {
-			latched = true;
-			break;
-		}
-	}
+	latched = kms_gpu_dp_manual_matches_locked(gpu_id, gsp_gen);
 	mutex_unlock(&nv_rs_dp_sink_lock);
 	return latched;
 }
 
-static void kms_gpu_dp_manual_set_latched(u32 gpu_id)
+static void kms_gpu_dp_manual_set_latched(u32 gpu_id, u64 gsp_gen)
 {
 	u32 i;
 
-	if (!gpu_id)
+	if (!gpu_id || !gsp_gen)
 		return;
 	mutex_lock(&nv_rs_dp_sink_lock);
-	for (i = 0; i < nv_rs_dp_manual_latched_count; i++) {
-		if (nv_rs_dp_manual_latched_gpus[i] == gpu_id) {
-			mutex_unlock(&nv_rs_dp_sink_lock);
-			return;
-		}
+	for (i = 0; i < nv_rs_dp_manual_latch_count; i++) {
+		if (nv_rs_dp_manual_latches[i].gpu_id == gpu_id)
+			break;
 	}
-	if (nv_rs_dp_manual_latched_count < NV_RS_KMS_MAX_GPUS) {
-		nv_rs_dp_manual_latched_gpus[nv_rs_dp_manual_latched_count++] = gpu_id;
-	} else {
-		memmove(&nv_rs_dp_manual_latched_gpus[0],
-			&nv_rs_dp_manual_latched_gpus[1],
-			(NV_RS_KMS_MAX_GPUS - 1U) * sizeof(nv_rs_dp_manual_latched_gpus[0]));
-		nv_rs_dp_manual_latched_gpus[NV_RS_KMS_MAX_GPUS - 1U] = gpu_id;
+	if (i == NV_RS_KMS_MAX_GPUS) {
+		/* Full of GPUs since removed: the oldest entry goes. */
+		memmove(&nv_rs_dp_manual_latches[0], &nv_rs_dp_manual_latches[1],
+			(NV_RS_KMS_MAX_GPUS - 1U) * sizeof(nv_rs_dp_manual_latches[0]));
+		i--;
+	} else if (i == nv_rs_dp_manual_latch_count) {
+		nv_rs_dp_manual_latch_count++;
 	}
+	nv_rs_dp_manual_latches[i].gpu_id = gpu_id;
+	nv_rs_dp_manual_latches[i].gsp_gen = gsp_gen;
 	mutex_unlock(&nv_rs_dp_sink_lock);
 }
 
-static void kms_gpu_dp_manual_clear_latched(u32 gpu_id, bool clear_live)
+/* After a resume: the GPU's live devices leave manual DP mode unless the GSP-RM session that latched it still runs. */
+static void kms_gpu_dp_manual_resync(u32 gpu_id)
 {
+	u64 gsp_gen = nv_rs_modeset_gsp_session_gen(gpu_id);
 	struct nv_rs_kms_device *dev;
-	u32 i;
 
-	if (!gpu_id)
-		return;
-	if (clear_live)
-		mutex_lock(&nv_rs_kms_lock);
+	mutex_lock(&nv_rs_kms_lock);
 	mutex_lock(&nv_rs_dp_sink_lock);
-	for (i = 0; i < nv_rs_dp_manual_latched_count; i++) {
-		if (nv_rs_dp_manual_latched_gpus[i] == gpu_id) {
-			nv_rs_dp_manual_latched_gpus[i] =
-				nv_rs_dp_manual_latched_gpus[--nv_rs_dp_manual_latched_count];
-			break;
-		}
-	}
-	if (clear_live) {
+	if (!kms_gpu_dp_manual_matches_locked(gpu_id, gsp_gen)) {
 		list_for_each_entry(dev, &nv_rs_kms_devices, link) {
 			if (dev->gpu_id == gpu_id)
 				WRITE_ONCE(dev->dp_manual_enabled, false);
 		}
 	}
 	mutex_unlock(&nv_rs_dp_sink_lock);
-	if (clear_live)
-		mutex_unlock(&nv_rs_kms_lock);
+	mutex_unlock(&nv_rs_kms_lock);
 }
 
+/*
+ * GPUs whose removal has begun (nv_rs_ms_cb_remove) and that no probe has brought back: no new KMS device is opened
+ * for them. Their live devices carry the mark themselves (nv_rs_kms_device::removing), so no further reference to
+ * one is handed out, by an open or by an ioctl's temporary hold, whatever happens to this table. The removal itself
+ * retires every modeset file's reference (nv_rs_modeset_revoke_gpu_devices); the DRM device gives its own back when
+ * it is unplugged (nv_rs_drm_detach_kms). Under nv_rs_kms_lock.
+ */
 static u32 nv_rs_kms_removing_gpus[NV_RS_KMS_MAX_GPUS];
 static u32 nv_rs_kms_removing_count;
 
@@ -2333,7 +2338,6 @@ static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 	/* a GPU registered again at this address takes opens again */
 	kms_set_gpu_removing(info->gpu_id, false);
 	if (info->gpu_id) {
-		kms_gpu_dp_manual_clear_latched(info->gpu_id, true);
 		mutex_lock(&nv_rs_kms_lock);
 		kms_bar1_quiesce_reset_locked(info->gpu_id);
 		mutex_unlock(&nv_rs_kms_lock);
@@ -2362,7 +2366,6 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 	int rc;
 
 	kms_set_gpu_removing(gpu_id, true);
-	kms_gpu_dp_manual_clear_latched(gpu_id, false);
 	/* Revoke and drain all static and dynamic BAR1 mappings (including external
 	 * PRIME vidmem DMA-BUF revokers) BEFORE gpu_remove detaches GEM revokers and
 	 * frees KMS memory (#1525). Keep retrying until every importer has acquired
@@ -2401,7 +2404,7 @@ static void nv_rs_ms_cb_suspend(u32 gpu_id)
 
 static void nv_rs_ms_cb_resume(u32 gpu_id)
 {
-	kms_gpu_dp_manual_clear_latched(gpu_id, true);
+	kms_gpu_dp_manual_resync(gpu_id);
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_resume)
 		nv_rs_drm_cbs.gpu_resume(gpu_id);
@@ -3659,7 +3662,6 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	INIT_LIST_HEAD(&dev->link); /* Also valid for rollback before publication. */
 	dev->refcount = 1;
 	dev->gpu_id = gpu_id;
-	dev->dp_manual_enabled = kms_gpu_dp_manual_is_latched(gpu_id);
 	dev->hotplug_irq_slot = -1;
 	INIT_LIST_HEAD(&dev->mem_list);
 	spin_lock_init(&dev->retained_mem_lock);
@@ -3721,6 +3723,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				 * so the numeric handle the parked entry names cannot belong
 				 * to a live client of ours. */
 				nv_rs_modeset_dma_reclaim(gpu_id);
+				/* After the RM open, which may have booted a new GSP-RM session. */
+				dev->dp_manual_enabled = kms_gpu_dp_manual_is_latched(gpu_id);
 				kms_init_rm_display_session(dev);
 			} else {
 				/* The device is published without a display session, so a
@@ -5145,7 +5149,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		dev->has_physical_connectors = (count > 0);
 		mutex_lock(&nv_rs_dp_sink_lock);
 		WRITE_ONCE(dev->dp_dpy_mask, dp_mask);
-		dev->dp_unclassified_mask = supported_mask & ~classified_mask;
+		dev->dp_unclassified_mask = supported_mask & connected_mask & ~classified_mask;
 		mutex_unlock(&nv_rs_dp_sink_lock);
 		WRITE_ONCE(dev->edp_dpy_mask, edp_mask);
 		dev->hdmi_dpy_mask = hdmi_mask;
@@ -7240,7 +7244,7 @@ static bool kms_dp_uhbr_blocks_manual_dsc(struct nv_rs_kms_device *dev)
 
 /* Caller holds nv_rs_dp_sink_lock. True while a connector probe or hotplug observation
  * setup is in flight, a DP/eDP plug IRQ is still queued in hotplug_dpy_mask, or any
- * DP/eDP (or truncated unclassified) display has an unpublished observation. Non-DP
+ * DP/eDP (or connected unclassified) display has an unpublished observation. Non-DP
  * outputs (HDMI/DVI/VGA) cannot carry DP 2.1 UHBR and do not block the latch. */
 static bool kms_dp_sink_obs_pending_locked(const struct nv_rs_kms_device *dev)
 {
@@ -8189,18 +8193,27 @@ static bool kms_enable_dp_manual_mode_gsp(struct nv_rs_kms_device *dev)
 {
 	u32 subdev = 0U;
 	u32 st;
+#ifdef __KERNEL__
+	u64 gsp_gen;
+#endif
 
 	if (!dev || !dev->h_client)
 		return false;
 	if (dev->dp_manual_enabled)
 		return true;
+#ifdef __KERNEL__
+	/* Read before the control: a session that ends after it must not pass its latch to the next one. */
+	gsp_gen = nv_rs_modeset_gsp_session_gen(dev->gpu_id);
+#endif
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			    NV0073_CMD_DP_SET_MANUAL_DISPLAYPORT,
 			    &subdev, sizeof(subdev));
 	if (st == 0U) {
+#ifdef __KERNEL__
+		kms_gpu_dp_manual_set_latched(dev->gpu_id, gsp_gen);
+#endif
 		WRITE_ONCE(dev->dp_manual_enabled, true);
 #ifdef __KERNEL__
-		kms_gpu_dp_manual_set_latched(dev->gpu_id);
 		wake_up_all(&nv_rs_dp_obs_wq);
 #endif
 		return true;
@@ -10769,10 +10782,10 @@ static int kms_wait_dp_obs_ready(struct nv_rs_kms_device *dev, u32 dpy_id,
 		if (nonblock)
 			return -EBUSY;
 #ifdef __KERNEL__
-		wait_event_timeout(nv_rs_dp_obs_wq,
-				   !kms_dp_obs_pending_now(dev) ||
-				   READ_ONCE(dev->dp_manual_enabled),
-				   msecs_to_jiffies(KMS_DP_OBS_WAIT_MS));
+		(void)wait_event_timeout(nv_rs_dp_obs_wq,
+					 !kms_dp_obs_pending_now(dev) ||
+					 READ_ONCE(dev->dp_manual_enabled),
+					 msecs_to_jiffies(KMS_DP_OBS_WAIT_MS));
 #endif
 		if (kms_dp_obs_pending_now(dev) && !READ_ONCE(dev->dp_manual_enabled))
 			return -EBUSY;

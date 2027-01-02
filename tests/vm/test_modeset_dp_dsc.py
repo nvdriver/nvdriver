@@ -2847,7 +2847,7 @@ fn main() {{
         query = extract_function(source, "static int kms_query_connectors(")
         self.assertIn("dev->conn_probe_active++;", query)
         self.assertIn("dev->conn_probe_active--;", query)
-        self.assertIn("dev->dp_unclassified_mask = supported_mask & ~classified_mask;", query)
+        self.assertIn("dev->dp_unclassified_mask = supported_mask & connected_mask & ~classified_mask;", query)
         train = extract_function(source, "static bool kms_train_dp_link_locked(")
         self.assertIn("manual_ok = kms_latch_dp_manual_mode_uhbr_gated(dev);", train)
         self.assertNotIn("manual_ok = kms_enable_dp_manual_mode_gsp(dev);", train)
@@ -2867,9 +2867,16 @@ fn main() {{
         self.assertLess(first_unlock, wait_pos)
         self.assertIn("out_ops->wait_dp_obs_ready       = kms_awake_wait_dp_obs_ready;", source)
         self.assertIn("dev->dp_manual_enabled = kms_gpu_dp_manual_is_latched(gpu_id);", source)
-        self.assertIn("kms_gpu_dp_manual_set_latched(dev->gpu_id);", source)
-        self.assertIn("kms_gpu_dp_manual_clear_latched(gpu_id, true);", source)
-        self.assertIn("kms_gpu_dp_manual_clear_latched(gpu_id, false);", source)
+        enable = extract_function(source, "static bool kms_enable_dp_manual_mode_gsp(struct nv_rs_kms_device *dev)\n{")
+        gen_read = enable.index("gsp_gen = nv_rs_modeset_gsp_session_gen(dev->gpu_id);")
+        control = enable.index("NV0073_CMD_DP_SET_MANUAL_DISPLAYPORT")
+        record = enable.index("kms_gpu_dp_manual_set_latched(dev->gpu_id, gsp_gen);")
+        live = enable.index("WRITE_ONCE(dev->dp_manual_enabled, true);")
+        self.assertLess(gen_read, control)
+        self.assertLess(control, record)
+        self.assertLess(record, live)
+        resume = extract_function(source, "static void nv_rs_ms_cb_resume(")
+        self.assertIn("kms_gpu_dp_manual_resync(gpu_id);", resume)
         drm_source = DRM_SOURCE.read_text()
         drm_commit = extract_function(drm_source, "static int nv_rs_drm_atomic_commit(")
         wait_call = drm_commit.index("nv_rs_atomic_wait_dp_obs_ready(nv_dev, state, nonblock);")
@@ -3899,9 +3906,18 @@ int main(void) {{
     mock_supported_mask = 0U; /* a GPU without displays keeps its virtual connector */
     assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U && conns[0].connected);
     assert(!dev.has_physical_connectors);
+    dev.hw_channels_ready = true;
+
+    /* 3c. A display past max_conns is unclassified only while it is connected. */
+    mock_supported_mask = 0x6000U;
+    mock_connected_mask = 0x2000U;
+    assert(kms_query_connectors(&dev, conns, 1U, &count) == 0 && count == 1U);
+    assert(dev.dp_dpy_mask == 0x2000U && dev.dp_unclassified_mask == 0U);
+    mock_connected_mask = 0x6000U;
+    assert(kms_query_connectors(&dev, conns, 1U, &count) == 0 && count == 1U);
+    assert(dev.dp_dpy_mask == 0x2000U && dev.dp_unclassified_mask == 0x4000U);
     mock_supported_mask = 0x2000U;
     mock_connected_mask = 0U;
-    dev.hw_channels_ready = true;
 
     /* 4. Minor C3Z5C + C4INL (reversed completion attempt with deterministic contention proof):
      * Thread A holds conn_probe_lock and pauses inside GET_CONNECT_STATE (disconnected=0x0000);
@@ -3995,7 +4011,7 @@ int main(void) {{
         ).removesuffix("static bool kms_dev_removing_locked(")
         dp_manual_state = extract_block(
             source,
-            "static u32 nv_rs_dp_manual_latched_gpus[NV_RS_KMS_MAX_GPUS];",
+            "static struct nv_rs_kms_dp_manual_latch {",
             "static u32 nv_rs_kms_removing_gpus[NV_RS_KMS_MAX_GPUS];",
         ).removesuffix("static u32 nv_rs_kms_removing_gpus[NV_RS_KMS_MAX_GPUS];")
         harness = f"""
@@ -4161,6 +4177,9 @@ static atomic_uint_fast64_t nv_rs_retire_seq_gen = 0;
 static int virtual_heads = 2;
 #define NV_RS_KMS_MAX_GPUS 32U
 #define lockdep_assert_held(l) ((void)(l))
+static u64 mock_gsp_gen = 1U;
+static bool mock_open_boots_gsp;
+static u64 nv_rs_modeset_gsp_session_gen(u32 g) {{ (void)g; return mock_gsp_gen; }}
 {dp_manual_state}
 {removal_state}
 
@@ -4191,7 +4210,12 @@ static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{
     }}
     return 0;
 }}
-static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return rm_open_fails ? -EAGAIN : 0; }}
+static int nv_rs_modeset_open_gpu(u32 g, void *p) {{
+    (void)g; (void)p;
+    if (mock_open_boots_gsp)
+        ++mock_gsp_gen;
+    return rm_open_fails ? -EAGAIN : 0;
+}}
 static bool probe_channels;
 static u32 fail_head, irq_calls, gpu_closes, client_frees, dma_frees;
 static u32 detached_windows, freed_windows, core_frees;
@@ -4727,25 +4751,40 @@ int main(void) {{
         kms_close_device(live30);
 
         /* Manual-DP latch persists across KMS device close/reopen on the same GPU
-         * until GPU reset/resume/remove clears it. */
+         * for as long as the GSP-RM session that accepted it runs. */
         {{
             struct nv_rs_kms_device *dp_dev1 = NULL, *dp_dev2 = NULL, *dp_dev3 = NULL;
 
             assert(kms_open_device(40U, &dp_dev1) == 0 && dp_dev1 != NULL);
             assert(!dp_dev1->dp_manual_enabled);
-            kms_gpu_dp_manual_set_latched(40U);
+            kms_gpu_dp_manual_set_latched(40U, mock_gsp_gen);
             dp_dev1->dp_manual_enabled = true;
             kms_close_device(dp_dev1);
 
             assert(kms_open_device(40U, &dp_dev2) == 0 && dp_dev2 != NULL);
             assert(dp_dev2->dp_manual_enabled);
-            kms_gpu_dp_manual_clear_latched(40U, true);
-            assert(!dp_dev2->dp_manual_enabled);
+            /* A resume that kept the session keeps the mode; one that booted GSP anew ends it. */
+            kms_gpu_dp_manual_resync(40U);
+            assert(dp_dev2->dp_manual_enabled && kms_gpu_dp_manual_is_latched(40U));
+            ++mock_gsp_gen;
+            kms_gpu_dp_manual_resync(40U);
+            assert(!dp_dev2->dp_manual_enabled && !kms_gpu_dp_manual_is_latched(40U));
+            /* The new session's own latch replaces the stale entry. */
+            kms_gpu_dp_manual_set_latched(40U, mock_gsp_gen);
+            assert(kms_gpu_dp_manual_is_latched(40U) && nv_rs_dp_manual_latch_count == 1U);
             kms_close_device(dp_dev2);
 
+            /* The RM open itself boots a new session, without any resume callback. */
+            mock_open_boots_gsp = true;
             assert(kms_open_device(40U, &dp_dev3) == 0 && dp_dev3 != NULL);
+            mock_open_boots_gsp = false;
             assert(!dp_dev3->dp_manual_enabled);
             kms_close_device(dp_dev3);
+
+            /* No session: nothing is latched, and none is recorded. */
+            mock_gsp_gen = 0U;
+            kms_gpu_dp_manual_set_latched(41U, mock_gsp_gen);
+            assert(!kms_gpu_dp_manual_is_latched(40U) && nv_rs_dp_manual_latch_count == 1U);
         }}
     }}
     return 0;
@@ -6015,12 +6054,12 @@ static int nv_rs_dp_obs_wq;
 typedef void (*mock_wait_cb_t)(void);
 static mock_wait_cb_t mock_wait_cb = NULL;
 static u32 mock_wait_calls = 0U;
-#define wait_event_timeout(wq, cond, timeout) do {{ \\
+#define wait_event_timeout(wq, cond, timeout) ({{ \\
     (void)(wq); (void)(timeout); \\
     mock_wait_calls++; \\
     if (mock_wait_cb) mock_wait_cb(); \\
-    (void)(cond); \\
-}} while (0)
+    (cond) ? 1L : 0L; \\
+}})
 #define DRM_FORMAT_XRGB8888 0x34325258U
 #define DRM_FORMAT_XRGB2101010 0x30335258U
 struct nv_rs_kms_device;

@@ -1339,6 +1339,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     bool nv_rs_modeset_gpu_quarantined(u32 gpu_id) { (void)gpu_id; return false; }
     bool nv_rs_modeset_dma_gpu_session_stop_confirmed(u32 gpu_id, u64 sid) { (void)gpu_id; (void)sid; return true; }
     u64 nv_rs_modeset_dma_gpu_current_session(u32 gpu_id) { (void)gpu_id; return 1; }
+    u64 nv_rs_modeset_gsp_session_gen(u32 gpu_id) { (void)gpu_id; return 1; }
     bool nv_rs_modeset_save_disp_instmem(u32 gpu_id, u32 cfg, u32 addr) {
         (void)gpu_id; (void)cfg; (void)addr; return true;
     }

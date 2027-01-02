@@ -3789,8 +3789,9 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   `kms_dp_commit_pending_obs_busy()` (using the lowest reported link rate among eligible SORs) returns `-EBUSY` before
   `kms_hw_quiesce_heads_for_enable()`, the latch rechecks under `dp_manual_latch_lock`, and a mode that fits nominal
   uncompressed SST falls back to RM-managed SST when the latch refuses. Once latched, manual DP mode persists per GPU
-  across KMS device close/reopen until GPU reset/resume/remove, so a DP 2.1 UHBR monitor hot-plugged afterward cannot
-  use RM-managed UHBR until reset.
+  across KMS device close/reopen for as long as the GSP-RM session that accepted it runs
+  (`nv_rs_modeset_gsp_session_gen()`): a GSP restart (reset, suspend, removal) ends it, a resume without one does not.
+  A DP 2.1 UHBR monitor hot-plugged in that time cannot use RM-managed UHBR.
 - **Why:** enables high-refresh DP 1.4a DSC displays (such as 3440x1440@240Hz) on Blackwell/Ada UHBR-capable GPUs
   when only DP 1.4a monitors are attached, without breaking UHBR on mixed setups by default.
 - **Stock's likely reason:** stock implements full manual DP 2.1 128b/132b stream programming in DPLib.
