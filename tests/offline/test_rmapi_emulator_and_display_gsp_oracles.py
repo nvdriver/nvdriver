@@ -18,6 +18,13 @@ def _load_module(relpath: str, name: str):
     return mod
 
 
+def _tools_on_path(case):
+    if str(ROOT / "tools") not in sys.path:
+        path = mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path])
+        path.start()
+        case.addCleanup(path.stop)
+
+
 class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
     def test_rmapi_initializer_failure_does_not_publish_partial_state(self):
         if not os.environ.get("NV_KERNEL_O_BINARY"):
@@ -26,6 +33,7 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
             import unicorn  # noqa: F401
         except ImportError:
             self.skipTest("Unicorn unavailable")
+        _tools_on_path(self)
         import check_rmapi_binary as production
         state = (production.E, production.HOOKS, production.SERVER, production.SYSTEM_SLOT)
         attempts = {"hook": 0}
@@ -110,8 +118,7 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
 
     def test_matches_digest_rejects_large_unverified_object_with_bounded_memory(self):
         import tracemalloc
-        if str(ROOT / "tools") not in sys.path:
-            sys.path.insert(0, str(ROOT / "tools"))
+        _tools_on_path(self)
         emu_mod = _load_module("tools/rmapi_binary_emulator.py", "rmapi_bounded_digest")
         with tempfile.TemporaryDirectory() as directory:
             candidate = Path(directory) / "oversized.o"
