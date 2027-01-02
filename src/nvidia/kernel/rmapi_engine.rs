@@ -1177,13 +1177,7 @@ impl LiveIrqContext {
                 }
             }
         }
-        if outcome.fecs_host_status != 0 {
-            // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
-            unsafe {
-                nv_rs_bringup_note(pci, NOTE_FECS_HOST_INTR, outcome.fecs_host_status);
-                nv_rs_bringup_note(pci, NOTE_FECS_HOST_INTR, outcome.fecs_mailbox6);
-            }
-        }
+        note_fecs_host_intr(pci, outcome.fecs_host_status, outcome.fecs_mailbox6);
         note_pgraph_unread(pci, outcome.pgraph_unread);
         if succeeded {
             let need_remask = {
@@ -1304,6 +1298,18 @@ fn note_pgraph_unread(pci: *mut c_void, register: u32) {
     if register != 0 {
         // SAFETY: the caller has just read this register with `pci`, a live handle.
         unsafe { nv_rs_bringup_note(pci, NOTE_PGRAPH_UNREAD, register) };
+    }
+}
+
+/// Notes a FECS host interrupt that the service cleared (`status` is its bits, `mailbox6` the
+/// ucode's error code). Shared by the IRQ thread and the probe paths, which clear it too.
+fn note_fecs_host_intr(pci: *mut c_void, status: u32, mailbox6: u32) {
+    if status != 0 {
+        // SAFETY: the caller's `pci` is a live handle (the IRQ context or the engine pins it).
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_FECS_HOST_INTR, status);
+            nv_rs_bringup_note(pci, NOTE_FECS_HOST_INTR, mailbox6);
+        }
     }
 }
 
@@ -4115,6 +4121,7 @@ impl LiveEngine {
         {
             let _ = self.write32(PFB_NISO_INTR_EN_CLEAR, GV100_HUB_NON_REPLAYABLE_INTR_MASK);
         }
+        note_fecs_host_intr(self.pci, outcome.fecs_host_status, outcome.fecs_mailbox6);
         (servicer, drained)
     }
 
