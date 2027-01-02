@@ -3450,6 +3450,22 @@ impl GpuNiceTable {
         n
     }
 
+    /// True when any active TSG has a pending sync, preempt backoff tick, or free-pending check.
+    /// Channel retries queue a TSG sync. A direct mode write can differ from policy without
+    /// queuing one. Used by the periodic poller
+    /// to bypass `nv_rs_rmapi_lock` when steady-state PID metadata and policy are unchanged.
+    pub fn has_pending_work(&self) -> bool {
+        let mut i = 0usize;
+        while i < MAX_TRACKED_TSGS {
+            let t = &self.tsgs[i];
+            if t.active && (t.needs_sync || t.preempt_backoff > 0 || t.free_pending) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     /// Returns the `index`-th active `PidSummary` (0-based among non-empty slots).
     pub fn pid_summary(&self, index: usize) -> Option<PidSummary> {
         let mut seen = 0usize;
@@ -7071,5 +7087,191 @@ mod tests {
                 .any(|t| t.active && t.handle == 0x11 && !t.interleave_fallback),
             "AppliedUnweightedFallback on initial alloc must not confirm interleave_fallback"
         );
+    }
+
+    #[test]
+    fn has_pending_work_tracks_tsg_sync_backoff_free_pending_and_channel_preempt() {
+        let mut tbl = GpuNiceTable::new();
+        assert!(!tbl.has_pending_work());
+
+        let pol = tbl
+            .register_tsg(
+                400_001,
+                400_001,
+                1000,
+                b"game-vk",
+                false,
+                0,
+                0,
+                0xc1d0_4001,
+                0x10,
+                0x20,
+                1,
+            )
+            .unwrap();
+        assert!(tbl.has_pending_work(), "fresh TSG needs initial sync");
+
+        tbl.set_tsg_channel_preempt_supported(0xc1d0_4001, 0x10, false);
+        tbl.confirm_tsg_applied(0xc1d0_4001, 0x10, pol);
+        assert!(
+            !tbl.has_pending_work(),
+            "synced TSG with no backoff or pending channel preempt must be idle"
+        );
+
+        // Renice marks TSG pending again.
+        assert_eq!(
+            tbl.update_linux_nice(400_001, 400_001, 10, Some(b"game-vk")),
+            1
+        );
+        assert!(tbl.has_pending_work());
+        let act = tbl.pop_next_sync().expect("sync action");
+        tbl.finish_tsg_sync_result(
+            &act,
+            SchedSyncOutcome::Applied,
+            PreemptSyncOutcome::AmbiguousTimeout,
+            true,
+        );
+        // Even though scheduling applied, ambiguous preempt armed `preempt_backoff > 0`.
+        assert!(
+            tbl.has_pending_work(),
+            "preempt_backoff > 0 must keep poller active until backoff drains"
+        );
+        for _ in 0..PREEMPT_AMBIGUOUS_BACKOFF {
+            tbl.tick_preempt_backoffs();
+        }
+        if let Some(retry) = tbl.pop_next_sync() {
+            tbl.finish_tsg_sync_result(
+                &retry,
+                SchedSyncOutcome::Applied,
+                PreemptSyncOutcome::Applied,
+                true,
+            );
+        }
+        assert!(!tbl.has_pending_work());
+
+        // Pending client-free verification keeps poller active until cleared and synced.
+        tbl.mark_client_free_pending(0xc1d0_4001);
+        tbl.tsgs.iter_mut().find(|t| t.active).unwrap().needs_sync = false;
+        assert!(tbl.has_pending_work());
+        tbl.clear_tsg_free_pending(0xc1d0_4001, 0x10);
+        let free_act = tbl.pop_next_sync();
+        if let Some(a) = free_act {
+            tbl.finish_tsg_sync_result(
+                &a,
+                SchedSyncOutcome::Applied,
+                PreemptSyncOutcome::Applied,
+                true,
+            );
+        }
+        assert!(!tbl.has_pending_work());
+
+        // Channel preemption-mode sync also reports pending work until confirmed, and
+        // unknown channel preempt outcomes keep pending work active.
+        tbl.set_tsg_channel_preempt_supported(0xc1d0_4001, 0x10, true);
+        assert!(tbl.attach_channel(0xc1d0_4001, 0x10, 0x100, true).is_some());
+        assert!(tbl.has_pending_work());
+        let ch_act = tbl.pop_next_sync().expect("channel preempt sync action");
+        assert_eq!(ch_act.policy.gfx_preempt_mode, GfxPreemptMode::Gfxp);
+        assert_eq!(ch_act.policy.compute_preempt_mode, ComputePreemptMode::Cilp);
+        tbl.record_channel_preempt_result(
+            0,
+            0xc1d0_4001,
+            0x100,
+            Some(ChannelModeWriteResult::Applied(
+                ch_act.policy.gfx_preempt_mode,
+            )),
+            Some(ChannelModeWriteResult::Applied(
+                ch_act.policy.compute_preempt_mode,
+            )),
+        );
+        tbl.finish_tsg_sync_result(
+            &ch_act,
+            SchedSyncOutcome::Applied,
+            PreemptSyncOutcome::Applied,
+            true,
+        );
+        assert!(!tbl.has_pending_work());
+
+        // A successful direct 0x2080_1210 write can override graphics mode
+        // while the PID sample and the group's applied policy stay unchanged.
+        let (gfx, compute) = direct_ctxsw_preempt_observation(2, 0, 0);
+        tbl.observe_channel_preempt_ioctl(0, 0xc1d0_4001, 0x100, gfx, compute);
+        assert!(needs_gfx_preempt_write(
+            tbl.channel_preempt_state(0xc1d0_4001, 0x100)
+                .unwrap()
+                .applied_gfx,
+            ch_act.policy.gfx_preempt_mode,
+        ));
+        assert_eq!(
+            tbl.update_linux_nice(400_001, 400_001, 10, Some(b"game-vk")),
+            0
+        );
+        assert!(tbl.pop_next_sync().is_none());
+        assert!(!tbl.has_pending_work());
+
+        tbl.record_channel_preempt_result(
+            0,
+            0xc1d0_4001,
+            0x100,
+            Some(ChannelModeWriteResult::Unknown),
+            None,
+        );
+        assert!(tbl.has_pending_work());
+        assert!(tbl.pop_next_sync().unwrap().channel_preempt_now);
+
+        tbl.set_tsg_channel_preempt_supported(0xc1d0_4001, 0x10, false);
+        assert!(
+            tbl.channel_preempt_state(0xc1d0_4001, 0x100)
+                .unwrap()
+                .gfx_unknown
+        );
+        assert!(!tbl.has_pending_work());
+    }
+
+    #[test]
+    fn lockless_poller_snapshot_exports_and_fast_path_wiring() {
+        let rmapi_c = include_str!("../../../kernel-open/nvidia/rmapi_node.c");
+        let rmapi_h = include_str!("../../../kernel-open/nvidia/rmapi_node.h");
+        let rmapi_rs = include_str!("../kernel/rmapi_node.rs");
+        let makefile = include_str!("../Makefile");
+        let guest_sh = include_str!("../../../tools/vm/build_guest_test.sh");
+
+        assert!(rmapi_rs.contains("fn nv_rs_gpu_nice_has_pending_work("));
+        assert!(rmapi_c.contains("extern bool nv_rs_gpu_nice_has_pending_work(void *node);"));
+        assert!(rmapi_h.contains("void nv_rs_gpu_nice_invalidate_snapshot(void);"));
+        assert!(rmapi_c.contains("void nv_rs_gpu_nice_invalidate_snapshot(void)"));
+        assert!(rmapi_rs.contains("nv_rs_gpu_nice_invalidate_snapshot();"));
+        assert!(makefile.contains(" gpu_nice_has_pending_work rusd_refresh gpu_nice_list_pids "));
+        assert!(guest_sh.contains(
+            " -u nv_rs_gpu_nice_has_pending_work -u nv_rs_gpu_nice_list_pids -u nv_rs_gpu_nice_query_pid "
+        ));
+
+        // Verify steady-state fast-path samples PIDs outside `nv_rs_rmapi_lock`, rechecks
+        // generation + policy after sampling, and returns without locking when unchanged.
+        let work_start = rmapi_c
+            .find("static void nv_rs_gpu_nice_work_fn(struct work_struct *work)\n{")
+            .expect("nv_rs_gpu_nice_work_fn");
+        let work_body = &rmapi_c[work_start..];
+        let work_end = work_body
+            .find("\n}\n")
+            .expect("end of nv_rs_gpu_nice_work_fn");
+        let work_fn = &work_body[..work_end];
+        let snap_pos = work_fn
+            .find("spin_lock_irqsave(&nv_rs_gpu_nice_snap_lock")
+            .expect("snap lock acquire");
+        let sample_pos = work_fn
+            .find("nv_rs_gpu_nice_sample_pid(")
+            .expect("unlocked RCU PID sampling");
+        let recheck_pos = work_fn
+            .find("atomic64_read(&nv_rs_gpu_nice_gen) == live_gen")
+            .expect("post-sample gen recheck");
+        let fast_ret_pos = work_fn
+            .find("nv_rs_gpu_nice_schedule_if_active(true);\n            return;")
+            .expect("lockless fast-path return");
+        let lock_pos = work_fn
+            .find("nv_rs_rmapi_lock_acquire();")
+            .expect("slow-path rmapi lock");
+        assert!(snap_pos < sample_pos && sample_pos < recheck_pos);
+        assert!(recheck_pos < fast_ret_pos && fast_ret_pos < lock_pos);
     }
 }

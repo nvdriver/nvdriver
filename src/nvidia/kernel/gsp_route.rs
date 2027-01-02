@@ -2733,7 +2733,10 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
     }
     clear_nonstall_actions(|a| a.gpu == gpu);
     match gpu_nice {
-        Some(tbl) => tbl.clear_gpu_scheduling(gpu),
+        Some(tbl) => {
+            tbl.clear_gpu_scheduling(gpu);
+            crate::rmapi_node::invalidate_gpu_nice_snapshot();
+        }
         None => unsafe {
             crate::rmapi_node::on_gsp_gpu_teardown(gpu, !crate::gsp_bringup::dma_quarantined(gpu));
         },
@@ -5910,6 +5913,8 @@ pub(crate) fn pre_for_file(
             if is_ga10x_ambiguous_staged(reply) {
                 node.gpu_nice
                     .invalidate_tsg_timeslice_by_obj(client, object, Some(written_us));
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::rmapi_node::invalidate_gpu_nice_snapshot();
             }
             let st = direct_sched_status(reply)?;
             if st == 0 {
@@ -5973,7 +5978,12 @@ pub(crate) fn pre_for_file(
                 wr(top, 28, 0);
             } else {
                 if is_ga10x_ambiguous_staged(r) {
-                    node.gpu_nice.invalidate_tsg_by_obj(client, object, eff_lvl);
+                    crate::rmapi_node::invalidate_interleave_snapshot(
+                        &mut node.gpu_nice,
+                        client,
+                        object,
+                        eff_lvl,
+                    );
                 }
                 wr(top, 28, interleave_staged_error_status(table_nice, r));
             }

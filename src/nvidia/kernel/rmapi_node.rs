@@ -112,6 +112,8 @@ unsafe extern "C" {
     );
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_set_gcx_support(gpu_id: u32, gc6: bool, gcoff: bool);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gpu_nice_invalidate_snapshot();
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
     #[cfg(not(nv_rs_edu_guest))]
@@ -216,6 +218,10 @@ unsafe extern "C" {
     fn nv_rs_current_start_time() -> u64;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_current_nice() -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gpu_nice_current_only() -> bool;
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn nv_rs_test_gpu_nice_current_only(enabled: bool);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_current_uid() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -328,6 +334,10 @@ unsafe extern "C" {
     );
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn nv_rs_test_rom_acpi_reset();
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn nv_rs_test_gpu_nice_snapshot_invalidations() -> u32;
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn nv_rs_test_gpu_nice_snapshot_invalidations_reset();
 }
 
 pub(crate) struct VersionLockGuard {
@@ -4012,14 +4022,25 @@ pub(crate) unsafe fn on_gsp_direct_interleave_unknown(
     attempted_level: u32,
 ) {
     let attempted = nv_rs_core::gpu_nice::InterleaveLevel::from_u32(attempted_level);
+    // SAFETY: The caller holds nv_rs_rmapi_lock and guarantees exclusive Node access
+    // through RMAPI_NODE_PTR with no outstanding Node borrow.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr)
-                .gpu_nice
-                .invalidate_tsg_by_obj(client, handle, attempted);
+            invalidate_interleave_snapshot(&mut (*ptr).gpu_nice, client, handle, attempted);
         }
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn invalidate_interleave_snapshot(
+    table: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    client: u32,
+    handle: u32,
+    attempted: Option<nv_rs_core::gpu_nice::InterleaveLevel>,
+) {
+    table.invalidate_tsg_by_obj(client, handle, attempted);
+    invalidate_gpu_nice_snapshot();
 }
 
 /// Reconciles tracked TSG policy after a successful direct `SET_TIMESLICE` GSP RPC.
@@ -4251,6 +4272,13 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn invalidate_gpu_nice_snapshot() {
+    // SAFETY: `nv_rs_gpu_nice_invalidate_snapshot` performs a single lock-free atomic
+    // generation increment on `nv_rs_gpu_nice_gen` in `rmapi_node.c`.
+    unsafe { nv_rs_gpu_nice_invalidate_snapshot() };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32, dma_quiesced: bool) {
     // SAFETY: the caller holds the node lock throughout GPU and retained client teardown.
     unsafe {
@@ -4272,6 +4300,7 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32, dma_quiesced: bool) {
             if dma_quiesced {
                 reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
             }
+            nv_rs_gpu_nice_invalidate_snapshot();
         }
     }
 }
@@ -23389,6 +23418,58 @@ pub(crate) unsafe fn finish_mapped(moved: &nv_rs_core::rmapi::gpu::MappedMove) {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn refresh_gpu_nice_control(escape: u32, top: &[u8]) -> bool {
+    let refresh = escape == nv_rs_core::rmapi::escape::RM_CONTROL
+        // SAFETY: This build capability query takes no arguments and reads no task state.
+        && (unsafe { nv_rs_gpu_nice_current_only() }
+            || (top.len() >= 12
+                && matches!(
+                    nv_rs_core::le::idx::u32(top, 8),
+                    0xa06c_0101
+                        | nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE
+                        | 0xa06f_0103
+                        | 0xa06c_0107
+                        | 0xa06f_0109
+                )));
+    if refresh {
+        // The caller's nice can revert to the cached value before the next tick.
+        invalidate_gpu_nice_snapshot();
+    }
+    refresh
+}
+
+/// Samples the caller on `RM_ALLOC` and scheduling controls, or every `RM_CONTROL`
+/// when the poller can only sample its own task (stock divergence SD-3392).
+#[cfg(not(nv_rs_edu_guest))]
+fn refresh_caller_gpu_nice(
+    table: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    escape: u32,
+    top: &[u8],
+) -> bool {
+    // SAFETY: The current task getters read caller metadata and comm has 16 writable bytes.
+    unsafe {
+        if escape == 0x2b || refresh_gpu_nice_control(escape, top) {
+            let pid = nv_rs_current_tgid();
+            let start_time = nv_rs_current_start_time();
+            let uid = nv_rs_current_uid();
+            let nice = nv_rs_current_nice();
+            let has_desktop_cap = nv_rs_current_has_desktop_cap();
+            let mut comm = [0u8; 16];
+            nv_rs_current_comm(comm.as_mut_ptr(), comm.len());
+            return table.update_linux_nice_with_sample(
+                pid,
+                start_time,
+                Some(uid),
+                nice,
+                Some(&comm),
+                Some(has_desktop_cap),
+            ) > 0;
+        }
+    }
+    false
+}
+
 /// [`nv_rs_rmapi_execute`] once.
 #[allow(clippy::too_many_arguments)]
 unsafe fn execute(
@@ -23463,27 +23544,8 @@ unsafe fn execute(
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            // Lazily sync current process Linux nice on RM ioctls so renice takes effect immediately
-            // even before the periodic 250ms scanner runs.
-            if matches!(escape, 0x2a | 0x2b) {
-                let pid = nv_rs_current_tgid();
-                let start_time = nv_rs_current_start_time();
-                let uid = nv_rs_current_uid();
-                let nice = nv_rs_current_nice();
-                let has_desktop_cap = nv_rs_current_has_desktop_cap();
-                let mut comm = [0u8; 16];
-                nv_rs_current_comm(comm.as_mut_ptr(), comm.len());
-                if (&mut *node).gpu_nice.update_linux_nice_with_sample(
-                    pid,
-                    start_time,
-                    Some(uid),
-                    nice,
-                    Some(&comm),
-                    Some(has_desktop_cap),
-                ) > 0
-                {
-                    drain_gpu_nice_sync(node);
-                }
+            if refresh_caller_gpu_nice(&mut (*node).gpu_nice, escape, top) {
+                drain_gpu_nice_sync(node);
             }
         }
         if escape == nv_rs_core::rmapi::escape::RM_CONTROL && control_node && top.len() == 0x20 {
@@ -25458,6 +25520,23 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_has_tracked(node: *mut Node) -> bool {
         }
         let tbl = &(&*node).gpu_nice;
         tbl.active_tsg_count() > 0 || tbl.active_pid_count() > 0
+    }
+}
+
+/// Returns `true` when any active TSG has pending scheduling/preempt work, free-pending
+/// verification, or backoff ticks, or any active channel has pending preemption-mode
+/// synchronization.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_has_pending_work(node: *mut Node) -> bool {
+    // SAFETY: caller guarantees `node` is initialized and `nv_rs_rmapi_lock` is held.
+    unsafe {
+        if !valid(node) {
+            return false;
+        }
+        (&*node).gpu_nice.has_pending_work()
     }
 }
 
@@ -29293,6 +29372,112 @@ mod live_ecc_tests {
         );
         // SAFETY: serialized under `_pool` in host unit test.
         unsafe { release_live_ecc_slot(reprobe_gpu) };
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn on_gsp_gpu_teardown_invalidates_gpu_nice_snapshot() {
+    let _pool = lock_test_engine_pool();
+    let node = test_rmapi_node();
+    let gpu_id = add_test_gpu(node.node, 0x79, 0x2204, 0x1720_00a1);
+    // SAFETY: serialized under `_pool`; `node.node` stays alive until `node` drops.
+    let prev_ptr = unsafe {
+        let prev = RMAPI_NODE_PTR;
+        RMAPI_NODE_PTR = node.node;
+        nv_rs_test_gpu_nice_snapshot_invalidations_reset();
+        prev
+    };
+    struct RestoreNodePtr(*mut Node);
+    impl Drop for RestoreNodePtr {
+        fn drop(&mut self) {
+            // SAFETY: restores global test pointer even on panic.
+            unsafe { RMAPI_NODE_PTR = self.0 };
+        }
+    }
+    let _restore = RestoreNodePtr(prev_ptr);
+
+    // SAFETY: `node.node` is initialized and owned exclusively under `_pool`.
+    unsafe {
+        let tbl = &mut (*node.node).gpu_nice;
+        let pol = tbl
+            .register_tsg(
+                4242,
+                9001,
+                1000,
+                b"game-vk",
+                false,
+                0,
+                gpu_id,
+                0xc1d0_0001,
+                0x100,
+                0x200,
+                1,
+            )
+            .unwrap();
+        assert!(nv_rs_gpu_nice_has_tracked(node.node));
+        assert_eq!(nv_rs_test_gpu_nice_snapshot_invalidations(), 0);
+
+        let mut top = [0u8; 32];
+        let control = nv_rs_core::rmapi::escape::RM_CONTROL;
+        assert!(!refresh_gpu_nice_control(control, &top[..11]));
+        assert!(!refresh_gpu_nice_control(control, &top));
+        for cmd in [0xa06c_0101, 0xa06f_0103, 0xa06c_0107, 0xa06f_0109] {
+            nv_rs_core::le::idx::put_u32(&mut top, 8, cmd);
+            assert!(refresh_gpu_nice_control(control, &top));
+        }
+        assert_eq!(nv_rs_test_gpu_nice_snapshot_invalidations(), 4);
+        let tbl = &mut (*node.node).gpu_nice;
+        tbl.confirm_tsg_applied(0xc1d0_0001, 0x100, pol);
+        assert!(!tbl.has_pending_work());
+        invalidate_interleave_snapshot(tbl, 0xc1d0_0001, 0x100, None);
+        assert!(tbl.has_pending_work());
+        assert_eq!(nv_rs_test_gpu_nice_snapshot_invalidations(), 5);
+        // With current-only lookup, an ordinary control must pick up renice inline.
+        let ordinary = [0u8; 32];
+        nv_rs_test_set_current_task(true, 4242, 9001, 1000, 5, false);
+        assert!(!refresh_caller_gpu_nice(tbl, control, &ordinary));
+        nv_rs_test_gpu_nice_current_only(true);
+        let changed = refresh_caller_gpu_nice(tbl, control, &ordinary);
+        nv_rs_test_gpu_nice_current_only(false);
+        nv_rs_test_set_current_task(false, 0, 0, 0, 0, false);
+        assert!(changed);
+        assert_eq!(tbl.query_pid_access(4242, 9001).unwrap().2, 5);
+        assert_ne!(tbl.pop_next_sync().unwrap().policy.timeslice_us, pol.timeslice_us);
+        assert_eq!(nv_rs_test_gpu_nice_snapshot_invalidations(), 6);
+
+        // Simulate a renice immediately before a successful direct timeslice write.
+        tbl.confirm_tsg_applied(0xc1d0_0001, 0x100, pol);
+        nv_rs_core::le::idx::put_u32(
+            &mut top,
+            8,
+            nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+        );
+        nv_rs_test_set_current_task(true, 4242, 9001, 1000, 10, false);
+        let changed = refresh_caller_gpu_nice(tbl, control, &top);
+        nv_rs_test_set_current_task(false, 0, 0, 0, 0, false);
+        assert!(changed);
+        assert_eq!(tbl.query_pid_access(4242, 9001).unwrap().2, 10);
+        let target = tbl.pop_next_sync().unwrap().policy;
+        assert_ne!(target.timeslice_us, pol.timeslice_us);
+        tbl.confirm_tsg_applied(0xc1d0_0001, 0x100, target);
+        on_gsp_direct_timeslice_write(0xc1d0_0001, 0x100, pol.timeslice_us);
+        let restored = (*node.node).gpu_nice.pop_next_sync().unwrap();
+        assert_eq!(restored.policy.timeslice_us, target.timeslice_us);
+        assert_eq!(nv_rs_test_gpu_nice_snapshot_invalidations(), 7);
+        nv_rs_test_gpu_nice_snapshot_invalidations_reset();
+
+        on_gsp_gpu_teardown(gpu_id, true);
+
+        assert!(
+            !nv_rs_gpu_nice_has_tracked(node.node),
+            "temporary GSP teardown must clear the PID's last tracked TSG"
+        );
+        assert_eq!(
+            nv_rs_test_gpu_nice_snapshot_invalidations(),
+            1,
+            "on_gsp_gpu_teardown must invalidate the C gpu_nice polling snapshot"
+        );
     }
 }
 

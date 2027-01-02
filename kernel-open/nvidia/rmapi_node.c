@@ -350,6 +350,7 @@ extern void nv_rs_gpu_nice_refresh_fallbacks(void *node);
 extern int nv_rs_gpu_nice_get_row(void *node, u32 index, struct nv_rs_gpu_nice_row *out);
 extern u32 nv_rs_gpu_nice_active_count(void *node);
 extern bool nv_rs_gpu_nice_has_tracked(void *node);
+extern bool nv_rs_gpu_nice_has_pending_work(void *node);
 extern u32 nv_rs_gpu_nice_list_pids(void *node, u32 *out_pids, u32 cap);
 extern int nv_rs_gpu_nice_query_pid(void *node, u32 pid, u64 live_start_time, u32 *uid_out,
                                     s32 *eff_nice_out, s32 *linux_nice_out, u8 *has_override_out);
@@ -735,23 +736,90 @@ static void nv_rs_channel_sample_work_fn(struct work_struct *work)
 
 static int gpu_nice_auto = 1;
 static int gpu_desktop_boost = 1;
+/* Last policy values pushed into Rust under `nv_rs_rmapi_lock` (-1 = unapplied). */
+static int nv_rs_gpu_nice_applied_auto = -1;
+static int nv_rs_gpu_nice_applied_boost = -1;
+
+/* Leaf snapshot of tracked PID metadata + generation counter so `nv_rs_gpu_nice_work_fn`
+ * can poll `nv_rs_pid_info` every 250 ms OUTSIDE `nv_rs_rmapi_lock` and skip acquiring
+ * the global RM mutex completely when no tracked PID, TSG, or policy changed
+ * (stock divergence SD-3392).
+ * Strict lock order: `nv_rs_rmapi_lock` -> `nv_rs_gpu_nice_snap_lock` (leaf; zero inner locks). */
+struct nv_rs_gpu_nice_pid_sample {
+    u32 pid;
+    u64 start_time;
+    u32 uid;
+    s32 lnice;
+    bool alive;
+    bool trusted_cap;
+    u8 comm[16];
+};
+static DEFINE_SPINLOCK(nv_rs_gpu_nice_snap_lock);
+static atomic64_t nv_rs_gpu_nice_gen = ATOMIC64_INIT(1);
+static struct nv_rs_gpu_nice_pid_sample nv_rs_gpu_nice_snap[64];
+static u32 nv_rs_gpu_nice_snap_count;
+static s64 nv_rs_gpu_nice_snap_gen;
+static bool nv_rs_gpu_nice_snap_has_pending;
+static int nv_rs_gpu_nice_snap_auto = -1;
+static int nv_rs_gpu_nice_snap_boost = -1;
+/* Serialized scratch buffers (0 kernel stack): `work_prev` is owned solely by the single
+ * delayed work `nv_rs_gpu_nice_work_fn`; `sync_buf` is owned solely under `nv_rs_rmapi_lock`. */
+static struct nv_rs_gpu_nice_pid_sample nv_rs_gpu_nice_work_prev[64];
+static struct nv_rs_gpu_nice_pid_sample nv_rs_gpu_nice_sync_buf[64];
+
+static inline void nv_rs_gpu_nice_bump_gen(void)
+{
+    /* Full-barrier increment paired with `atomic64_read` in `nv_rs_gpu_nice_work_fn`
+     * so any TSG/PID/policy mutation invalidates the lockless polling snapshot. */
+    (void)atomic64_inc_return(&nv_rs_gpu_nice_gen);
+}
+
+void nv_rs_gpu_nice_invalidate_snapshot(void)
+{
+    nv_rs_gpu_nice_bump_gen();
+}
+
+static void nv_rs_gpu_nice_snap_reset(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_gpu_nice_snap_lock, flags);
+    nv_rs_gpu_nice_snap_count = 0;
+    nv_rs_gpu_nice_snap_gen = 0;
+    nv_rs_gpu_nice_snap_has_pending = false;
+    nv_rs_gpu_nice_snap_auto = -1;
+    nv_rs_gpu_nice_snap_boost = -1;
+    spin_unlock_irqrestore(&nv_rs_gpu_nice_snap_lock, flags);
+    nv_rs_gpu_nice_bump_gen();
+}
 
 static void nv_rs_gpu_nice_apply_params_locked(bool drain)
 {
+    int cur_auto, cur_boost;
+
     if (!nv_rs_rmapi_state)
         return;
+    cur_auto = READ_ONCE(gpu_nice_auto) ? 1 : 0;
+    cur_boost = READ_ONCE(gpu_desktop_boost) ? 1 : 0;
+    if (!drain &&
+        cur_auto == nv_rs_gpu_nice_applied_auto &&
+        cur_boost == nv_rs_gpu_nice_applied_boost)
+        return;
     (void)nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state,
-                                    READ_ONCE(gpu_nice_auto) ? 1 : 0,
-                                    READ_ONCE(gpu_desktop_boost) ? 1 : 0,
+                                    cur_auto,
+                                    cur_boost,
                                     -1,
                                     drain);
+    nv_rs_gpu_nice_applied_auto = cur_auto;
+    nv_rs_gpu_nice_applied_boost = cur_boost;
+    nv_rs_gpu_nice_bump_gen();
 }
 
 static void nv_rs_gpu_nice_schedule_if_active(bool has_tracked)
 {
     unsigned long flags;
 
-    if (!has_tracked)
+    if (!has_tracked || delayed_work_pending(&nv_rs_gpu_nice_work))
         return;
     spin_lock_irqsave(&nv_rs_gpu_nice_sched_lock, flags);
     if (!atomic_read(&nv_rs_gpu_nice_stopping))
@@ -937,39 +1005,138 @@ static void nv_rs_gpu_nice_reap_dead_locked(void)
     }
 }
 
+static void nv_rs_gpu_nice_sample_pid(u32 pid, struct nv_rs_gpu_nice_pid_sample *out)
+{
+    int rc;
+
+    memset(out, 0, sizeof(*out));
+    out->pid = pid;
+    rc = nv_rs_pid_info(pid, &out->start_time, &out->lnice, &out->uid, NULL,
+                        out->comm, sizeof(out->comm), &out->trusted_cap);
+    out->alive = (rc == 0);
+}
+
+static bool nv_rs_gpu_nice_same_sample(const struct nv_rs_gpu_nice_pid_sample *a,
+                                       const struct nv_rs_gpu_nice_pid_sample *b)
+{
+    if (a->pid != b->pid || a->alive != b->alive)
+        return false;
+    if (!a->alive)
+        return true;
+    return a->start_time == b->start_time &&
+           a->uid == b->uid &&
+           a->lnice == b->lnice &&
+           a->trusted_cap == b->trusted_cap &&
+           memcmp(a->comm, b->comm, sizeof(a->comm)) == 0;
+}
+
 static void nv_rs_gpu_nice_sync_all_locked(bool tick_backoff)
 {
     u32 pids[64];
-    u32 count, i;
+    u32 count, i, sampled;
+    bool has_pending, needs_resync = false;
+    s64 gen_now;
+    int cur_auto, cur_boost;
+    unsigned long flags;
 
     if (!nv_rs_rmapi_state)
         return;
     nv_rs_gpu_nice_apply_params_locked(false);
     count = nv_rs_gpu_nice_list_pids(nv_rs_rmapi_state, pids, ARRAY_SIZE(pids));
+    if (count > ARRAY_SIZE(nv_rs_gpu_nice_sync_buf))
+        count = ARRAY_SIZE(nv_rs_gpu_nice_sync_buf);
     for (i = 0; i < count; i++) {
-        u64 start_time = 0;
-        s32 lnice = 0;
-        u32 uid = 0;
-        bool trusted_cap = false;
-        u8 comm[16] = { 0 };
-        int rc = nv_rs_pid_info(pids[i], &start_time, &lnice, &uid, NULL, comm, sizeof(comm),
-                                &trusted_cap);
-        (void)nv_rs_gpu_nice_sync_pid(nv_rs_rmapi_state, pids[i], start_time, uid, lnice,
-                                      (rc == 0) ? comm : NULL,
-                                      (rc == 0) ? strnlen((const char *)comm, sizeof(comm)) : 0,
-                                      (rc == 0) ? (trusted_cap ? 1 : 0) : -1,
-                                      rc == 0, false);
+        struct nv_rs_gpu_nice_pid_sample *s = &nv_rs_gpu_nice_sync_buf[i];
+        nv_rs_gpu_nice_sample_pid(pids[i], s);
+        if (!s->alive)
+            needs_resync = true;
+        (void)nv_rs_gpu_nice_sync_pid(nv_rs_rmapi_state, s->pid, s->start_time, s->uid, s->lnice,
+                                      s->alive ? s->comm : NULL,
+                                      s->alive ? strnlen((const char *)s->comm, sizeof(s->comm)) : 0,
+                                      s->alive ? (s->trusted_cap ? 1 : 0) : -1,
+                                      s->alive, false);
     }
     nv_rs_gpu_nice_drain(nv_rs_rmapi_state, tick_backoff);
+    /* Drain can retire the last TSG. Only reuse samples that were synced. */
+    sampled = count;
+    count = nv_rs_gpu_nice_list_pids(nv_rs_rmapi_state, pids, ARRAY_SIZE(pids));
+    for (i = 0; i < count; i++) {
+        if (i >= sampled || nv_rs_gpu_nice_sync_buf[i].pid != pids[i]) {
+            nv_rs_gpu_nice_sample_pid(pids[i], &nv_rs_gpu_nice_sync_buf[i]);
+            needs_resync = true;
+        }
+    }
+    has_pending = nv_rs_gpu_nice_has_pending_work(nv_rs_rmapi_state);
+    gen_now = needs_resync ? 0 : atomic64_read(&nv_rs_gpu_nice_gen);
+    cur_auto = READ_ONCE(gpu_nice_auto) ? 1 : 0;
+    cur_boost = READ_ONCE(gpu_desktop_boost) ? 1 : 0;
+    spin_lock_irqsave(&nv_rs_gpu_nice_snap_lock, flags);
+    nv_rs_gpu_nice_snap_count = count;
+    if (count)
+        memcpy(nv_rs_gpu_nice_snap, nv_rs_gpu_nice_sync_buf,
+               count * sizeof(nv_rs_gpu_nice_snap[0]));
+    nv_rs_gpu_nice_snap_gen = gen_now;
+    nv_rs_gpu_nice_snap_has_pending = has_pending;
+    nv_rs_gpu_nice_snap_auto = cur_auto;
+    nv_rs_gpu_nice_snap_boost = cur_boost;
+    spin_unlock_irqrestore(&nv_rs_gpu_nice_snap_lock, flags);
 }
 
 static void nv_rs_gpu_nice_work_fn(struct work_struct *work)
 {
     bool has_tracked = false;
+    u32 snap_count;
+    s64 snap_gen, live_gen;
+    bool snap_pending, eligible;
+    int snap_auto, snap_boost, cur_auto, cur_boost;
+    unsigned long flags;
     (void)work;
 
     if (atomic_read(&nv_rs_gpu_nice_stopping))
         return;
+
+    /* Lockless steady-state check: sample tracked PIDs via RCU outside `nv_rs_rmapi_lock`
+     * and skip the global RM mutex completely when no PID metadata, TSG set, or policy changed
+     * and no TSG/channel has pending sync or preempt backoff work. */
+    live_gen = atomic64_read(&nv_rs_gpu_nice_gen);
+    cur_auto = READ_ONCE(gpu_nice_auto) ? 1 : 0;
+    cur_boost = READ_ONCE(gpu_desktop_boost) ? 1 : 0;
+    spin_lock_irqsave(&nv_rs_gpu_nice_snap_lock, flags);
+    snap_count = nv_rs_gpu_nice_snap_count;
+    snap_gen = nv_rs_gpu_nice_snap_gen;
+    snap_pending = nv_rs_gpu_nice_snap_has_pending;
+    snap_auto = nv_rs_gpu_nice_snap_auto;
+    snap_boost = nv_rs_gpu_nice_snap_boost;
+    eligible = snap_count && !snap_pending && snap_gen == live_gen &&
+               snap_auto == cur_auto && snap_boost == cur_boost;
+    if (eligible) {
+        memcpy(nv_rs_gpu_nice_work_prev, nv_rs_gpu_nice_snap,
+               snap_count * sizeof(nv_rs_gpu_nice_work_prev[0]));
+    }
+    spin_unlock_irqrestore(&nv_rs_gpu_nice_snap_lock, flags);
+
+    if (eligible) {
+        u32 i;
+        bool changed = false;
+
+        for (i = 0; i < snap_count; i++) {
+            struct nv_rs_gpu_nice_pid_sample cur;
+            nv_rs_gpu_nice_sample_pid(nv_rs_gpu_nice_work_prev[i].pid, &cur);
+            if (!nv_rs_gpu_nice_same_sample(&cur, &nv_rs_gpu_nice_work_prev[i])) {
+                changed = true;
+                break;
+            }
+        }
+        smp_rmb();
+        if (!changed &&
+            atomic64_read(&nv_rs_gpu_nice_gen) == live_gen &&
+            (READ_ONCE(gpu_nice_auto) ? 1 : 0) == cur_auto &&
+            (READ_ONCE(gpu_desktop_boost) ? 1 : 0) == cur_boost) {
+            nv_rs_gpu_nice_schedule_if_active(true);
+            return;
+        }
+    }
+
     nv_rs_rmapi_lock_acquire();
     if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
         nv_rs_gpu_nice_sync_all_locked(true);
@@ -993,6 +1160,7 @@ void nv_rs_gpu_nice_set_drm_master(u32 gpu_id, u32 pid, u64 start_time)
     if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
         nv_rs_gpu_nice_apply_params_locked(false);
         (void)nv_rs_gpu_nice_drm_master(nv_rs_rmapi_state, gpu_id, pid, start_time);
+        nv_rs_gpu_nice_bump_gen();
         has_tracked = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
     }
     nv_rs_rmapi_node_unlock();
@@ -2849,6 +3017,7 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
                                             val, clear_ov, admin_desktop);
             }
         }
+        nv_rs_gpu_nice_bump_gen();
         has_active = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
         nv_rs_rmapi_node_unlock();
         nv_rs_gpu_nice_schedule_if_active(has_active);
@@ -2878,13 +3047,16 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
             return -ERESTARTSYS;
         if (strcmp(cmd, "auto") == 0) {
             WRITE_ONCE(gpu_nice_auto, (int)v);
+            nv_rs_gpu_nice_applied_auto = (int)v;
             rc = nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state, (int)v, -1, -1, true);
         } else if (strcmp(cmd, "desktop_boost") == 0) {
             WRITE_ONCE(gpu_desktop_boost, (int)v);
+            nv_rs_gpu_nice_applied_boost = (int)v;
             rc = nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state, -1, (int)v, -1, true);
         } else {
             rc = nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state, -1, -1, (int)v, true);
         }
+        nv_rs_gpu_nice_bump_gen();
         has_active = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
         nv_rs_rmapi_node_unlock();
         nv_rs_gpu_nice_schedule_if_active(has_active);
@@ -2907,6 +3079,7 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
             return -ERESTARTSYS;
         rc = nv_rs_gpu_nice_desktop_comm(nv_rs_rmapi_state, add,
                                          (const u8 *)arg2, strlen(arg2));
+        nv_rs_gpu_nice_bump_gen();
         has_active = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
         nv_rs_rmapi_node_unlock();
         nv_rs_gpu_nice_schedule_if_active(has_active);
@@ -12370,6 +12543,17 @@ bool nv_rs_current_has_desktop_cap(void)
 #endif
 }
 
+bool nv_rs_gpu_nice_current_only(void);
+bool nv_rs_gpu_nice_current_only(void)
+{
+    /* Without remote PID lookup the worker cannot sample the caller (SD-5243). */
+#ifdef NV_RS_GPL_PID_NS
+    return false;
+#else
+    return true;
+#endif
+}
+
 int nv_rs_current_nice(void);
 int nv_rs_current_nice(void)
 {
@@ -12899,6 +13083,7 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     (void)inode;
     nv_rs_rmapi_lock_acquire();
     nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
+    nv_rs_gpu_nice_bump_gen();
     if (context->gpu >= 0 &&
         nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
@@ -14184,11 +14369,21 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             result = -ENOMEM;
     }
     {
-        bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
-                             nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
+        bool nice_cmd = request.command == 0x2b || request.command == 0x29;
+        bool has_nice_tsgs;
 #ifndef NV_RS_PCI_TEST_EDU
         u32 kcb_mask = 0;
         struct nv_rs_kcb_join_batch kcb_joins;
+#endif
+
+        if (!nice_cmd && request.command == 0x2a && request.size >= 12) {
+            u32 c = *(u32 *)(top + 8);
+            nice_cmd = (c == 0xa06c0103u || c == 0xa06c0105u || c == 0x20801210u);
+        }
+        if (nice_cmd)
+            nv_rs_gpu_nice_bump_gen();
+        has_nice_tsgs = nice_cmd && nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
+#ifndef NV_RS_PCI_TEST_EDU
         nv_rs_ga10x_take_pending_kcb_joins(&kcb_joins);
         if (!kcb_joins.mask)
             kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
@@ -17545,6 +17740,7 @@ static void nv_rs_rmapi_gpu_rollback_add_locked(const struct nv_rs_rmapi_gpu *gp
 {
     lockdep_assert_held(&nv_rs_rmapi_lock);
     nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, gpu->domain, gpu->bus, gpu->slot);
+    nv_rs_gpu_nice_bump_gen();
     /* PCI probe has already registered the diagnostic device. Its worker can
      * hold the slot independently of this RMAPI node. PCI removal releases it. */
     if (!has_owner)
@@ -18040,6 +18236,7 @@ static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct p
         nv_rs_dmabuf_drop_pdev_pins(pdev);
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
     nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, domain, bus, slot);
+    nv_rs_gpu_nice_bump_gen();
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
         unsigned long flags;
         nv_rs_rmapi_reserved_minors |= 1u << (unsigned int)minor;
@@ -19413,11 +19610,14 @@ int nv_rs_rmapi_node_init(void)
         atomic_set(&nv_rs_gpu_nice_stopping, 0);
         spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
     }
-    (void)nv_rs_gpu_nice_set_policy(state,
-                                    gpu_nice_auto ? 1 : 0,
-                                    gpu_desktop_boost ? 1 : 0,
-                                    1,
-                                    false);
+    nv_rs_gpu_nice_snap_reset();
+    {
+        int init_auto = gpu_nice_auto ? 1 : 0;
+        int init_boost = gpu_desktop_boost ? 1 : 0;
+        (void)nv_rs_gpu_nice_set_policy(state, init_auto, init_boost, 1, false);
+        nv_rs_gpu_nice_applied_auto = init_auto;
+        nv_rs_gpu_nice_applied_boost = init_boost;
+    }
     {
         /* The chipset input of the host capabilities: the first host bridge the PCI core
          * lists (configuration ids only; nothing of a GPU is touched). */
@@ -19748,6 +19948,9 @@ void nv_rs_rmapi_node_exit(void)
     misc_deregister(&nv_rs_rmapi_device);
     nv_rs_gate_destroy(); /* no file, procfs entry or PCI device that uses it is left */
     cancel_delayed_work_sync(&nv_rs_gpu_nice_work);
+    nv_rs_gpu_nice_snap_reset();
+    nv_rs_gpu_nice_applied_auto = -1;
+    nv_rs_gpu_nice_applied_boost = -1;
     /* UVM pins that waited for the node mutex still hold memory: release them first. */
     {
         u32 lost = nv_rs_rmapi_drain_uvm_unpins();
