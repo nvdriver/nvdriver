@@ -7119,6 +7119,36 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`bus_info_lookup`, `bus_info_list`).
 - **Status:** open.
 
+### SD-5190: `0x214` admits a 256-byte block that stock 580.178.04 refuses
+
+- **Stock:** 580.178.04 `NV0000_CTRL_CMD_GPU_GET_PROBED_IDS` (`0x214`) is 384 bytes, the R580 public structure
+  `gpuIds[32]`, `excludedGpuIds[32]`, `gpuFlags[32]` with `NV_MAX_DEVICES` 32 (the `ctrl0000gpu.h` of 580.178.04);
+  the pre-580 two-array structure was 256 bytes (the `ctrl0000gpu.h` of 575.57.08). `libcuda.so.580.178.04` sends the
+  384-byte form from `cuInit` and stock answers `NV_OK`. Stock `_rmapiRmControl` refuses any other `paramsSize` with
+  `NV_ERR_INVALID_ARGUMENT`: measured directly through `NV_ESC_RM_CONTROL` against a stock `nvidia.ko` 580.178.04 on a
+  Tesla V100-SXM2-16GB, 384 gave `NV_OK` and 256, 257, 383, 255, 0 and 512 each gave `NV_ERR_INVALID_ARGUMENT`.
+- **nvdriver:** admits exactly 256 bytes as well as exactly 384, and writes the third array only when the caller's
+  block is large enough to hold it. Blocks of 257..=383 bytes, below 256 and above 384 are refused, and stock refuses
+  those at admission too, so the set admitted through the RM control path is exactly `{256, 384}` -- 512 is refused
+  by nvdriver just as stock refuses it, measured as `RM_CONTROL 0x214 size=512 -> NV_ERR_INVALID_ARGUMENT`. The
+  Rust helper `client::probed_ids` called directly accepts any slice of at least 384 bytes, which is where the
+  `>= 384` reading comes from; it is not what the ioctl path admits.
+- **Why:** the Vulkan ICD shipped inside the 580.178.04 package itself, `libGLX_nvidia.so.580.178.04`, issues the
+  256-byte block. Before this change, `vulkaninfo` on `nvidia_rs` logged
+  `RM_CONTROL cmd=0x214 status=0x1f size=256`. Admitting 256 lets the ICD get past this control.
+  Whether `vkCreateInstance` fails here on stock is unverified. Only the direct ioctl was measured on stock.
+  `analysis/closed-driver-580/rmapi-userspace.json` records `trace_psz: [384]` for cmd 532 in the `cuInit` capture, so
+  the 384-byte form is live too.
+- **Stock's likely reason:** Guess: the kernel side was moved to the R580 384-byte structure and the ICD was not rebuilt
+  against the resized `NV0000_CTRL_GPU_GET_PROBED_IDS_PARAMS`, so stock refuses a request its own userspace issues. No
+  source states this; every size above is a measurement.
+- **Suspect it when:** on `nvidia_rs` before this change, `vkCreateInstance` returns `VK_ERROR_INITIALIZATION_FAILED` and a trace shows
+  `RM_CONTROL cmd=0x214 status=0x1f size=256`; or a client or test expects stock's refusal of the 256-byte block and
+  receives `NV_OK` from nvdriver.
+- **Code:** `probed_ids` in `src/nvidia/src/rmapi/client.rs`, `alternate_block_size` in `src/nvidia/src/rmapi/server.rs`
+  (`stock divergence SD-5190`).
+- **Status:** open.
+
 ## Pascal `0xc0e1` ECC controls
 
 ### SD-148 — Volatile GP100 LTC ECC counts, nonzero ECC fault-address logs, and on Pascal the ECC counts of every memory but DRAM fail closed (`NV_ERR_NOT_SUPPORTED`)

@@ -631,8 +631,10 @@ pub fn sync_auto_booted_driver_version(version: &[u8]) {
 pub struct ProbedGpu {
     /// `gpuGenerate32BitId`: domain << 16 | bus << 8 | slot.
     pub gpu_id: u32,
-    /// Entry field +4, returned in the third array of 0x214 (offset 0x100). It is absent
-    /// from the public structure; the original returned 0 for every V100 of the capture.
+    /// Entry field +4, returned in the third array of 0x214 (offset 0x100). The R580 public
+    /// structure has that array -- it is `gpuFlags[32]` in the `ctrl0000gpu.h` of 580.178.04 --
+    /// while the pre-580 two-array structure the Vulkan ICD sends does not reach it. The original
+    /// returned 0 for every V100 of the capture.
     pub extra: u32,
     /// Entry byte +0x13: the GPU was excluded by the administrator.
     pub excluded: bool,
@@ -1062,10 +1064,20 @@ pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x214 `NV0000_CTRL_CMD_GPU_GET_PROBED_IDS` (384 bytes): `gpuIds[32]`, `excludedGpuIds[32]`
-/// and a third array at 0x100 that is written only for the listed GPUs.
+/// 0x214 `NV0000_CTRL_CMD_GPU_GET_PROBED_IDS`: `gpuIds[32]`, `excludedGpuIds[32]` and a third
+/// array at 0x100 that is written only for the listed GPUs.
+///
+/// The R580 public structure is 384 bytes -- `gpuIds[32]`, `excludedGpuIds[32]`, `gpuFlags[32]`,
+/// `NV_MAX_DEVICES` 32 in the `ctrl0000gpu.h` of 580.178.04 -- and `libcuda.so.580.178.04` sends
+/// that from `cuInit`. The Vulkan ICD of the same release, `libGLX_nvidia.so.580.178.04`, sends
+/// 256 bytes, the size of the pre-580 two-array structure. Stock 580.178.04 refuses that 256-byte
+/// block with `NV_ERR_INVALID_ARGUMENT`: measured through `NV_ESC_RM_CONTROL` against a stock
+/// `nvidia.ko` 580.178.04, 384 gave `NV_OK` and 256 gave `NV_ERR_INVALID_ARGUMENT`. Admitting
+/// exactly 256 is therefore a deliberate stock divergence SD-5190. Blocks of
+/// 257..=383 bytes and below 256 stay refused. The third array is written only when the caller's
+/// block is large enough to hold it ([`crate::rmapi::server::alternate_block_size`]).
 pub fn probed_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
-    if params.len() < 384 {
+    if params.len() != 256 && params.len() < 384 {
         return status::INVALID_PARAM_STRUCT;
     }
     let (mut listed, mut excluded) = (0, 0);
@@ -1078,7 +1090,9 @@ pub fn probed_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
             excluded += 1;
         } else {
             put(params, 4 * listed, gpu.gpu_id);
-            put(params, 0x100 + 4 * listed, gpu.extra);
+            if params.len() >= 384 {
+                put(params, 0x100 + 4 * listed, gpu.extra);
+            }
             listed += 1;
         }
     }
@@ -3036,14 +3050,103 @@ pub(crate) mod tests {
         );
         assert_eq!(detach_ids(&ONE, &mut short), status::INVALID_PARAM_STRUCT);
         assert_eq!(features(&ONE, &mut short), status::INVALID_PARAM_STRUCT);
+        // The exact two-size contract: 256, the block the Vulkan ICD issues, or 384, the R580
+        // public structure libcuda.so sends from cuInit. Every other size is refused through the
+        // RM control path, as stock refuses it -- including 512, which is refused rather than
+        // accepted, so the ioctl admits exactly {256, 384}. The helper itself takes slices of at
+        // least 384 when called directly, but that is not what the control path admits.
+        assert_eq!(
+            probed_ids(&ONE, &mut [0u8; 255]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            probed_ids(&ONE, &mut [0u8; 257]),
+            status::INVALID_PARAM_STRUCT
+        );
         assert_eq!(
             probed_ids(&ONE, &mut [0u8; 383]),
             status::INVALID_PARAM_STRUCT
         );
-        // R470's 256-byte layout is not admitted on the R580 interface (stock 580 refuses it)
+
+        // Upstream 8a665eff ("rmapi: add GK104 engine class descriptors and R470 version/
+        // probed_ids support") asserts here that a 256-byte block is REFUSED on the R580
+        // interface, and its commit message says "probed_ids reverts to the 384-byte minimum,
+        // so no R580 divergence and no SD entry is needed". That is correct about stock: measured
+        // on this host, stock nvidia.ko 580.178.04 answers NV_ERR_INVALID_ARGUMENT to a 256-byte
+        // 0x214 in a direct ioctl. This PR deliberately disagrees: the Vulkan ICD shipped inside
+        // the 580.178.04 package itself, libGLX_nvidia.so.580.178.04, issues exactly that 256-byte
+        // block -- captured live as `RM_CONTROL cmd=0x214 status=0x1f size=256` from vulkaninfo
+        // on nvidia_rs, not on stock. Whether stock vkCreateInstance fails at this control has not
+        // been observed (no stock vulkaninfo run was recorded), so that is unverified. Admitting
+        // exactly 256 is a deliberate divergence from stock, recorded as SD-5190. See
+        // nvdriver/nvdriver#5190, where the collision with 8a665eff is put to the maintainers
+        // rather than resolved silently here. If the maintainers side with 8a665eff, this
+        // assertion flips back; that call is theirs, not this patch's.
+
+        // Content, not only the status: 256 fills the two arrays and must leave the third alone,
+        // 384 fills all three.
+        const ONE_EXTRA: Table = Table {
+            probed: &[ProbedGpu {
+                gpu_id: 0xb300,
+                extra: 0x1234,
+                excluded: false,
+            }],
+            attached: &[],
+            imex: 0,
+        };
+        const ONE_EXCLUDED: Table = Table {
+            probed: &[
+                ProbedGpu {
+                    gpu_id: 0xb300,
+                    extra: 0x1234,
+                    excluded: false,
+                },
+                ProbedGpu {
+                    gpu_id: 0xb301,
+                    extra: 0x5678,
+                    excluded: true,
+                },
+            ],
+            attached: &[],
+            imex: 0,
+        };
+        let word = |b: &[u8], i: usize| {
+            u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])
+        };
+
+        let mut small = [0xa5u8; 256];
+        assert_eq!(probed_ids(&ONE_EXTRA, &mut small), status::OK);
+        assert_eq!(word(&small, 0), 0xb300, "listed gpu id");
+        assert!(
+            (1..32).all(|i| word(&small, i) == INVALID_ID),
+            "unused listed entries"
+        );
+        assert!(
+            (32..64).all(|i| word(&small, i) == INVALID_ID),
+            "no excluded GPU in a one-GPU fixture"
+        );
+
+        let mut large = [0xa5u8; 384];
+        assert_eq!(probed_ids(&ONE_EXCLUDED, &mut large), status::OK);
+        assert_eq!(word(&large, 0), 0xb300, "listed gpu id");
         assert_eq!(
-            probed_ids(&ONE, &mut [0u8; 256]),
-            status::INVALID_PARAM_STRUCT
+            word(&large, 1),
+            INVALID_ID,
+            "second listed entry stays unused"
+        );
+        assert_eq!(word(&large, 32), 0xb301, "first excluded gpu id");
+        assert!(
+            (33..64).all(|i| word(&large, i) == INVALID_ID),
+            "unused excluded entries"
+        );
+        assert_eq!(
+            word(&large, 64),
+            0x1234,
+            "third array entry of the listed GPU"
+        );
+        assert!(
+            (65..96).all(|i| word(&large, i) == 0xa5a5_a5a5),
+            "unused third array entries are not written for unlisted GPUs"
         );
         assert_eq!(
             attach_ids(&ONE, &mut [0u8; 127]),

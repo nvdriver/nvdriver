@@ -8255,6 +8255,74 @@ mod version_negotiation_tests {
         }
     }
 
+    /// `NV0000_CTRL_CMD_GPU_GET_PROBED_IDS` (0x214) is admitted at both block sizes the 580.178.04
+    /// userspace issues: the R580 public structure's 384 bytes, which `libcuda.so` sends from
+    /// `cuInit`, and the 256-byte block the Vulkan ICD (`libGLX_nvidia.so.580.178.04`) sends from
+    /// `vkCreateInstance`. Stock 580.178.04 refuses that 256-byte block with `NV_ERR_INVALID_ARGUMENT`
+    /// -- measured through `NV_ESC_RM_CONTROL` against a stock `nvidia.ko` 580.178.04 -- so admitting
+    /// it is a deliberate divergence from stock, `SD-5190`. Blocks of 257..=383 bytes and below 256
+    /// stay refused. The admission is `server::alternate_block_size`, which
+    /// `extra_control_size_matches` consults under the 580 interface only, so a GMCAPI interface
+    /// keeps its own exact table and refuses the 256-byte block.
+    #[test]
+    fn probed_ids_is_admitted_at_both_block_sizes_of_the_580_userspace() {
+        use crate::rmapi::abi::{self, Abi};
+        // Restore the thread override on every path, so a failing assertion cannot leak it into
+        // the next test of this process.
+        struct ResetOverride;
+        impl Drop for ResetOverride {
+            fn drop(&mut self) {
+                abi::set_thread_override(None);
+            }
+        }
+        let _reset = ResetOverride;
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"580.178.04");
+        let owner = 0x6201u64;
+        let client = 0xc100_0031u32;
+        alloc_root(&mut node, owner, client);
+        abi::set_thread_override(Some(Abi::R580));
+        assert_eq!(abi::current(), Abi::R580);
+        let step = |node: &ControlNode<0, 0>, cmd: u32, size: u32| {
+            let mut top = [0u8; 32];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, client);
+            set_word(&mut top, 8, cmd);
+            top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+            set_word(&mut top, 24, size);
+            let call = Call {
+                caller: caller_for(owner),
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            match node.prepare_with_file_owner(&call, owner, None, &mut top) {
+                Step::Copy { len, .. } => Ok(len),
+                Step::Finish(_) => Err(word(&top, 28)),
+            }
+        };
+        let invalid = Err(status::INVALID_ARGUMENT.0);
+        // 256 and 384 both reach the handler and are copied at their own size; 255, 257 and 383
+        // do not, which is the contract stock enforces for every size it does not serve.
+        assert_eq!(step(&node, 0x214, 255), invalid, "255 bytes");
+        assert_eq!(step(&node, 0x214, 256), Ok(256), "Vulkan ICD block");
+        assert_eq!(step(&node, 0x214, 257), invalid, "257 bytes");
+        assert_eq!(step(&node, 0x214, 383), invalid, "383 bytes");
+        assert_eq!(step(&node, 0x214, 384), Ok(384), "libcuda cuInit block");
+        // The neighbouring client controls keep their single table size, so the exception is
+        // scoped to 0x214: 0x215 ATTACH_IDS is 132 bytes only.
+        assert_eq!(step(&node, 0x215, 128), invalid, "0x215 wrong size");
+        assert_eq!(step(&node, 0x215, 132), Ok(132), "0x215 table size");
+        // A GMCAPI interface keeps its own exact table, so the 256-byte block is not admitted there.
+        abi::set_thread_override(Some(Abi::Gmc));
+        assert_eq!(abi::current(), Abi::Gmc);
+        assert_eq!(
+            step(&node, 0x214, 256),
+            invalid,
+            "GMCAPI refuses the 256-byte block"
+        );
+        abi::set_thread_override(None);
+    }
+
     /// Under the 580.178.04 interface, the size of a control that no caller outside the kernel may run and whose
     /// size changed with R620 is the one of the issuing file's release, as stock's `_rmapiRmControl` checks it before
     /// the INTERNAL refusal: `NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO` (0x2080_0a01) is 32 bytes from R620

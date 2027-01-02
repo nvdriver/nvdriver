@@ -728,9 +728,33 @@ pub fn unprivileged_since_r615(cmd: u32) -> bool {
 /// accepted there.
 pub fn extra_control_size_matches(cmd: u32, size: u32) -> bool {
     match abi::current() {
-        abi::Abi::R580 => resized_control_matches(cmd, size),
+        abi::Abi::R580 => resized_control_matches(cmd, size) || alternate_block_size(cmd, size),
         abi::Abi::Gmc => false,
     }
+}
+
+/// Whether `size` is a second block size of `cmd` that nvdriver admits on purpose although stock
+/// 580.178.04 does not, so a shipped client that issues it keeps working (stock divergence SD-5190). Unlike
+/// [`r620_resized_control`] and its siblings this is not a resize between releases: one release
+/// sends the same control at two sizes and stock refuses the smaller one. This predicate matches
+/// exactly 256 and nothing else, so through the RM control path the admitted set for 0x214 is
+/// `{256, 384}` -- 512 is refused here as stock refuses it.
+///
+/// `NV0000_CTRL_GPU_GET_PROBED_IDS_PARAMS` (0x214) is 384 bytes in the R580 public structure --
+/// `gpuIds[32]`, `excludedGpuIds[32]` and `gpuFlags[32]`, `NV_MAX_DEVICES` 32 in the
+/// `ctrl0000gpu.h` of 580.178.04 -- and `libcuda.so.580.178.04` sends that from `cuInit`. The
+/// Vulkan ICD shipped in the same package, `libGLX_nvidia.so.580.178.04`, sends 256 bytes instead;
+/// measured live as `RM_CONTROL cmd=0x214 ... size=256` from `vulkaninfo` on nvdriver (`nvidia_rs`),
+/// not on stock. Stock 580.178.04 refuses that 256-byte block with `NV_ERR_INVALID_ARGUMENT` in a
+/// direct ioctl measurement. Whether stock `vkCreateInstance` fails at this control is unverified:
+/// no stock `vulkaninfo` run was recorded. On nvdriver, admitting exactly 256 lets
+/// `vkCreateInstance` get past this control. Blocks of 257..=383 bytes stay refused, as stock
+/// refuses them. `analysis/closed-driver-580/rmapi-userspace.json` records `trace_psz: [384]` for
+/// cmd 532 in the `cuInit` capture, so the 384-byte form is live too. A GMCAPI interface has its own
+/// exact table, so nothing is added there (`extra_control_size_matches` keeps the release check,
+/// the way it does for [`resized_control_matches`]).
+pub const fn alternate_block_size(cmd: u32, size: u32) -> bool {
+    cmd == client::CMD_PROBED_IDS && size == 256
 }
 
 /// Returns `true` when `size` matches either the active table's size, the 620.73.04 or
