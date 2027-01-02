@@ -1228,6 +1228,7 @@ fn gp104_cold_post(
     firmware: &LoadedPack,
     prom: &CapturedRom,
     chip: PascalDevinitChip,
+    pre_post_obs: Option<(u32, u64)>,
 ) -> Result<(), i32> {
     let pci = guard.pci_token();
     // The Pascal startup path has already enabled bus mastering.
@@ -1265,7 +1266,7 @@ fn gp104_cold_post(
         .get(..packed.data_buf_size as usize)
         .ok_or(-22)?;
     let track_recovery = matches!(chip, PascalDevinitChip::Gp104 | PascalDevinitChip::Gp106);
-    match guard.with_gp104_cold_post_dma(track_recovery, |guard, dma| {
+    match guard.with_gp104_cold_post_dma(track_recovery, pre_post_obs, |guard, dma| {
         let mut code_dma = None;
         let mut data_dma = None;
         let result = (|| {
@@ -2063,15 +2064,19 @@ pub(crate) fn gp104_runtime_vram(
         return Ok(None);
     }
     let progress = guard.devinit_progress().get();
-    let mut prechecked_posted = None;
+    let mut prechecked_obs = None;
     if allow_unverified
         && !verified_device
         && matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle)
     {
         // Use PR #1788's posted-marker leg; its additional scratch-bit gate is absent here.
-        match vbios_devinit::gp104_posted(guard) {
-            Some(false) => prechecked_posted = Some(false),
-            Some(true) | None => return Ok(None),
+        match guard.read_verified_devinit_observation() {
+            Some((word, obs_gen))
+                if word & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT == 0 =>
+            {
+                prechecked_obs = Some((word, obs_gen));
+            }
+            Some(_) | None => return Ok(None),
         }
     }
     // Bind the chip-specific Devinit preparation to the device that admitted this path:
@@ -2101,8 +2106,8 @@ pub(crate) fn gp104_runtime_vram(
             return Ok(Some(bytes));
         }
     }
-    let posted = match prechecked_posted.or_else(|| vbios_devinit::gp104_posted(guard)) {
-        Some(posted) => posted,
+    let devinit_obs = match prechecked_obs.or_else(|| guard.read_verified_devinit_observation()) {
+        Some(obs) => obs,
         // Preserve the plain geometry probe on untouched P400 and P40 boards when
         // the completion marker is unreadable. Only a clear marker starts cold POST.
         None if matches!(device, QUADRO_P400 | TESLA_P40)
@@ -2112,13 +2117,14 @@ pub(crate) fn gp104_runtime_vram(
         }
         None => return Err(-5),
     };
+    let posted = devinit_obs.0 & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT != 0;
     if !posted || progress == DevinitProgress::LaunchIncomplete {
         let firmware = firmware.as_ref().map_err(|e| match e {
             crate::firmware_pack::Error::Request(status) => *status,
             crate::firmware_pack::Error::Format(_) => -22,
         })?;
         let prom = capture_gp104_prom(guard)?;
-        gp104_cold_post(guard, firmware, &prom, chip)?;
+        gp104_cold_post(guard, firmware, &prom, chip, Some(devinit_obs))?;
     } else {
         // The POST marker is already complete: refresh the baseline even when
         // the earlier cold POST failed in bus completion and this call only
