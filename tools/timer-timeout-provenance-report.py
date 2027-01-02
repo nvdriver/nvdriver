@@ -12,9 +12,9 @@ ANALYSIS_ROOT = Path(os.environ.get('NV_RS_ANALYSIS_ROOT', '/home/geodd/nvidia-d
 SOURCE = ANALYSIS_ROOT / 'reference/open-gpu-kernel-modules-580.178.04'
 
 
-def evidence(name):
+def evidence(name, *, raw_bytes=None):
     path = REA / (name + '.rea.json')
-    raw = json.loads(path.read_text(encoding='utf-8'))
+    raw = json.loads((path.read_bytes() if raw_bytes is None else raw_bytes).decode('utf-8'))
     data = raw.get('structuredContent') or json.loads(next(block['text'] for block in raw['content'] if block['type'] == 'text'))
     if data['subject']['digest']['sha256'] != '5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b':
         raise SystemExit(f"unexpected digest in {path}")
@@ -26,9 +26,17 @@ def evidence(name):
 
 def main():
     checks = []
+    snapshots = {}
+
+    def snapshot(name):
+        if name not in snapshots:
+            path = REA / (name + '.rea.json')
+            raw_bytes = path.read_bytes()
+            snapshots[name] = (evidence(name, raw_bytes=raw_bytes), hashlib.sha256(raw_bytes).hexdigest())
+        return snapshots[name]
 
     def has(name, *snippets):
-        data = evidence(name)
+        data, _ = snapshot(name)
         text = '\n'.join(data['normalized_result']['instructions'])
         for snippet in snippets:
             if not re.search(rf'(?<!\w){re.escape(snippet)}(?!\w)', text):
@@ -56,9 +64,11 @@ def main():
             raise SystemExit(f"unexpected property at {hex(offset)}: expected PDB_PROP_GPU_{name}")
         checks.append({'property_offset': hex(offset), 'name': name})
     records = []
-    for path in sorted(REA.glob('_nv*.rea.json')):
-        data = evidence(path.name.removesuffix('.rea.json'))
-        records.append({'function': data['normalized_result']['procedure']['name'], 'evidence_id': data['evidence_id'], 'file': str(path.relative_to(ROOT)), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
+    names = snapshots.keys() | {path.name.removesuffix('.rea.json') for path in REA.glob('_nv*.rea.json')}
+    for name in sorted(names, key=lambda name: name + '.rea.json'):
+        path = REA / (name + '.rea.json')
+        data, digest = snapshot(name)
+        records.append({'function': data['normalized_result']['procedure']['name'], 'evidence_id': data['evidence_id'], 'file': str(path.relative_to(ROOT)), 'sha256': digest})
     report = {
         'scope': 'Original580.178.04 selected Linux timeout defaults/provider provenance; read-only. No production edits or physical GPU calls.',
         'binary_sha256': '5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b',
