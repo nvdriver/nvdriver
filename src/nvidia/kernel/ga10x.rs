@@ -937,6 +937,7 @@ impl Slot {
         mut unlock: impl FnMut(),
         mut relock: impl FnMut(),
     ) {
+        crate::gsp_route::release_local_awaken_pins(self.gpu_id.load(Ordering::Acquire));
         let p = self.gpu.load(Ordering::Acquire);
         if !p.is_null() {
             // SAFETY: `p` is non-null and owned by this `ENDING` slot until `self.gpu` is
@@ -7846,6 +7847,10 @@ impl AwakenRingPin {
         SLOTS.iter().find_map(|s| s.try_pin_active_dispatch(gpu)).map(Self)
     }
 
+    pub(crate) fn gpu_id(&self) -> u32 {
+        self.0.0.gpu_id.load(Ordering::Acquire)
+    }
+
     pub(crate) fn events(&self) -> &Events {
         let slot = self.0.0;
         // SAFETY: the dispatch reference pins the published GPU and its events.
@@ -9105,6 +9110,15 @@ fn end_with_restore(
         ga10x_gsp::drop_retained_logs(gpu_id);
     }
     result
+}
+
+#[cfg(test)]
+pub(crate) fn test_drain_awaken_callback(gpu: u32) {
+    let slot = &SLOTS[0];
+    assert_eq!(slot.gpu_id.load(Ordering::Acquire), gpu);
+    slot.state.store(ENDING, Ordering::SeqCst);
+    slot.wait_dispatch_refs_drain_with(false, || panic!("callback retained its pin"), || {});
+    assert_eq!(slot.dispatch_refs.load(Ordering::SeqCst), 0);
 }
 
 #[cfg(test)]

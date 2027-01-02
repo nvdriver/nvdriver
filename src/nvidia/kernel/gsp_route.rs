@@ -15476,6 +15476,60 @@ pub(crate) fn take_flushed_disp_awaken() -> Option<FlushedAwakenBatch> {
     unsafe { (*core::ptr::addr_of_mut!(PENDING_FLUSHED_AWAKEN)).take() }
 }
 
+// Stack registrations allow nested flushes without allocating on the free path.
+// The fast lock protects the links. Only the owning thread accesses the pin.
+struct LocalAwakenPin {
+    thread: u64,
+    gpu: u32,
+    pin: core::cell::Cell<Option<crate::ga10x::AwakenRingPin>>,
+    next: core::cell::Cell<*const LocalAwakenPin>,
+}
+
+static mut LOCAL_AWAKEN_PINS: *const LocalAwakenPin = core::ptr::null();
+
+struct AwakenRegistration<'a>(&'a LocalAwakenPin);
+
+impl LocalAwakenPin {
+    fn register(&self) -> AwakenRegistration<'_> {
+        let _guard = FastSemSurfLockGuard::acquire();
+        // SAFETY: the fast lock serializes the list and the guard borrows this node until unlink.
+        unsafe {
+            self.next.set(LOCAL_AWAKEN_PINS);
+            LOCAL_AWAKEN_PINS = self;
+        }
+        AwakenRegistration(self)
+    }
+}
+
+impl Drop for AwakenRegistration<'_> {
+    fn drop(&mut self) {
+        let _guard = FastSemSurfLockGuard::acquire();
+        // SAFETY: the lock keeps every registered stack node live during traversal.
+        unsafe {
+            let mut link = core::ptr::addr_of_mut!(LOCAL_AWAKEN_PINS);
+            while *link != core::ptr::from_ref(self.0) {
+                link = (**link).next.as_ptr();
+            }
+            *link = self.0.next.get();
+        }
+    }
+}
+
+pub(crate) fn release_local_awaken_pins(gpu: u32) {
+    let thread = crate::ga10x_events::current_thread_token();
+    let _guard = FastSemSurfLockGuard::acquire();
+    // SAFETY: the lock protects the list and only this thread can access its own pins.
+    unsafe {
+        let mut current = LOCAL_AWAKEN_PINS;
+        while let Some(node) = current.as_ref() {
+            if node.thread == thread && node.gpu == gpu {
+                drop(node.pin.take());
+            }
+            current = node.next.get();
+        }
+    }
+}
+
 /// Invokes a display AWAKEN kernel callback (`0x78`/`0x7e`) strictly outside all RM locks
 /// and spinlocks.
 #[inline(never)]
@@ -15494,8 +15548,25 @@ pub(crate) fn invoke_flushed_disp_awaken(mut batch: FlushedAwakenBatch) {
     };
     wait_fast_disp_awaken_inflight(batch.wait_mask);
     if let Some(pin) = batch.ring.take() {
-        while let Some(entry) = pin.events().pop_awaken(batch.id, batch.head) {
+        let local = LocalAwakenPin {
+            thread: crate::ga10x_events::current_thread_token(),
+            gpu: pin.gpu_id(),
+            pin: core::cell::Cell::new(Some(pin)),
+            next: core::cell::Cell::new(core::ptr::null()),
+        };
+        let _registration = local.register();
+        while let Some(pin) = local.pin.take() {
+            let entry = pin.events().pop_awaken(batch.id, batch.head);
+            local.pin.set(Some(pin));
+            let Some(entry) = entry else { break };
             invoke_pending(&entry);
+        }
+        if local.pin.take().is_none() {
+            // Teardown retired the ring. Discard the remaining detached callbacks.
+            if batch.deferred != 0 {
+                while pop_deferred_awaken(batch.id).is_some() {}
+            }
+            return;
         }
     }
     if batch.deferred != 0 {
@@ -39426,6 +39497,47 @@ mod tests {
 
         purge_deferred_kcbs_gpu(gpu);
         kcb_track_remove_all_gpu(gpu);
+    }
+
+    #[test]
+    fn flushed_ring_callback_can_drain_its_gpu() {
+        const GPU: u32 = 0x5153;
+        static CALLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+        extern "C" fn teardown(_: *mut core::ffi::c_void) {
+            CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            ga10x::test_drain_awaken_callback(GPU);
+        }
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        let replies: [(u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let events = ga10x::get(GPU).unwrap().events();
+                for _ in 0..2 {
+                    assert!(events.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
+                        gpu: GPU,
+                        client: 1,
+                        h_event: 2,
+                        class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                        callback_fn: teardown as *const () as usize as u64,
+                        ..Default::default()
+                    }));
+                }
+                let id = next_awaken_batch();
+                invoke_flushed_disp_awaken(FlushedAwakenBatch {
+                    head: events.detach_awaken(GPU, 1, 2, id),
+                    ring: ga10x::AwakenRingPin::new(GPU),
+                    id,
+                    deferred: 0,
+                    wait_mask: 0,
+                    fast: 0,
+                    fired: false,
+                    cb: FlushedDispAwaken::default(),
+                });
+                assert_eq!(CALLS.load(core::sync::atomic::Ordering::Relaxed), 1);
+            });
+        });
     }
 
     #[test]
