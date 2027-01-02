@@ -546,7 +546,9 @@ The extractor prints `gp100.fw: 24 records` and the file's SHA-256. To compare t
 
 The driver asks for the pack when it starts the card. If it had already started the card when you installed the pack, close all programs that use the card and reboot.
 
-With the pack installed, the first open also loads NVIDIA's signed ACR firmware into the card's PMU and starts it, and the driver does not reset the PMU afterwards. CUDA does not run with it either. Reboot before you load NVIDIA's driver again: that worked, and going back without a reboot was not tried.
+With the pack installed and the default `gp100_signed_gr=0`, the first open also loads NVIDIA's signed ACR firmware into the card's PMU and starts it, and the driver does not reset the PMU afterwards. CUDA does not run with it either. Reboot before you load NVIDIA's driver again: that worked, and going back without a reboot was not tried.
+
+With `gp100_signed_gr=1` on the PCIe 16 GB board, the driver takes that firmware back when the signed session ends, for example at unbind or unload: it runs NVIDIA's unload image when the region is still protected and resets the PMU. Reboot before you load NVIDIA's driver in this case too. If the kernel log says `STILL PROTECTED` or `NOT PUT BACK`, the cleanup failed: cut the machine's power as the `gp100_signed_gr=1` note under [Firmware file not found](#firmware-file-not-found-gm20xfw--gv100fw--gp10xfw--gsp_bin) says.
 
 **To unload the module**, unbind first every card that the driver enabled DMA for. The kernel log has `DMA ownership pins nvidia_rs` for each of them. Before that, close all programs that use any of these cards: unbinding does not wait for them and ends their work. While one of them is bound, `rmmod` fails with `Module nvidia_rs is in use`:
 
