@@ -118,7 +118,7 @@ unsafe fn nv_rs_peer_retire_end(){}
 unsafe fn nv_rs_peer_valid(owner:*mut c_void)->bool{!owner.is_null()}
 unsafe fn nv_rs_uvm_peer_unmap(_: *mut c_void, _: *mut c_void,_:u64,_:u64){cfg(|x|x.maps-=1)}
 struct SysmemPageTree{
- rm_space_id:u64,gpu_id:u32,v3:bool,root_phys:u64,tlb_rollback_pending:bool,dev:*mut c_void,peer_mappings:KernelVec<Option<PeerMapping>>,
+ rm_space_id:u64,gpu_id:u32,v1:bool,v3:bool,root_phys:u64,tlb_rollback_pending:bool,dev:*mut c_void,peer_mappings:KernelVec<Option<PeerMapping>>,
  ptes:Vec<(u64,u64,u64)>,failure:u64
 }
 """ + section(multi, "pub fn peer_identity_resource(", "pub const MAX_GPUS") + section(
@@ -128,6 +128,7 @@ impl SysmemPageTree{
 """ + "\n".join(body(name) for name in [
     "prepare_peer_dma", "take_prepared_peer_dma", "finish_peer_map", "publish_peer_leases", "finish_installing_peer_leases", "release_prepared"
 ]) + r"""
+ fn encode_pte_sys_non_coherent_4k_kind(&self,dma:u64,p:Protection,cached:bool,kind:u64)->Option<u64>{Some(mmu_v2::make_pte_sys_non_coherent_4k_kind(dma,p,cached,kind))}
  fn map_pde0_2m_run(&mut self,va:u64,n:u64,mut pte:impl FnMut(u64)->u64)->Result<u64,u64>{
     for w in 0..n {
         let at=va+w*PAGE_2M;
@@ -154,7 +155,7 @@ impl SysmemPageTree{
 fn run(x:State,len:u64,fail:u64)->(Result<(),u32>,usize,u32) {
  let kind=x.kind;
  cfg(|c|*c=x);
- let mut t=SysmemPageTree{rm_space_id:17,gpu_id:0x2900,v3:false,root_phys:1,tlb_rollback_pending:false,dev:ptr::null_mut(),peer_mappings:KernelVec::new(),ptes:vec![],failure:fail};
+ let mut t=SysmemPageTree{rm_space_id:17,gpu_id:0x2900,v1:false,v3:false,root_phys:1,tlb_rollback_pending:false,dev:ptr::null_mut(),peer_mappings:KernelVec::new(),ptes:vec![],failure:fail};
  let mut result=prepare_native_range(&mut t,&RmUserObject{client:1,object:2},0x2800,VA,OFFSET,len);
  let count=cfg(|x| x.calls);
  let mut used=false;
@@ -216,7 +217,7 @@ fn run(x:State,len:u64,fail:u64)->(Result<(),u32>,usize,u32) {
 fn big()->State{State{extents:vec![(0,96*M,320*M)],aperture:8<<30,..Default::default()}}
 fn check_lab_replacement(){
  cfg(|x|*x=State{fail_map:2,map_errno:-16,..big()});
- let mut t=SysmemPageTree{rm_space_id:17,gpu_id:0x2100,v3:false,root_phys:1,tlb_rollback_pending:false,
+ let mut t=SysmemPageTree{rm_space_id:17,gpu_id:0x2100,v1:false,v3:false,root_phys:1,tlb_rollback_pending:false,
      dev:ptr::null_mut(),peer_mappings:KernelVec::new(),ptes:vec![],failure:0};
  let pin=||{cfg(|x|x.pins+=1);Some(rmapi_node::DmabufPin{gpu:0x2900})};
  t.prepare_peer_dma(&mut pin(),0x2900,VA,BAR,PAGE_4K).unwrap();
@@ -239,7 +240,7 @@ fn check_lab_replacement(){
  cfg(|x|assert_eq!((x.pins,x.maps,x.blocks),(0,0,0)));
 }
 fn main(){
- let t=SysmemPageTree{rm_space_id:17,gpu_id:0x2900,v3:true,root_phys:1,tlb_rollback_pending:false,dev:ptr::null_mut(),peer_mappings:KernelVec::new(),ptes:vec![],failure:0};
+ let t=SysmemPageTree{rm_space_id:17,gpu_id:0x2900,v1:false,v3:true,root_phys:1,tlb_rollback_pending:false,dev:ptr::null_mut(),peer_mappings:KernelVec::new(),ptes:vec![],failure:0};
  let nvlink=peer_has_nvlink(t.gpu_id,0x2800);
  assert!(!nvlink && peer_requires_bar1(&t,0x2800,nvlink));
  let check=|link|preflight_video_range(&t,&RmUserObject{client:1,object:2},OFFSET,2*PAGE_4K,Some((0x2800,link)));
