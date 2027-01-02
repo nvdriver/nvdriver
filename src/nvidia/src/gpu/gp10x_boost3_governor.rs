@@ -85,6 +85,8 @@ pub const MIN_BOOST3_VREL_UV: u32 = 900_000;
 /// Hard ceiling matching stock `nvidia-smi` Max Clocks (1987 MHz SM = 3974 MHz GPC2CLK).
 pub const MAX_BOOST3_GPC2_MHZ: u16 = 3_974;
 pub const MIN_SUBRATED_GPC2_MHZ: u16 = 1_013;
+/// Highest allowed `gp10x_boost3_sm_offset_mhz` VF offset in whole SM MHz.
+pub const MAX_BOOST3_SM_OFFSET_MHZ: u32 = 150;
 pub const MAX_FACTORY_DELTA_KHZ: i32 = 200_000;
 
 pub const MIN_POWER_LIMIT_MW: u32 = 125_000;
@@ -134,6 +136,48 @@ pub const BOOST3_RECOVERY_GOOD_SAMPLES: u32 = 2;
 /// Consecutive ticks held at ladder floor (index 0) while power still exceeds the enforced
 /// power limit before reporting that the limit cannot be met at the rated operating point.
 pub const BOOST3_FLOOR_LIMIT_UNMET_TICKS: u32 = 5;
+
+/// Resolve the opt-in `gp10x_boost3_sm_offset_mhz` VF offset against its ceiling.
+///
+/// - `0`: stock VBIOS factory-OC curve only.
+/// - `1..=MAX_BOOST3_SM_OFFSET_MHZ`: accepted (SM MHz, applied as 2x in GPC2CLK).
+/// - `> MAX_BOOST3_SM_OFFSET_MHZ`: rejected (`Err(raw)`), caller falls back to 0.
+pub const fn resolve_sm_offset_mhz(requested_mhz: u32) -> Result<u32, u32> {
+    if requested_mhz <= MAX_BOOST3_SM_OFFSET_MHZ {
+        Ok(requested_mhz)
+    } else {
+        Err(requested_mhz)
+    }
+}
+
+/// Resolve the `gp10x_boost3_assume_mw` workaround value against the VBIOS power envelope.
+///
+/// `0` selects the default (VBIOS rated power minus 20 W). Any other value is clamped into
+/// `[min_power_mw, max_power_mw]` so the fabricated governor input stays inside the board's
+/// plausible power window.
+pub const fn resolve_assume_power_mw(
+    min_power_mw: u32,
+    rated_power_mw: u32,
+    max_power_mw: u32,
+    requested_mw: u32,
+) -> u32 {
+    let mut default_mw = rated_power_mw.saturating_sub(20_000);
+    if default_mw < min_power_mw {
+        default_mw = min_power_mw;
+    }
+    if default_mw > max_power_mw {
+        default_mw = max_power_mw;
+    }
+    if requested_mw == 0 {
+        default_mw
+    } else if requested_mw < min_power_mw {
+        min_power_mw
+    } else if requested_mw > max_power_mw {
+        max_power_mw
+    } else {
+        requested_mw
+    }
+}
 
 /// Resolve the enforced GP102 Boost 3.0 power limit in milliwatts.
 ///
@@ -2900,6 +2944,55 @@ mod tests {
         assert_eq!(during, 0);
         assert_eq!(table.snapshot(gpu, t_new).power_mw, 90_000);
         assert_eq!(table.snapshot(gpu, t_new).volt_uv, 900_000);
+    }
+
+    #[test]
+    fn resolve_sm_offset_mhz_accepts_ceiling_and_rejects_above() {
+        assert_eq!(resolve_sm_offset_mhz(0), Ok(0));
+        assert_eq!(resolve_sm_offset_mhz(75), Ok(75));
+        assert_eq!(
+            resolve_sm_offset_mhz(MAX_BOOST3_SM_OFFSET_MHZ),
+            Ok(MAX_BOOST3_SM_OFFSET_MHZ)
+        );
+        assert_eq!(
+            resolve_sm_offset_mhz(MAX_BOOST3_SM_OFFSET_MHZ + 1),
+            Err(MAX_BOOST3_SM_OFFSET_MHZ + 1)
+        );
+        assert_eq!(resolve_sm_offset_mhz(u32::MAX), Err(u32::MAX));
+    }
+
+    #[test]
+    fn resolve_assume_power_mw_defaults_and_clamps_into_power_envelope() {
+        assert_eq!(
+            resolve_assume_power_mw(125_000, 250_000, 375_000, 0),
+            230_000
+        );
+        assert_eq!(
+            resolve_assume_power_mw(125_000, 250_000, 375_000, 300_000),
+            300_000
+        );
+        assert_eq!(
+            resolve_assume_power_mw(125_000, 250_000, 375_000, 1),
+            125_000
+        );
+        assert_eq!(
+            resolve_assume_power_mw(125_000, 250_000, 375_000, 1_000_000),
+            375_000
+        );
+        // A rated power below the envelope floor or within 20 W of it never leaves the window.
+        assert_eq!(
+            resolve_assume_power_mw(125_000, 130_000, 375_000, 0),
+            125_000
+        );
+        assert_eq!(
+            resolve_assume_power_mw(125_000, 140_000, 375_000, 0),
+            125_000
+        );
+        assert_eq!(resolve_assume_power_mw(60_000, 75_000, 75_000, 0), 60_000);
+        assert_eq!(
+            resolve_assume_power_mw(60_000, 75_000, 75_000, 200_000),
+            75_000
+        );
     }
 
     #[test]
