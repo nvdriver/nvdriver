@@ -190,7 +190,7 @@ impl Governor {
         (sum / count as u64) as u32
     }
 
-    // Stock divergence SD-5469: the cap is kept host-side (see the module doc).
+    // Stock divergence SD-5108: the cap is kept host-side (see the module doc).
     pub fn tick(&mut self, input: Input) -> Decision {
         let Some(cap) = input.cap_mw else {
             let released = self.ceiling != NONE;
