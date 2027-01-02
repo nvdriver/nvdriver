@@ -11208,8 +11208,8 @@ static LIST_HEAD(nv_rs_rmapi_io_files);
 
 /* The node lock serializes allocation and final backing release. Retiring a
  * window closes the mmap authorization but existing VMAs retain the aperture. */
-bool nv_rs_rmapi_os_register_window(u32 gpu, u64 offset, bool retire);
-bool nv_rs_rmapi_os_register_window(u32 gpu, u64 offset, bool retire)
+bool nv_rs_rmapi_os_register_window(u32 gpu, u64 offset, u64 bytes, bool retire);
+bool nv_rs_rmapi_os_register_window(u32 gpu, u64 offset, u64 bytes, bool retire)
 {
     struct nv_rs_rmapi_file *context;
     bool busy = false;
@@ -11217,7 +11217,7 @@ bool nv_rs_rmapi_os_register_window(u32 gpu, u64 offset, bool retire)
     mutex_lock(&nv_rs_rmapi_io_lock);
     list_for_each_entry(context, &nv_rs_rmapi_io_files, io_link) {
         if (!context->register_window || context->register_gpu != gpu ||
-            context->register_offset != offset)
+            context->register_offset < offset || context->register_offset - offset >= bytes)
             continue;
         if (retire)
             context->register_retired = true;

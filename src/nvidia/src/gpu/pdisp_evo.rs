@@ -393,7 +393,14 @@ pub fn allocate_evo_pio_channel<R: RegisterIo, D: FnMut(u32)>(
         return Err(status::NOT_SUPPORTED);
     }
     io.write32(chnctl, CHNCTL_PIO_ALLOCATION_ALLOCATE)?;
-    poll_idle(io, chnctl, CHNCTL_PIO_STATE_IDLE, max_iters, delay_us, delay)
+    poll_idle(
+        io,
+        chnctl,
+        CHNCTL_PIO_STATE_IDLE,
+        max_iters,
+        delay_us,
+        delay,
+    )
 }
 
 /// Decoded active mode geometry from the EVO Core ARMED head register bank

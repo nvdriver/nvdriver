@@ -11213,7 +11213,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             if access == memory::RegisterAccess::ReadWrite
                 && !self.memory.has_register_window(gpu, offset, bytes)
             {
-                os.retire_register_window(gpu, offset);
+                os.retire_register_window(gpu, offset, bytes);
             }
             return;
         }
@@ -16609,13 +16609,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::INVALID_OBJECT_PARENT;
         };
         use crate::gpu::display::DisplayProfile;
-        if (DisplayProfile::is_evo_sf_user_class(object.class)
-            || DisplayProfile::is_evo_channel_class(object.class))
+        if access == memory::RegisterAccess::ReadWrite
+            && DisplayProfile::is_register_window_display_class(object.class)
             && (self
                 .classes
                 .memory
                 .has_register_window(device.gpu_id, offset, bytes)
-                || self.os.register_window_busy(device.gpu_id, offset))
+                || self.os.register_window_busy(device.gpu_id, offset, bytes))
         {
             return status::STATE_IN_USE;
         }

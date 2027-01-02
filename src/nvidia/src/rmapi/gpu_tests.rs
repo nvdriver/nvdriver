@@ -24440,11 +24440,13 @@ mod pr10_tests {
             self.register_access = Some(access);
             Ok(0x60_0000_0000 + offset)
         }
-        fn retire_register_window(&mut self, gpu: u32, offset: u64) {
+        fn retire_register_window(&mut self, gpu: u32, offset: u64, _bytes: u64) {
             self.retired_windows.push((gpu, offset));
         }
-        fn register_window_busy(&mut self, gpu: u32, offset: u64) -> bool {
-            self.mapped_windows.contains(&(gpu, offset))
+        fn register_window_busy(&mut self, gpu: u32, offset: u64, bytes: u64) -> bool {
+            self.mapped_windows
+                .iter()
+                .any(|&(id, start)| id == gpu && start >= offset && start - offset < bytes)
         }
         fn retain_shared_pages(&mut self, pages: OsToken) -> nv_rs_abi::NvStatus {
             if self.fail_retain_shared {
@@ -40939,6 +40941,45 @@ mod pr10_tests {
             Some(Kind::BinaryApi)
         );
         assert!(node.classes.memory.find(cl, h_gsp_base).is_none());
+
+        // NvDisplay SFUSER is exclusive, while capabilities can be shared.
+        dev0_p2[0..4].copy_from_slice(&4u32.to_le_bytes());
+        let (st, dev4_2) = alloc_for_client(&mut node, &who2, cl2, cl2, CLASS_DEVICE, &dev0_p2);
+        assert_eq!(st, status::OK.0);
+        let (st, sub4_2) =
+            alloc_for_client(&mut node, &who2, cl2, dev4_2, CLASS_SUBDEVICE, &[0u8; 4]);
+        assert_eq!(st, status::OK.0);
+        assert_eq!(alloc(&mut node, &who, sub4, 0xc671, &[]).0, status::OK.0);
+        assert_eq!(
+            alloc_for_client(&mut node, &who2, cl2, sub4_2, 0xc671, &[]).0,
+            status::STATE_IN_USE.0
+        );
+        let (st, nv_disp) = alloc(&mut node, &who, dev4, 0xc670, &[]);
+        assert_eq!(st, status::OK.0);
+        let (st, disp4_2) = alloc_for_client(&mut node, &who2, cl2, dev4_2, 0xc670, &[]);
+        assert_eq!(st, status::OK.0);
+        assert_eq!(alloc(&mut node, &who, nv_disp, 0xc673, &[]).0, status::OK.0);
+        assert_eq!(
+            alloc_for_client(&mut node, &who2, cl2, disp4_2, 0xc673, &[]).0,
+            status::OK.0
+        );
+
+        // A surviving VMA in the last page of the core aperture blocks reuse.
+        retry[4..8].copy_from_slice(&disp4_2.to_le_bytes());
+        retry[12..16].copy_from_slice(&0xc67du32.to_le_bytes());
+        os.mapped_windows.push((0x2a00, 0x68_f000));
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut no_eng,
+                who2,
+                escape::RM_ALLOC,
+                &mut retry,
+                &mut [0u8; 40],
+            ),
+            status::STATE_IN_USE.0
+        );
     }
 
     /// Stock `CONVERT_TO_V2` / `ctrlparamAcquire` boundary table (`rmapi_deprecated_control.c`
