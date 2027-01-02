@@ -319,18 +319,19 @@ fn clock_row<R: FnMut(u32) -> Option<u32>>(
 }
 
 /// One limit record of the PLL Info Table, clocks in kHz.
-struct Limits {
-    reference: u64,
-    vco: RangeInclusive<u64>,
-    input: RangeInclusive<u64>,
-    m: RangeInclusive<u64>,
-    n: RangeInclusive<u64>,
-    p: RangeInclusive<u64>,
+#[derive(Clone, Debug)]
+pub(super) struct Limits {
+    pub(super) reference: u64,
+    pub(super) vco: RangeInclusive<u64>,
+    pub(super) input: RangeInclusive<u64>,
+    pub(super) m: RangeInclusive<u64>,
+    pub(super) n: RangeInclusive<u64>,
+    pub(super) p: RangeInclusive<u64>,
 }
 
 impl Limits {
     /// The input dividers M that keep `clock / M` inside the input limits. All of them are at least 1.
-    fn dividers(&self, clock: u64) -> RangeInclusive<u64> {
+    pub(super) fn dividers(&self, clock: u64) -> RangeInclusive<u64> {
         let low = clock / (self.input.end() + 1) + 1;
         let high = clock.checked_div(*self.input.start()).unwrap_or(u64::MAX);
         low.max(*self.m.start())..=high.min(*self.m.end())
@@ -338,7 +339,9 @@ impl Limits {
 }
 
 /// The PLL Info Table 0x40 behind BIT 'C'.
-fn pll_table<R: FnMut(u32) -> Option<u32>>(image: &mut VbiosImage<R>) -> Result<Table, Refusal> {
+pub(super) fn pll_table<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+) -> Result<Table, Refusal> {
     let token = image
         .token(BitTokenId::Clock, 1..=2, 14)
         .map_err(Refusal::PllPointer)?;
@@ -354,18 +357,37 @@ fn pll_table<R: FnMut(u32) -> Option<u32>>(image: &mut VbiosImage<R>) -> Result<
         .map_err(Refusal::PllTable)
 }
 
+/// The first entry of this PLL.
+pub(super) fn pll_row<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+    table: Table,
+    id: u8,
+) -> Result<u32, Refusal> {
+    image.find(table, id).map_err(|error| match error {
+        VbiosError::Absent => Refusal::PllEntry(id),
+        error => error.into(),
+    })
+}
+
 /// The first limit record of the first entry of this PLL.
 fn pll_limits<R: FnMut(u32) -> Option<u32>>(
     image: &mut VbiosImage<R>,
     table: Table,
     id: u8,
 ) -> Result<Limits, Refusal> {
-    let row = image.find(table, id).map_err(|error| match error {
-        VbiosError::Absent => Refusal::PllEntry(id),
-        error => error.into(),
-    })?;
+    let row = pll_row(image, table, id)?;
+    pll_record(image, row, id, 0)
+}
+
+/// The limit record `offset` bytes after the first one of the entry at `row`.
+pub(super) fn pll_record<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+    row: u32,
+    id: u8,
+    offset: u32,
+) -> Result<Limits, Refusal> {
     let record = image.u16(row + 1)?;
-    let record = image.relocate(record.into())?;
+    let record = image.relocate(record.into())? + offset;
     let record: [u8; 14] = image.bytes(record)?;
     let reference = u64::from(image.u16(row + 9)?) * 1000;
     if reference == 0 {
