@@ -19,8 +19,9 @@
 //!
 //! The test replays a stock start of a GTX 750 Ti access by access.
 //!
-//! Stock divergence SD-5667: a PRI fault or a lost bus in a read of this file, and a DMA wait
-//! that expires, stop the start. Stock uses the word, or starts the Falcon without its loader.
+//! Stock divergence SD-5667: a PRI fault or a lost bus in a register that this file waits for or
+//! writes back, a DMA wait that expires and a layout that does not fit stop the start. Stock uses
+//! the word and the layout as they are, or starts the Falcon without its loader.
 use super::{
     wait_until, Inputs, Io, PortIo, CPUCTL, CTXACK, INVALID_STATE, IRQMCLR, IRQMCLR_ALL, IRQSCLR,
     IRQ_CONTEXT_SWITCH, PMU_BASE, REG_1221FC, TIMEOUT, UNBIND_REQUEST,
