@@ -1,8 +1,8 @@
 # Field report: two Tesla P40 (GP102) in a KVM guest, coexistence mode, master + #545
 
-Status: **`master` loads but cannot run CUDA on GP102 (FECS/ACR gap, self-diagnosed); #545 runs the full CUDA checklist clean. The card never leaves P8 under any load tested, including 99 % SM compute.** Written 2027-01-01 against `master` `3f19491c137b2bbf32e6da94cc3ec6cacc6b01ae` and #545 head `7b1470fa`. This complements the bare-metal dual-P40 report (`FIELD-REPORT-tesla-p40-dual-gp102.md`): this box is a VM without IOMMU, running the stock driver on the second card throughout, on a second VBIOS revision (`86.02.23.00.00` vs `86.02.23.00.01`).
+Status: **`master` loads but cannot run CUDA on GP102 (FECS/ACR gap, self-diagnosed); #545 runs the full CUDA checklist clean. The card never leaves P8 under any load tested, including 99 % SM compute.** Written 2027-01-01 against `master` `3f19491c137b2bbf32e6da94cc3ec6cacc6b01ae` and #545 head `7b1470fa`. This complements the bare-metal dual-P40 report (`FIELD-REPORT-tesla-p40-dual-gp102.md`): this box is a VM without IOMMU, running the stock driver on the second card for the coexistence runs, on a second VBIOS revision (`86.02.23.00.00` vs `86.02.23.00.01`).
 
-All results are live-silicon runs on the machine described, except the offline gate. The runs were scripted and this report was written with an AI agent from the run logs. Corrections are welcome.
+All results are live-silicon runs on the machine described, except the offline gate. Corrections are welcome.
 
 ## Environment
 
@@ -20,7 +20,7 @@ GPU1 P0 1303 MHz / 3615 MHz, 55 °C, 51.4 W idle-ish. Both cards healthy.
 
 ## Offline gate
 
-`make modules` + `tools/check_kernel_module.py` (`passed: true`, `largest_stack` 1016) and the offline suite (fmt, clippy, `cargo test --workspace`, `audit-codegen`, `check_native_codegen.py`, `test_gate_cases.py`, `test_kernel_archive.py`): 8/8 PASS on both commits. These eight named checks are what we ran; they are not the repo's full offline gate. `tools/validate_all.sh --offline` was attempted and timed out at 590 s with pre-existing `test_driver_bench` failures (7 failures + 7 errors, reproduced on clean master), so it is reported as attempted-not-passed rather than counted.
+The following named offline checks PASS on both commits, numbered so nothing can miscount (`make modules` and its verification are one item): (1) `make modules` + `tools/check_kernel_module.py` (`passed: true`, `largest_stack` 1016), (2) `fmt`, (3) `clippy`, (4) `cargo test --workspace`, (5) `audit-codegen`, (6) `check_native_codegen.py`, (7) `test_gate_cases.py`, (8) `test_kernel_archive.py`. These named checks are what we ran; they are not the repo's full offline gate. `tools/validate_all.sh --offline` was attempted and timed out at 590 s with pre-existing `test_driver_bench` failures (7 failures + 7 errors, reproduced on clean master), so it is reported as attempted-not-passed rather than counted.
 
 ## Load (both branches)
 
@@ -85,8 +85,8 @@ reports 24576), `ctx_create` 0.051/0.063/0.069 s, 64 MiB fill+verify `mismatches
 Under **every** load tested the card stayed `P8, 544 MHz SM / 405 MHz mem`:
 
 1. Copy-engine D2D (10 s sustained): P8 throughout, 39 °C.
-2. Genuine compute — sm_60 FMA-burn cubin (`ptxas`-compiled PTX failed `cuModuleLoadData` with
-rc=218, `CUDA_ERROR_INVALID_IMAGE`; a pre-compiled sm_60 cubin loaded and ran — whether JIT is
+2. Genuine compute — sm_60 FMA-burn cubin (the raw PTX source text passed to `cuModuleLoadData` returned
+rc=218, `CUDA_ERROR_INVALID_IMAGE`; the `ptxas`-produced sm_60 cubin from that same PTX loaded and ran — whether JIT is
 unsupported or the PTX path fails for another reason is not established here), 256 blocks × 1024
 threads, 280 launches / 15 s, `nvidia-smi` showing 99 % SM util: P8 throughout, 48→49 °C.
 3. With `gp107_pmu_runtime_clock_control=1` on #545 `7b1470fa` (`sudo insmod kernel-open/nvidia_rs.ko pci_target=0000:05:00.0 runtime_engines=1 driver_version=580.178.04 gp107_pmu_runtime_clock_control=1`): the card *opens* at P0 (1480/1251 MHz) but drops to
@@ -100,7 +100,7 @@ Host-side `lspci` on the physical link (the guest view is virtualized): stock ho
 
 ## Benchmark (same GPU, same kernel, `--quick`, GPU idle)
 
-Captured with `tools/driver_bench.py` per [docs/DRIVER_BENCHMARK.md](DRIVER_BENCHMARK.md); scrubbed bundle at [benchmarks/results/pascal/tesla-p40-20270101-addf4f74.json](../benchmarks/results/pascal/tesla-p40-20270101-addf4f74.json). A = stock 580.196.11 [O], B = #545 `7b1470fa` (live silicon). Note: `driver_bench.py` refuses to run in coexistence mode — `loaded_module()` requires exactly one of {`nvidia`, `nvidia_rs`} in `/proc/modules` — so the B capture needed a full-takeover window. The first-touch/VRAM-touch regressions may be partly explained by the P8/405 MHz floor above; that is a possible partial cause only. The rest of the slowdown, including the transfer-rate and D2D regressions, is unexplained. Two flags for maintainers: (1) the bench's `d2d_gbps` (32 MiB `cuMemcpyDtoD_v2`, 93.5 → 0.334 GB/s) is a different measurement shape from the checklist's 64 MiB × 50 D2D (13.3 GB/s payload on the same #545 build) — 40× slower than the checklist figure on the same driver, unexplained, possibly bench-path-specific; (2) the host-side physical link measured `2.5GT/s x4 (downgraded)` while `nvidia_rs` held the card versus `8GT/s x4` under stock (see the [PR #3320 comment](https://github.com/nvdriver/nvdriver/pull/3320#issuecomment-8288066184) thread), so the PCIe-transfer metrics (`pageable/pinned h2d/d2h`) carry up to ~4× link-state confound; the link state was not controlled for the on-device metrics (D2D, VRAM alloc/touch) either, so they are not shown to be unaffected by it.
+Captured with `tools/driver_bench.py` per [docs/DRIVER_BENCHMARK.md](DRIVER_BENCHMARK.md); scrubbed bundle at [benchmarks/results/pascal/tesla-p40-20270101-addf4f74.json](../benchmarks/results/pascal/tesla-p40-20270101-addf4f74.json). A = stock 580.196.11 [O], B = #545 `7b1470fa` (live silicon). Userspace note for self-containment: arm A ran on stock userspace `580.196.11`; arm B ran through `tools/rmapi_namespace_launcher.py` with `580.178.04`-matching userspace against the `580.178.04`-declared `nvidia_rs`, so the arms differ in userspace version as well as driver. Note: `driver_bench.py` refuses to run in coexistence mode — `loaded_module()` requires exactly one of {`nvidia`, `nvidia_rs`} in `/proc/modules` — so the B capture needed a full-takeover window. The first-touch/VRAM-touch regressions may be partly explained by the P8/405 MHz floor above; that is a possible partial cause only. The rest of the slowdown, including the transfer-rate and D2D regressions, is unexplained. Two flags for maintainers: (1) the bench's `d2d_gbps` (32 MiB `cuMemcpyDtoD_v2`, 93.5 → 0.334 GB/s) is a different measurement shape from the checklist's 64 MiB × 50 D2D (13.3 GB/s payload on the same #545 build) — 40× slower than the checklist figure on the same driver, unexplained, possibly bench-path-specific; (2) the host-side physical link measured `2.5GT/s x4 (downgraded)` while `nvidia_rs` held the card versus `8GT/s x4` under stock (see the [PR #3320 comment](https://github.com/nvdriver/nvdriver/pull/3320#issuecomment-8288066184) thread), so the PCIe-transfer metrics (`pageable/pinned h2d/d2h`) carry up to ~4× link-state confound; the link state was not controlled for the on-device metrics (D2D, VRAM alloc/touch) either, so they are not shown to be unaffected by it.
 
 **A** · nvidia 580.196.11 Tesla P40 (pascal, compute 6.1, 24400 MiB, 10de:1b38)  
 Benchmark tool 3 · git `3f19491c137b2bbf32e6da94cc3ec6cacc6b01ae`  
