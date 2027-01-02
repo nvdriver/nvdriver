@@ -1032,6 +1032,15 @@ impl SystemView for GpuTable {
             .and_then(|gpu| gpu.facts.as_ref()?.maxwell_pascal_chip())
             .is_some_and(|chip| !chip.id.has_p2p_mailbox())
     }
+    fn pcie_p2p_caps(&self, gpu_id: u32) -> crate::rmapi::client::PcieP2pCaps {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .and_then(|gpu| gpu.facts.as_ref())
+            .map(|facts| facts.pcie_p2p)
+            .unwrap_or_default()
+    }
     fn pcie_p2p_status(&self, gpu_a: u32, gpu_b: u32) -> PcieP2pStatus {
         let Some((a, b)) = self.slot_of_gpu(gpu_a).zip(self.slot_of_gpu(gpu_b)) else {
             return PcieP2pStatus::Unsupported;

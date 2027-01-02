@@ -1033,8 +1033,9 @@ fn apply_ga10x_vbios_facts(facts: &mut GpuFacts, gpu_id: u32, vbios: &Ga10xVbios
 }
 
 /// The facts of a GA10x GPU run by GSP-RM (`ga10x.rs`): the user video-memory range of its heap split and the UUID
-/// GSP-RM reports (the UVM node finds GPUs by UUID), its GC6 / GC-OFF support for `/proc/.../power`, and the
-/// VBIOS-derived board facts read before the boot. The caller holds the RM API node's lock.
+/// GSP-RM reports (the UVM node finds GPUs by UUID), its GC6 / GC-OFF support for `/proc/.../power`, the
+/// VBIOS-derived board facts read before the boot, and GSP-RM's PCIe P2P statuses of the GPU (the P2P caps controls).
+/// The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_facts(
     gpu_id: u32,
@@ -1046,6 +1047,7 @@ pub(crate) unsafe fn ga10x_facts(
     gcx: nv_rs_core::gpu::ga10x_gsp::GcxSupport,
     vbios: &Ga10xVbiosFacts,
     bar1_mappable_end: u64,
+    pcie_p2p: nv_rs_core::rmapi::client::PcieP2pCaps,
 ) {
     unsafe {
         nv_rs_rmapi_set_gcx_support(gpu_id, gcx.gc6(), gcx.gcoff());
@@ -1056,6 +1058,7 @@ pub(crate) unsafe fn ga10x_facts(
         if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
             facts.mobile = mobile;
+            facts.pcie_p2p = pcie_p2p;
             if let Some(uuid) = uuid {
                 facts.uuid = uuid;
             }
@@ -20496,9 +20499,15 @@ fn ga10x_facts_publishes_vbios_facts_from_prom() {
             GcxSupport::default(),
             &vbios,
             0,
+            nv_rs_core::rmapi::client::PcieP2pCaps {
+                read: 1,
+                write: 1,
+                ..Default::default()
+            },
         );
     }
     let facts = unsafe { (*raw).gpus.facts(gpu_id) }.expect("facts");
+    assert_eq!((facts.pcie_p2p.read, facts.pcie_p2p.write), (1, 1));
     assert_eq!(
         (facts.bios_version, facts.bios_oem_version),
         (0x0102_0304, 0x02)

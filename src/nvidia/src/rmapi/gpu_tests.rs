@@ -3918,6 +3918,41 @@ fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
     assert_eq!(answers([GV100, GV100], true), (0x1b, 0x1b));
 }
 
+/// The statuses GSP-RM reported for a GPU (its facts) reach the one-GPU answers of 0x13a and 0x127 through the GPU
+/// table: none for the GA102 GeForce whose GSP-RM says CHIPSET_NOT_SUPPORTED (1) for both, as stock 620.85.02 answers
+/// on an RTX 3090 [O]; 0x67 for a GPU whose facts keep the zeroed values.
+#[test]
+fn gpu_table_gives_the_self_caps_gsp_rm_reported() {
+    use crate::rmapi::client::{p2p_caps_matrix, p2p_get_caps_v2, PcieP2pCaps};
+    const ID: u32 = 0x0700;
+    for (reported, caps) in [(None, 0x67), (Some((1, 1)), 0), (Some((0, 0)), 0x67)] {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.gpu_id = ID;
+        let mut facts = GpuFacts::new(0x1720_00a1, 0x2204_10de, 0x10de, 0xa1);
+        if let Some((read, write)) = reported {
+            facts.pcie_p2p = PcieP2pCaps {
+                read,
+                write,
+                ..PcieP2pCaps::default()
+            };
+        }
+        gpu.facts = Some(facts);
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut matrix = [0u8; 1352];
+        matrix[0..4].copy_from_slice(&1u32.to_le_bytes());
+        matrix[8..12].copy_from_slice(&ID.to_le_bytes());
+        assert_eq!(p2p_caps_matrix(&node.gpus, &mut matrix), status::OK);
+        assert_eq!(word(&matrix, 0x48), caps, "{reported:?}");
+        let mut v2 = [0u8; 176];
+        v2[0..4].copy_from_slice(&ID.to_le_bytes());
+        v2[0x80..0x84].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(p2p_get_caps_v2(&node.gpus, &mut v2), status::OK);
+        assert_eq!(word(&v2, 0x84), caps, "{reported:?}");
+    }
+}
+
 #[test]
 fn attach_temperature_comes_from_the_chips_die_sensor() {
     use super::node::{attach_register_optional, ATTACH_REGISTERS, ATTACH_TEMPERATURE};

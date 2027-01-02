@@ -3393,6 +3393,9 @@ pub struct GpuFacts {
     /// ZERO_FB SoC, with the SDM display present (true) or iGPU alone (false).
     /// None until confirmed by GSP, and for discrete GPUs.
     pub zero_fb_display: Option<bool>,
+    /// What GSP-RM reported of the GPU's own PCIe P2P at bring-up (`_gpuInitPcieP2PCapability`); the zeroed GPU
+    /// object's values on the GPUs nvdriver runs itself.
+    pub pcie_p2p: crate::rmapi::client::PcieP2pCaps,
 }
 
 /// What is known of the copy-engine class update of KernelCE StateLoad.
@@ -3648,6 +3651,7 @@ impl GpuFacts {
             primary_device: false,
             mobile: false,
             zero_fb_display: None,
+            pcie_p2p: crate::rmapi::client::PcieP2pCaps::default(),
             boot0,
             pci_device_id: device_id,
             pci_subsystem_id: subsystem_id,
