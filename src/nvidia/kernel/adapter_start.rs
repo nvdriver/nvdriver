@@ -5428,6 +5428,36 @@ fn release_gm200_cg_slot(slot_idx: usize) {
     gm107_cg_module_put();
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+type Gm200CgBaseline = crate::ga10x_gsp::Heap<nv_rs_core::gpu::gm200_clock_gating::Gm200CgState>;
+
+/// Claim the matching baseline under the lookup lock. The occupied, pending slot stays
+/// reserved for this restore until it releases the pin or puts the baseline back.
+#[cfg(not(nv_rs_edu_guest))]
+fn claim_gm200_cg_pending(
+    slots: &mut [Gm200CgRecoverySlot; 32],
+    ident: &Gm107DieIdentity,
+) -> Result<Option<(usize, Gm200CgBaseline)>, i32> {
+    let mut ambiguous = false;
+    for (idx, slot) in slots.iter_mut().enumerate() {
+        if !slot.occupied {
+            continue;
+        }
+        if gm107_die_matches(&slot.ident, ident) {
+            if !slot.pending {
+                return Err(-16);
+            }
+            return slot.saved.take().map(|saved| Some((idx, saved))).ok_or(-16);
+        }
+        ambiguous |= slot.pending && gm107_die_may_match_ambiguous(&slot.ident, ident);
+    }
+    if ambiguous {
+        Err(-5)
+    } else {
+        Ok(None)
+    }
+}
+
 /// Starts opt-in GM200 clock gating once after runtime activation (stock divergence SD-2886).
 /// First restores what an earlier session of this die could not; while that fails, the start
 /// fails, so gated values are never saved as a baseline. Returns the recovery slot that
@@ -5454,29 +5484,9 @@ fn start_gm200_cg(
         Ok(ident) => ident,
         Err(err) => return if any_pending { Err(err) } else { Ok(None) },
     };
-    let pending_idx = with_gm200_cg_slots(|slots| -> Result<Option<usize>, i32> {
-        let mut ambiguous = false;
-        for (idx, slot) in slots.iter().enumerate() {
-            if !slot.occupied {
-                continue;
-            }
-            if gm107_die_matches(&slot.ident, &ident) {
-                return if slot.pending && slot.saved.is_some() {
-                    Ok(Some(idx))
-                } else {
-                    Err(-16)
-                };
-            }
-            ambiguous |= slot.pending && gm107_die_may_match_ambiguous(&slot.ident, &ident);
-        }
-        if ambiguous {
-            Err(-5)
-        } else {
-            Ok(None)
-        }
-    })?;
-    if let Some(slot_idx) = pending_idx {
-        restore_gm200_cg_slot(pci, lease, slot_idx)?;
+    let pending = with_gm200_cg_slots(|slots| claim_gm200_cg_pending(slots, &ident))?;
+    if let Some((slot_idx, saved)) = pending {
+        finish_gm200_cg_restore(pci, lease, slot_idx, saved)?;
     }
     // Without a unique identity a failed restore could not be matched to this die later.
     if !enabled || !gm107_die_has_unique_id(&ident) {
@@ -5563,6 +5573,17 @@ fn restore_gm200_cg_slot(
     let Some(saved) = saved else {
         return Err(-16);
     };
+    finish_gm200_cg_restore(pci, lease, slot_idx, saved)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn finish_gm200_cg_restore(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    slot_idx: usize,
+    saved: Gm200CgBaseline,
+) -> Result<(), i32> {
     let result = restore_gm200_cg_session(pci, lease, saved.as_ref());
     if result.is_ok() {
         drop(saved);
@@ -9198,6 +9219,18 @@ mod pm_verify_tests {
         unsafe { fixture_mmio_halt_on_write(ELCG, 0x100) };
         assert_eq!(restore_gm200_cg_slot(gpu.pci, &lease, slot), Err(-5));
         assert_eq!(pins(), pinned);
+
+        // Pause after lookup. A competing start cannot recover this die and free its
+        // slot for another GPU while the first caller holds the baseline.
+        let (claimed, saved) = super::with_gm200_cg_slots(|slots| {
+            let ident = slots[slot].ident;
+            super::claim_gm200_cg_pending(slots, &ident).unwrap().unwrap()
+        });
+        assert_eq!(claimed, slot);
+        assert_eq!(start(CgMode::Off, ElcgMode::Off), Err(-16));
+        assert!(super::with_gm200_cg_slots(|slots| slots[slot].occupied));
+        assert_eq!(pins(), pinned);
+        assert_eq!(super::finish_gm200_cg_restore(gpu.pci, &lease, claimed, saved), Err(-5));
         // SAFETY: as above.
         unsafe { fixture_mmio_halt_on_write(ELCG, 0) };
         assert_eq!(start(CgMode::Off, ElcgMode::Off), Ok(None));
