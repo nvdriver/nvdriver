@@ -34,7 +34,7 @@ class RelocatedLiveLabelsTests(unittest.TestCase):
             "callback": {"name": "placeholder", "offset": 0}, "load_flags": 0,
         }
         capture = {
-            "samples": 2056, "gpu_count": 8, "rejected": [],
+            "schema": 1, "samples": 2056, "gpu_count": 8, "rejected": [],
             "all_gpu_sequences_identical": True, "gpu_groups": [checks] * 8,
             "events": [event] * 2056,
         }
@@ -58,10 +58,11 @@ class RelocatedLiveLabelsTests(unittest.TestCase):
                 "sample": 0, "symbol": "placeholder", "callback_address": "0x1",
             }},
         }]
+        self.label_header = {"schema": 1, "engine_count": 1, "first_gpu_samples": 1}
 
     def validate(self, inputs):
         labels = self.root / "labels.json"
-        labels.write_text(json.dumps({"inputs": inputs, "engines": self.engines}))
+        labels.write_text(json.dumps({**self.label_header, "inputs": inputs, "engines": self.engines}))
         result = subprocess.run(
             [sys.executable, str(SCRIPT), str(self.root), "--labels", str(labels)],
             capture_output=True, text=True, check=False, timeout=60,
@@ -92,6 +93,51 @@ class RelocatedLiveLabelsTests(unittest.TestCase):
                 status, report = self.validate(inputs)
                 self.assertEqual(status, 1)
                 self.assertFalse(report["checks"]["label_input_hash_matches"])
+
+    def assert_only_failed(self, check):
+        dispatch = (self.root / "timestamped-dispatch.json").read_bytes()
+        status, report = self.validate({RECORDED_NAME: sha256(dispatch).hexdigest()})
+        self.assertEqual(status, 1)
+        self.assertFalse(report["passed"])
+        self.assertEqual([name for name, passed in report["checks"].items() if not passed], [check])
+
+    def rewrite_dispatches(self, names, **changes):
+        for name in names:
+            path = self.root / name
+            path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
+
+    def test_unsupported_dispatch_schema_fails(self):
+        for name in ("standalone-dispatch.json", "timestamped-dispatch.json"):
+            for schema in (2, None, True, "1"):
+                with self.subTest(name=name, schema=schema):
+                    self.rewrite_dispatches([name], schema=schema)
+                    self.assert_only_failed("supported_dispatch_schemas")
+            self.rewrite_dispatches([name], schema=1)
+
+    def test_unsupported_label_schema_fails(self):
+        for schema in (2, None, True, "1"):
+            with self.subTest(schema=schema):
+                self.label_header["schema"] = schema
+                self.assert_only_failed("supported_label_schema")
+        del self.label_header["schema"]
+        self.assert_only_failed("supported_label_schema")
+
+    def test_partial_dispatch_fails(self):
+        both = ("standalone-dispatch.json", "timestamped-dispatch.json")
+        complete = json.loads((self.root / both[0]).read_text())
+        for field in ("events", "gpu_groups"):
+            with self.subTest(field=field):
+                self.rewrite_dispatches(both, **{field: complete[field][:1]})
+                self.assert_only_failed("recorded_counts_match_dispatches")
+            self.rewrite_dispatches(both, **{field: complete[field]})
+
+    def test_partial_labels_fail(self):
+        for field in ("engine_count", "first_gpu_samples"):
+            for count in (2, None):
+                with self.subTest(field=field, count=count):
+                    self.label_header[field] = count
+                    self.assert_only_failed("recorded_counts_match_labels")
+            self.label_header[field] = 1
 
 
 if __name__ == "__main__":

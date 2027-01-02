@@ -5,6 +5,12 @@ import hashlib
 import json
 from pathlib import Path
 
+SCHEMA = 1  # written by summarize_original_dispatch.py and gpu_label_live_engines.py
+
+
+def supported_schema(d):
+    return type(d.get("schema")) is int and d["schema"] == SCHEMA
+
 
 def signature(d):
     return [
@@ -31,6 +37,11 @@ def main(argv=None):
     dispatch_bytes = dispatch_path.read_bytes()
     right = json.loads(dispatch_bytes)
     checks = {
+        "supported_dispatch_schemas": all(supported_schema(d) for d in (left, right)),
+        "recorded_counts_match_dispatches": all(
+            d["samples"] == len(d["events"]) and d["gpu_count"] == len(d["gpu_groups"])
+            for d in (left, right)
+        ),
         "both_runs_2056_samples": left["samples"] == right["samples"] == 2056,
         "both_runs_eight_gpu_owners": left["gpu_count"] == right["gpu_count"] == 8,
         "no_unparsed_samples": not left["rejected"] and not right["rejected"],
@@ -50,6 +61,11 @@ def main(argv=None):
                     counts[k] += 1
     checks["no_reported_lost_or_throttled_records"] = not any(counts.values())
     labels = json.loads(a.labels.read_text())
+    checks["supported_label_schema"] = supported_schema(labels)
+    checks["recorded_counts_match_labels"] = (
+        labels.get("engine_count") == len(labels["engines"])
+        and labels.get("first_gpu_samples") == sum(len(obj["callbacks"]) for obj in labels["engines"])
+    )
     # The generator records a source path relative to its checkout. Verify the
     # uniquely identified artifact by content even when the bundle has moved.
     recorded_hashes = [
