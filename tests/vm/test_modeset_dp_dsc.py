@@ -5328,7 +5328,7 @@ int main(void) {{
                    win_log[win_log_n - 1U].m == NVC57E_SW_SET_MCLK_SWITCH && win_log[win_log_n - 1U].d == 1U);
 
             /* Flip from off state emits both NVC57E_SW_SET_MCLK_SWITCH bookends. */
-            c.primary_mem = fb;
+            c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 1920U * 4U; c.fb_format = 10U;
             clear_logs();
             assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
             assert(!dev.heads[0].hw_win_off && dev.heads[0].hw_win_has_surface);
