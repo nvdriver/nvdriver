@@ -8661,6 +8661,28 @@ int main(void) {{
         assert(calls[2].data == 0x1404U && !(calls[2].cmd & NV0073_DP_CMD_FALLBACK_CONFIG));
     }}
 
+    /* Mixed EQ responses wrap to RBR x4. Only the flagged retry succeeds. */
+    reset_mock();
+    {{
+        const u32 expected[] = {{
+            0x0604U, 0x1e02U, 0x1e01U, 0x1404U, 0x1402U, 0x0a04U, 0x0a02U, 0x0604U
+        }};
+        replies[0] = (struct mock_reply){{ .st = 1U, .err = NV0073_DP_ERR_CHANNEL_EQUALIZATION }};
+        for (u32 i = 1U; i < 7U; i++)
+            replies[i] = (struct mock_reply){{
+                .st = 1U, .err = NV0073_DP_ERR_CHANNEL_EQUALIZATION | (1U << NV0073_DP_ERR_CR_DONE_LANE_SHIFT)
+            }};
+        replies[7] = (struct mock_reply){{0}};
+        reply_n = 8U;
+        st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x06U, 4U, &sink, NULL, 0U,
+                               &out_data, &err, 3564000000ULL, 0x1eU, NULL, NULL);
+        assert(st == 0U && out_data == 0x0604U && call_n == sizeof(expected) / sizeof(expected[0]));
+        for (u32 i = 0U; i < call_n; i++) {{
+            assert(calls[i].data == expected[i]);
+            assert(!!(calls[i].cmd & NV0073_DP_CMD_FALLBACK_CONFIG) == (i == call_n - 1U));
+        }}
+    }}
+
     /* RBR x2 cannot carry the mode, but HBR x2 can. */
     reset_mock();
     replies[0].st = 1U;

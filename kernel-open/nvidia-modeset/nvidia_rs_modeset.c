@@ -8494,7 +8494,7 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 	u32 cur_bw = bw, cur_lanes = lanes;
 	u32 rbr_fallback_count = 0U;
 	u32 outer_iters = 0U;
-	u64 tried = 0ULL;
+	u64 tried = 0ULL, pass_tried = 0ULL;
 	bool is_fake_lt = (cmd & NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) != 0U;
 	bool did_same_rate_fallback = false;
 	bool sink_trained = false;
@@ -8565,9 +8565,10 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 		if (!is_fake_lt &&
 		    (last_err & (NV0073_DP_ERR_CLOCK_RECOVERY | NV0073_DP_ERR_CHANNEL_EQUALIZATION)) != 0U) {
 			u32 next_bw = cur_bw, next_lanes = cur_lanes;
-			bool fell_back = true, reduce_lane_cnt = false;
+			bool fell_back = true, reduce_lane_cnt = false, wrapped = false;
 
-			tried |= 1ULL << (cur_bw + cur_lanes / 2U);
+			pass_tried |= 1ULL << (cur_bw + cur_lanes / 2U);
+			tried |= pass_tried;
 
 			if ((last_err & NV0073_DP_ERR_CLOCK_RECOVERY) != 0U) {
 				if (cur_bw != 0x06U) {
@@ -8588,6 +8589,9 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 					rbr_fallback_count++;
 					/* Stock displayport.h:870 NV_DP_RBR_FALLBACK_MAX_TRIES = 3. */
 					fell_back = cr_lanes != 0U && rbr_fallback_count < 3U;
+					/* Only bounded RBR recovery starts a new ladder pass. */
+					if (fell_back)
+						pass_tried = 0ULL;
 				}
 			}
 			if (fell_back && (last_err & NV0073_DP_ERR_CHANNEL_EQUALIZATION) != 0U) {
@@ -8599,10 +8603,13 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 					    kms_dp14_lower_config(&next_bw, &next_lanes, init_lanes,
 								  reduce_lane_cnt, 0ULL);
 			}
-			/* SD-21: advance past infeasible steps without training them. */
+			/* SD-21: skip visited and infeasible steps within this pass. */
 			while (fell_back &&
-			       (!kms_dp14_cfg_carries(next_bw, next_lanes, req_bps) ||
+			       ((pass_tried & (1ULL << (next_bw + next_lanes / 2U))) ||
+				!kms_dp14_cfg_carries(next_bw, next_lanes, req_bps) ||
 				(fits && !fits(ctx, next_bw, next_lanes)))) {
+				if (next_bw == init_bw && next_lanes == init_lanes)
+					wrapped = true;
 				if (!reduce_lane_cnt && next_bw == 0x06U)
 					fell_back = false;
 				else
@@ -8634,6 +8641,12 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 				kms_fail(st, "dpy 0x%x: DP_CTRL err=0x%x; falling back to bw=0x%x lanes=%u",
 					 dpy_id, last_err, cur_bw, cur_lanes);
 				continue;
+			}
+			/* A wrap back to the original request gets only its fallback retry. */
+			if (wrapped) {
+				cur_bw = init_bw;
+				cur_lanes = init_lanes;
+				data = (cur_bw << 8) | (cur_lanes & 0x1fU) | ((target & 0xfU) << 19);
 			}
 			/* stock divergence SD-21: no usable step is left (an uncompressed SST
 			 * link often starts at the lowest rate that carries the mode), so keep
