@@ -23621,7 +23621,7 @@ fn gp100_thermal_has_no_policy_and_gv100_requires_hbm_sample() {
     assert_eq!(params[0x027], 0xff);
     assert_eq!(word(&params, 0x038), 0xffff_d800);
     assert_eq!(word(&params, 0x500), 0);
-    v100.facts().temp_celsius = 52;
+    v100.facts().set_temp_celsius(Some(52));
     let mut values = std::vec![0u8; 1832];
     crate::le::set::u32(&mut values, 4, 0x1000_0000);
     assert_eq!(
@@ -23641,7 +23641,7 @@ fn gp100_thermal_has_no_policy_and_gv100_requires_hbm_sample() {
     assert_eq!(word(&values, 4), 3);
     assert_eq!(word(&values, 0x64c), 0);
     // A missing core sample must not make a valid HBM-only query fail.
-    v100.facts().temp_celsius = 0;
+    v100.facts().set_temp_celsius(None);
     v100.facts().hbm_celsius = Some(61);
     crate::le::set::u32(&mut values, 4, 0x1000_0000);
     assert_eq!(v100.control(0x2080_853b, &mut values), status::OK.0);

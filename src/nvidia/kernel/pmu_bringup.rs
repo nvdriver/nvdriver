@@ -8955,7 +8955,8 @@ impl HbmTherm {
         }
         let saved = *field!(io, budget);
         *field!(io, budget) = None;
-        let (st, reply) = runtime_pmu_therm_load(io, gpu_id, true);
+        let mut sent = false;
+        let (st, reply) = runtime_pmu_therm_load(io, gpu_id, Some(&mut sent));
         let rc = pmu_require_clean_reply(io, gpu_id, st, reply);
         *field!(io, budget) = saved;
         if rc == 0 {
@@ -8964,7 +8965,10 @@ impl HbmTherm {
             result.running = true;
             result.poll(io, gpu_id);
         } else {
-            crate::rmapi_node::publish_hbm_temperature(gpu_id, 0);
+            // Without a command to the PMU, the direct reader stays the source.
+            if sent {
+                crate::rmapi_node::publish_hbm_temperature(gpu_id, 0);
+            }
             // SAFETY: the logger consumes only scalar values.
             unsafe { nv_rs_pmu_power_log(gpu_id, 81, rc, 0, 0) };
         }
@@ -9060,6 +9064,7 @@ fn stage_therm_entries<const N: usize>(
 /// Uploads `THERM_DEVICE[0]` (internal GPU TSENSE, `0x22`) and `THERM_CHANNEL[0..16]`
 /// (`0x23`, bound to `THERM_DEVICE[0]`) to `RM_PMU_UNIT_THERM` (`0x14`).
 /// The optional HBM reader adds devices 11–15 and channels 24–28 to the same SETs.
+/// Its `hbm_sent` becomes true once the PMU was sent the device group.
 ///
 /// Required before `VOLT_LOAD` whenever `PWR_DEVICE_BA14HW` + `PWR_EQUATION_LEAKAGE`
 /// are active (`v100_pmu_power=1`): after `VOLT_SET_VOLTAGE` updates the rail, PMGR
@@ -9076,9 +9081,10 @@ fn stage_therm_entries<const N: usize>(
 fn runtime_pmu_therm_load(
     io: &mut PmuIo<'_, '_>,
     gpu_id: u32,
-    hbm: bool,
+    hbm_sent: Option<&mut bool>,
 ) -> (u32, pmu_fbq::PmuFanLoadReply) {
     use nv_rs_core::gpu::gv100_hbm_therm as h;
+    let hbm = hbm_sent.is_some();
     let accepted = pmu_fbq::PmuFanLoadReply::AckOk;
     let not_sent = |st| (st, pmu_fbq::PmuFanLoadReply::Rejected(st));
     if *field!(io, therm_loaded) {
@@ -9129,6 +9135,9 @@ fn runtime_pmu_therm_load(
         false,
         pmu_volt::THERM_DEVICE_ENTRY_BYTES,
     );
+    if let Some(sent) = hbm_sent {
+        *sent = field!(io, transport).last_execute_published();
+    }
     if td_st != 0 {
         return (td_st, td_reply);
     }
@@ -9322,7 +9331,7 @@ fn runtime_pmu_fan_start(io: &mut PmuIo<'_, '_>) -> bool {
 #[inline(never)]
 fn pmu_fan_start_commands(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> (u32, u32) {
     // The voltage load sent them, unless it is off or ended early.
-    let (mut step, mut status) = (3, runtime_pmu_therm_load(io, gpu_id, false).1.status());
+    let (mut step, mut status) = (3, runtime_pmu_therm_load(io, gpu_id, None).1.status());
     let Some(mut fan) = field!(io, fan).take() else {
         return (3, pmu_fbq::INVALID_STATE.0);
     };
@@ -10345,7 +10354,7 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     // Upload THERM_DEVICE[0] (GPU TSENSE) + THERM_CHANNEL[0..16] before VOLT_LOAD so
     // PMGR's BA14HW / PWR_EQUATION_LEAKAGE evaluator (`0x19b72`) never halts after a
     // live voltage change.
-    let (therm_st, _) = runtime_pmu_therm_load(io, gpu_id, false);
+    let (therm_st, _) = runtime_pmu_therm_load(io, gpu_id, None);
     if therm_st != 0 {
         return (therm_st, 0x0800_0000 | (therm_st & 0xff));
     }

@@ -88,6 +88,7 @@ Use `v100_hbm_temperature=1` with `v100_pmu_volt=0`, `v100_power_balance=0`
 and no `v100_p0_volt_uv` override. This leaves the voltage rail at boot
 settings and keeps the voltage controller from owning the THERM groups.
 The PMU reader also requires that fan setup has left the THERM groups free.
+Otherwise the direct stack readings stay in use.
 It does not require any HBM clock override. Check with
 `nvidia-smi --query-gpu=temperature.gpu,temperature.memory --format=csv`.
 

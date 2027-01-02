@@ -3971,6 +3971,30 @@ fn a_therm_group_that_cannot_be_staged_ends_the_fan_start() {
     });
 }
 
+/// Only a load that reached the PMU takes the memory temperature from the direct reader.
+#[test]
+fn an_hbm_therm_load_reports_whether_the_pmu_was_sent_a_group() {
+    for (name, loaded, staged, mode, want, want_sent, posts) in [
+        ("already loaded", true, true, None, pmu_fbq::INVALID_STATE.0, false, 0),
+        ("not staged", false, false, None, 0x86, false, 0),
+        ("refused", false, true, Some(Mode::Fw(1)), 0x56, true, 1),
+        ("accepted", false, true, None, 0, true, 2),
+    ] {
+        reset_logs();
+        let state = State::default();
+        let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let io = &mut PmuIo::started(&state, &rpc);
+        state.therm_loaded.replace(loaded);
+        if !staged {
+            io.surface.truncate(pmu_volt::SS_OFF_THERM_DEVICE_SET as usize + 4);
+        }
+        io.therm_set_mode = mode.map(|mode| (pmu_volt::CLASS_THERM_DEVICE, mode));
+        let mut sent = false;
+        assert_eq!(runtime_pmu_therm_load(io, 0, Some(&mut sent)).0, want, "{name}");
+        assert_eq!((sent, io.posts.len()), (want_sent, posts), "{name}");
+    }
+}
+
 #[test]
 fn a_stopped_pmu_gives_0xc0_for_the_first_step_that_is_not_sent() {
     for (therm_loaded, step) in [(false, 3), (true, 4)] {
