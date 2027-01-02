@@ -5588,6 +5588,23 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::has_power_governor`, comment `stock divergence SD-155`).
 - **Status:** open. Add a chip to `has_power_governor` when it gets a governor.
 
+### SD-5108: the GP100 board power cap is a host-side governor over clock rungs, not a PMU power policy
+
+- **Stock:** 580.178.04 stores and applies the limit of `nvidia-smi -pl` (`0x2080e61e`, `_nv058597rm`, `_nv051704rm`; see
+  SD-155) through its PMGR power policies (class 0x29).
+- **nvdriver:** `gp100_power_cap::Governor` takes one board power reading per second and averages five at a settled rung.
+  Above the cap it lowers the ceiling of the application clock limit by one rung, never below the floor rung (797 MHz).
+  It raises the ceiling by one rung after 20 s at least 10 W below the cap, or after 120 s into the rung it last left for
+  being over. Without readings it holds the ceiling. It writes no register and asks for no voltage. No kernel path calls
+  it yet, so a power limit on a P100 is still refused (SD-155).
+- **Why:** the class 0x29 policies halt the PMU firmware under nvdriver's GP100 clock plan, as the module comment states;
+  this tree holds no recording of that halt.
+- **Stock's likely reason:** guess: a loop in the PMU reacts faster and does not depend on the host CPU.
+- **Suspect it when:** once it is wired up, a P100 exceeds its cap for some seconds after a load step, stays above it at
+  797 MHz, or regains its clocks slowly after the load drops.
+- **Code:** `src/nvidia/src/gpu/gp100_power_cap.rs` (`Governor::tick`, comment `stock divergence SD-5108`).
+- **Status:** open. Library only, not run on hardware.
+
 ### SD-163: power policy replies of a board without a limit or without a decoded table
 
 - **Stock:** 580.178.04 answers `0x2080a618` and `0x2080a61c` from the VBIOS Power Policy Table and lists its
