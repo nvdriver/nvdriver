@@ -706,6 +706,7 @@ pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
     matches!(r620_resized_control(cmd), Some(s) if s == size)
         || matches!(r610_resized_control(cmd), Some(s) if s == size)
         || matches!(r595_resized_control(cmd), Some(s) if s == size)
+        // The shared matcher admits R470 layouts without a release check (stock divergence SD-5551).
         || matches!(r470_resized_control(cmd), Some(s) if s == size)
 }
 

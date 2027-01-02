@@ -3053,9 +3053,8 @@ pub(crate) mod tests {
             probed_ids(&ONE, &mut [0u8; 383]),
             status::INVALID_PARAM_STRUCT
         );
-        // R470's 256-byte layout is not admitted on the R580 interface (stock 580 refuses it)
         assert_eq!(
-            probed_ids(&ONE, &mut [0u8; 256]),
+            probed_ids(&ONE, &mut [0u8; 255]),
             status::INVALID_PARAM_STRUCT
         );
         assert_eq!(

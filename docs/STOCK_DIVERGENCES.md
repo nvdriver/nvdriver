@@ -4307,6 +4307,19 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 
 ## RM API objects
 
+### SD-5551: R470 control sizes on the R580 interface
+- **Stock:** 580.178.04 refuses the 256-byte `GPU_GET_PROBED_IDS` block. See the 384-byte
+  `0x0000_0214` layout in `rmapi/client.rs` and the stock rejection recorded in the
+  original `short_param_buffers_return_invalid_param_struct` test.
+- **nvdriver:** The shared size matcher accepts the R470 table sizes regardless of caller
+  release. The local probed-ID handler returns the two ID arrays for 256 bytes.
+- **Why:** Support the R470 layouts before R470 version admission is enabled.
+- **Stock's likely reason:** Strict size validation likely ensures space for the third array.
+- **Suspect it when:** A 580 caller gets success for a 256-byte probe where stock rejects it.
+- **Code:** `src/nvidia/src/rmapi/server.rs` (`resized_control_matches`),
+  `src/nvidia/src/rmapi/client.rs` (`probed_ids`).
+- **Status:** open.
+
 ### SD-4961: `reconstruct_split_64` saturates high-32 subtraction instead of wrapping
 - **Stock:** 580.178.04 `_semsurfGetValue` (`0x269700`) subtracts `1ULL << 32` using wrapping unsigned `NvU64` arithmetic when `(max_val & 0xffff_ffff) < lo`.
 - **nvdriver:** `reconstruct_split_64` uses `saturating_sub(0x1_0000_0000)` so a stale/uninitialized `max_val < 2^32` with `lo > max_val` saturates to `lo`.
