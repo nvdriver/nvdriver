@@ -1275,9 +1275,14 @@ static void test_platform_hwmon_live_poll(void)
 static void test_runtime_fault_poll(void)
 {
     struct nv_rs_platform_gpu g = {0};
+    struct platform_device pdev = {0};
     unsigned int calls = nv_rs_mock_runtime_services;
 
+    platform_set_drvdata(&pdev, &g);
+    assert(nv_rs_platform_prepare(&pdev) == 0);
     nv_rs_platform_start_fault_poll(&g);
+    assert(nv_rs_platform_prepare(&pdev) == -EBUSY);
+    assert(g.rt_active);
     assert(g.rt_fault_poll.work.pending && g.rt_fault_poll.work.delay == 5UL);
     g.rt_fault_poll.work.delay = 0;
     nv_rs_mock_run_pending_works();

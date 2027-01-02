@@ -3363,12 +3363,37 @@ static const struct of_device_id nv_rs_platform_of_match[] = {
 };
 /* No MODULE_DEVICE_TABLE(of, ...): opt-in only (tegra_gv11b=1), never competes with nvgpu. */
 
+#if defined(CONFIG_PM_SLEEP) || defined(NV_RS_PLATFORM_HOST_FIXTURE)
+/* Refuse system sleep before the power domain can lose the live engine state.
+ * Keep the poll running so an aborted transition needs no restart. */
+static int nv_rs_platform_prepare(struct platform_device *pdev)
+{
+    struct nv_rs_platform_gpu *g = platform_get_drvdata(pdev);
+
+    return g && READ_ONCE(g->rt_active) ? -EBUSY : 0;
+}
+#endif
+
+#if defined(CONFIG_PM_SLEEP) && !defined(NV_RS_PLATFORM_HOST_FIXTURE)
+static int nv_rs_platform_pm_prepare(struct device *dev)
+{
+    return nv_rs_platform_prepare(to_platform_device(dev));
+}
+
+static const struct dev_pm_ops nv_rs_platform_pm_ops = {
+    .prepare = nv_rs_platform_pm_prepare,
+};
+#endif
+
 static struct platform_driver nv_rs_platform_driver = {
     .probe = nv_rs_platform_probe,
     .remove = nv_rs_platform_remove,
     .driver = {
         .name = "nvidia_rs_gv11b",
         .of_match_table = nv_rs_platform_of_match,
+#if defined(CONFIG_PM_SLEEP) && !defined(NV_RS_PLATFORM_HOST_FIXTURE)
+        .pm = &nv_rs_platform_pm_ops,
+#endif
     },
 };
 
