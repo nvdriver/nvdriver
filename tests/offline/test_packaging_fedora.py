@@ -153,7 +153,20 @@ class FedoraPackagingTests(unittest.TestCase):
         self.assertIn("%license LICENSE", files_sec)
 
     def test_install_section_copies_required_dkms_sources(self) -> None:
-        install_sec = _extract_spec_section(SPEC_PATH.read_text(encoding="utf-8"), "install")
+        spec_text = SPEC_PATH.read_text(encoding="utf-8")
+        install_sec = _extract_spec_section(spec_text, "install")
+        dkms = _parse_kv_file((REPO_ROOT / "dkms.conf").read_text(encoding="utf-8"))
+        package_name = dkms["PACKAGE_NAME"].strip('"')
+        source_dir = f"%{{_usrsrc}}/{package_name}-%{{version}}"
+        self.assertIn(f'SRC_DEST="%{{buildroot}}{source_dir}"', install_sec.splitlines())
+        self.assertIn(source_dir, _extract_spec_section(spec_text, "files").splitlines())
+        installed_sources = set()
+        for line in install_sec.splitlines():
+            if line.lstrip().startswith(("install -m ", "cp -a ")):
+                args = shlex.split(line, comments=True)
+                if args[-1] in {"$SRC_DEST/", "$SRC_DEST/tools/"}:
+                    sources = args[3:-1] if args[0] == "install" else args[2:-1]
+                    installed_sources.update((source, args[-1]) for source in sources)
         for required in (
             "Makefile",
             "utils.mk",
@@ -171,7 +184,17 @@ class FedoraPackagingTests(unittest.TestCase):
             "tools/bridge_modversions.py",
             "tools/stock_abi.py",
         ):
-            self.assertIn(required, install_sec, f"%install missing {required}")
+            destination = "$SRC_DEST/tools/" if required.startswith("tools/") else "$SRC_DEST/"
+            self.assertIn(
+                (required, destination), installed_sources, f"%install does not copy {required} to {destination}",
+            )
+
+        for required in ("kernel-open/compat_probes.mk", "utils.mk", "version.mk"):
+            source = REPO_ROOT / required
+            self.assertTrue(
+                source.is_file() and source.stat().st_size > 0,
+                f"missing or empty required DKMS include: {required}",
+            )
 
     def test_dkms_conf_awk_validates_version(self) -> None:
         dkms_path = REPO_ROOT / "dkms.conf"
