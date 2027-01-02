@@ -1,4 +1,6 @@
+import fnmatch
 import json
+import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -121,3 +123,19 @@ def test_pde_and_special_cases():
     assert _u64(s["unmapped_pte_64k"]) == 0x2
     assert _u64(s["unmapped_pte_128k"]) == 0x2
     assert _u64(s["poisoned_pte"]) == 0x800000011BAD0007
+
+
+def load_tests(loader, tests, pattern):
+    patterns = loader.testNamePatterns
+    for check in (
+        test_fixture_schema_and_provenance,
+        test_geometry_covers_gm10x_and_gm20x,
+        test_pte_cases_match_documented_bit_layout,
+        test_pde_and_special_cases,
+    ):
+        if patterns is not None and not any(
+            fnmatch.fnmatchcase(check.__name__, pattern) for pattern in patterns
+        ):
+            continue
+        tests.addTest(unittest.FunctionTestCase(check))
+    return tests
