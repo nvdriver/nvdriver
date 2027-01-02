@@ -5574,18 +5574,20 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 
 - **Stock:** 580.178.04 stores and applies the limit of `nvidia-smi -pl` (`0x2080e61e`, `_nv058597rm`, `_nv051704rm`; see
   SD-155) through its PMGR power policies (class 0x29).
-- **nvdriver:** `gp100_power_cap::Governor` takes one board power reading per second and averages five at a settled rung.
-  Above the cap it lowers the ceiling of the application clock limit by one rung, never below the floor rung (797 MHz).
-  It raises the ceiling by one rung after 20 s at least 10 W below the cap, or after 120 s into the rung it last left for
-  being over. Without readings it holds the ceiling. It writes no register and asks for no voltage. No kernel path calls
-  it yet, so a power limit on a P100 is still refused (SD-155).
+- **nvdriver:** `gp100_power_cap::Governor` expects one tick per second and averages five readings at a settled rung.
+  Short gaps preserve the window while the card stays settled there. Above the cap it lowers the application clock
+  ceiling by one rung, down to the floor (797 MHz). If the card stays above the target for two over-cap windows,
+  it steps down from that target. It warns once per floor stay and once per prolonged loss of readings, holding
+  the ceiling during gaps. It raises the ceiling by one rung after 20 s at least 10 W below the cap, or after
+  120 s into the rung it last left for being over. It writes no register and asks for no voltage.
 - **Why:** the class 0x29 policies halt the PMU firmware under nvdriver's GP100 clock plan, as the module comment states;
   this tree holds no recording of that halt.
 - **Stock's likely reason:** guess: a loop in the PMU reacts faster and does not depend on the host CPU.
 - **Suspect it when:** once it is wired up, a P100 exceeds its cap for some seconds after a load step, stays above it at
   797 MHz, or regains its clocks slowly after the load drops.
 - **Code:** `src/nvidia/src/gpu/gp100_power_cap.rs` (`Governor::tick`, comment `stock divergence SD-5108`).
-- **Status:** open. Library only, not run on hardware.
+- **Status:** open. Only tests call the governor. No kernel path feeds readings or applies its ceiling,
+  so GP100 still refuses `nvidia-smi -pl` (SD-155).
 
 ### SD-163: power policy replies of a board without a limit or without a decoded table
 
@@ -8064,16 +8066,3 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Suspect it when:** a GP10x board with a valid VBIOS Fan Cooler v1.0 / Fan Policy v1.0 table (such as a 0-dB semi-passive AIB card, a board with non-unity PWM scaling, or a board with `max_fan_pwm_pct < 100` / `pwm_max_pct < 100` with a nonzero MAXFAN hold) returns `Err(FanRefusal::CoolerEntry)` or `Err(FanRefusal::FanStopUnsupported)` from `gp10x_fan::FanTables::from_rom`.
 - **Code:** `src/nvidia/src/gpu/gp10x_fan.rs` (`parse_cooler` ~L253 and `parse_policy` ~L386, comments `stock divergence SD-5281`).
 - **Status:** open (standalone `no_std` library module; not yet wired into live PMU upload or run on hardware).
-
-
-## GP100 board power cap
-
-### SD-5469: The GP100 board power cap is kept host-side via the application clock limit instead of the stock PMU power policy
-
-- **Stock:** 580 RM keeps the board power cap (`nvidia-smi -pl`) inside the PMU: the PMGR class 0x29 power-policy objects built from the VBIOS configure the PMU firmware's power loop, which throttles to hold the cap (the GP102/GP104 analogue of that loop is documented as SD-3973; no GP100-specific enforcement capture was taken, so the loop's exact GP100 form is not claimed here).
-- **nvdriver:** NVIDIA's power policy halts the PMU firmware under our VBIOS plan (report 37 addendum B), so `gp100_power_cap.rs` keeps the cap host-side: once a second, from the board power reading (`gp100_pmgr` status or the INA3221 readings over `gp100_pmu_i2c`), the governor lowers the application clock limit's ceiling one plan rung at a time — never below `gp100_app_clock::floor_rung`, never above the rung the card would hold without the cap. A settled window of `WINDOW` readings decides; a refused move steps one below the effective rung; step-ups need `UP_MARGIN_MW` below the cap held for `UP_HOLD_S`; at the floor and on a lost reading the governor holds and warns once per stay/loss. Nothing writes a register or asks for a voltage.
-- **Why:** The cap has to be enforced while the PMU power loop is unavailable (report 37 addendum B: it halts under our plan). The application clock limit is the checked, already-proven move mechanism the plan rungs use, so the governor only aims it.
-- **Stock's likely reason:** Guess: the PMU firmware holds sub-millisecond visibility of the power loop and enforces the cap without host round-trips. No GP100 source.
-- **Suspect it when:** Under a `-pl` cap below the default, `power.draw` stays above the cap for a full `WINDOW` after the card settled at one rung, or the ceiling steps while readings were lost (it must hold, never raise).
-- **Code:** `src/nvidia/src/gpu/gp100_power_cap.rs` (`Governor::tick`, comment `stock divergence SD-5469`).
-- **Status:** open. Standalone: `Governor` has no caller outside its tests yet. Nothing reads the board power, calls `tick` once a second, or applies `Governor::apply` to the application clock limit, so no cap is enforced until that caller and sensor wiring land.

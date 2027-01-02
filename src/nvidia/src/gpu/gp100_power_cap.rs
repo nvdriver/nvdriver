@@ -1,15 +1,11 @@
-//! GP100 (Tesla P100): the board power cap (`nvidia-smi -pl <W>`) as a host-side governor on top
-//! of the application clock limit (module parameter `gp100_pwr_cap`, report 41).
+//! GP100 (Tesla P100): a host-side board power cap governor for the application clock limit
+//! (`gp100_app_clock`).
 //!
-//! NVIDIA's own power policies (PMGR class 0x29) halt the PMU firmware under our plan (report 37
-//! addendum B), so the cap is kept by the host: from the board power NVIDIA's firmware measures
-//! (the 1 s PMGR status reading, `gp100_pmgr`, or the INA3221 readings over `gp100_pmu_i2c`),
-//! the governor lowers a ceiling over the plan's rungs one rung at a time, and the application
-//! clock limit's own checked moves
-//! (`gp100_app_clock::target_rung`, `Rtos::follow_limit`) take the card there. Nothing here
-//! writes a register or asks for a voltage: the governor only ever lowers the rung the limit
-//! moves aim at, never below the floor rung (`gp100_app_clock::floor_rung`, 797 MHz) and never
-//! above the rung they would hold without it.
+//! GP100 still refuses `nvidia-smi -pl` through `GpuFacts::has_power_governor` (SD-155).
+//! The governor expects a board power reading each second. It lowers the ceiling over the
+//! plan's rungs one rung at a time, never below `gp100_app_clock::floor_rung` (797 MHz shown).
+//! `Governor::apply` limits the target to the lower of the ceiling and the uncapped rung.
+//! Nothing here writes a register or asks for a voltage.
 //! The rungs come from the card's VBIOS clock plan. A fast transient can exceed the
 //! limit between samples. A retry or stopped poll supplies no reading for that tick.
 //!
@@ -34,7 +30,7 @@
 //! clock limit. Until that caller and sensor wiring land, no cap is enforced, and the rules
 //! above describe the governor's decisions only.
 //!
-//! Stock divergence SD-5469: stock keeps the cap inside the PMU firmware (the PMGR 0x29
+//! Stock divergence SD-5108: stock keeps the cap inside the PMU firmware (the PMGR 0x29
 //! power policy); under our plan that firmware is halted (report 37 addendum B), so the cap
 //! is kept host-side here (see docs/STOCK_DIVERGENCES.md).
 
