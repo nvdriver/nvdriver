@@ -20,8 +20,8 @@
 use super::{
     gp107_clock_domains::ClockDomains,
     gp107_clock_fll::{self, LUT_POINTS},
-    gp107_clock_points::{evaluated_point, VfPair},
-    gp107_clock_programs::ClockPrograms,
+    gp107_clock_points::{evaluated_point_with_kind, VfPair},
+    gp107_clock_programs::{ClockPrograms, VfSource},
     gp107_clock_pstate::{ClockBounds, ClockPstates},
     gp107_clock_transition::{
         slave_frequency, FllClocks, LogicRail, OperatingPoint, GPC2CLK, GPC_DOMAIN, SYS2CLK,
@@ -47,6 +47,12 @@ pub fn above_rated(current: OperatingPoint, rated: OperatingPoint) -> bool {
 /// raised before a rejected FLL request, and an FLL request may be accepted before its
 /// readback times out), so the cache must not understate either.
 pub fn unverified_point(cur: OperatingPoint, target: OperatingPoint) -> OperatingPoint {
+    let minimum_uv = cur.rail.minimum_uv.max(target.rail.minimum_uv);
+    let target_uv = cur
+        .rail
+        .target_uv
+        .max(target.rail.target_uv)
+        .max(minimum_uv);
     OperatingPoint {
         clocks: FllClocks {
             gpc_khz: cur.clocks.gpc_khz.max(target.clocks.gpc_khz),
@@ -54,8 +60,8 @@ pub fn unverified_point(cur: OperatingPoint, target: OperatingPoint) -> Operatin
             sys_khz: cur.clocks.sys_khz.max(target.clocks.sys_khz),
         },
         rail: LogicRail {
-            target_uv: cur.rail.target_uv.max(target.rail.target_uv),
-            minimum_uv: cur.rail.minimum_uv.max(target.rail.minimum_uv),
+            target_uv,
+            minimum_uv,
         },
     }
 }
@@ -314,11 +320,11 @@ where
 
     if !is_transport_failed(ctx) {
         match restore_baseline(ctx) {
-            Ok(baseline) => {
+            Ok(baseline) if validate_operating_point(baseline) && !above_rated(baseline, rated) => {
                 *current = TrackedOperatingPoint::baseline(baseline);
                 return FailClosedOutcome::RestoredToBaseline(first_err);
             }
-            Err(_) => {
+            Ok(_) | Err(_) => {
                 current.invalidate_confirmed_bounds();
             }
         }
@@ -363,10 +369,15 @@ fn visit_gpc_vf_points(
     mut on_point: impl FnMut(VfPair, u8, u8) -> Result<bool, NvStatus>,
 ) -> Result<(), NvStatus> {
     let mut stop = false;
+    let mut prev_mhz: Option<u16> = None;
     programs.visit_vf_programs(domains, LUT_POINTS, |program| {
         if stop || !(first_prog..=last_prog).contains(&program.program_index) {
             return Ok(());
         }
+        let expected_kind = match program.source {
+            VfSource::FllVoltage => 3,
+            VfSource::Frequency { .. } => 2,
+        };
         let xbar_ratio = programs
             .slave_ratio(program.program_index, XBAR_DOMAIN)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
@@ -374,7 +385,24 @@ fn visit_gpc_vf_points(
             .slave_ratio(program.program_index, SYS_DOMAIN)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
         for index in program.first..=program.last {
-            let pt = evaluated_point(status, usize::from(index))?;
+            let pt = evaluated_point_with_kind(status, usize::from(index), Some(expected_kind))?;
+            if prev_mhz.is_some_and(|prev| pt.frequency_mhz < prev) {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            prev_mhz = Some(pt.frequency_mhz);
+            if let Some(expected_mhz) = program.expected_frequency_mhz(index)?
+                && pt.frequency_mhz != expected_mhz
+            {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            if let Some(expected_uv) = program.expected_voltage_uv(index)?
+                && pt.voltage_uv < expected_uv
+            {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            if pt.frequency_mhz > program.max_mhz {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
             if !on_point(pt, xbar_ratio, sys_ratio)? {
                 stop = true;
                 break;
@@ -451,14 +479,13 @@ impl Boost3Ladder {
         }
     }
 
-    /// Highest ladder index whose core clock is at or below `gpc_khz`, saturating at `0`
-    /// when the ladder is empty or every populated entry sits above `gpc_khz`.
-    pub fn index_at_or_below(&self, gpc_khz: u32) -> usize {
+    /// Highest ladder index whose core clock is at or below `gpc_khz`, returning `None`
+    /// when the ladder is empty or every populated entry sits strictly above `gpc_khz`.
+    pub fn index_at_or_below(&self, gpc_khz: u32) -> Option<usize> {
         self.points
             .iter()
             .take(self.len)
             .rposition(|point| point.clocks.gpc_khz <= gpc_khz)
-            .unwrap_or(0)
     }
 
     /// Highest ladder index at or above the rated index whose target voltage is
@@ -922,8 +949,8 @@ mod tests {
             status[8 + i / 8] |= 1 << (i % 8);
             let off = 0x110 + i * 0xa0;
             status[off] = 3;
-            let uv = 450_000u32 + (i as u32) * 7_800 + uv_offset;
-            let mhz = (278u32 + (i as u32) * 58).min(3822) as u16;
+            let uv = 450_000u32 + (i as u32) * 10_000 + uv_offset;
+            let mhz = (278u32 + (i as u32) * 74).min(3822) as u16;
             status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
             status[off + 16..off + 20].copy_from_slice(&uv.to_le_bytes());
         }
@@ -988,13 +1015,18 @@ mod tests {
         }
         assert_eq!(ladder.cap_index_for_voltage(845_000), rated_idx);
         assert_eq!(ladder.cap_index_for_voltage(MAX_BOOST3_VOLTAGE_UV), n - 1);
-        assert_eq!(ladder.index_at_or_below(rated.clocks.gpc_khz), rated_idx);
-        assert_eq!(ladder.index_at_or_below(0), 0);
+        assert_eq!(
+            ladder.index_at_or_below(rated.clocks.gpc_khz),
+            Some(rated_idx)
+        );
+        assert_eq!(ladder.index_at_or_below(500_000), None);
+        assert_eq!(ladder.index_at_or_below(0), None);
+        assert_eq!(Boost3Ladder::empty().index_at_or_below(u32::MAX), None);
     }
 
     #[test]
     fn populate_from_curve_bounded_enforces_board_ceiling_and_fail_closed_validation() {
-        let (rom, fll_group, mut status) = make_synthetic_ladder_fixture(0);
+        let (rom, fll_group, status) = make_synthetic_ladder_fixture(0);
         let rated = OperatingPoint {
             clocks: FllClocks {
                 gpc_khz: 2_607_000,
@@ -1029,41 +1061,45 @@ mod tests {
         // 3062 MHz is exact on the 405/16 MHz FLL grid (121 * 405 / 16 = 3062 MHz).
         assert_eq!(top.clocks.gpc_khz, 3_062_000);
 
-        // Non-monotonic voltage dip in evaluated curve above rated (while still <= max_uv) is
-        // clamped monotonically so `cap_index_for_voltage` never breaks early.
-        let dip_idx = 50usize;
-        let dip_off = 0x110 + dip_idx * 0xa0;
-        status[dip_off + 16..dip_off + 20].copy_from_slice(&880_000u32.to_le_bytes());
+        // Above-rated non-monotonic voltage dip (while staying >= LUT expected_voltage_uv and
+        // <= max_uv): bump row 43 (3460 MHz, expected 880 mV) to 920 mV while row 44 (3534 MHz,
+        // expected 890 mV) stays at 890 mV -> row 44's ladder entry MUST retain the 920 mV floor.
+        let mut dip_status = status.clone();
+        let bump_off = 0x110 + 43 * 0xa0;
+        dip_status[bump_off + 16..bump_off + 20].copy_from_slice(&920_000u32.to_le_bytes());
         let n2 = ladder
-            .populate_from_curve(&rom, &fll_group, &status, rated, 152_000, 1_068_750)
+            .populate_from_curve(&rom, &fll_group, &dip_status, rated, 152_000, 1_068_750)
             .unwrap();
+        let mut saw_dipped_row = false;
         for i in 1..n2 {
-            assert!(
-                ladder.get(i).unwrap().rail.target_uv >= ladder.get(i - 1).unwrap().rail.target_uv
-            );
+            let cur_pt = ladder.get(i).unwrap();
+            assert!(cur_pt.rail.target_uv >= ladder.get(i - 1).unwrap().rail.target_uv);
+            if cur_pt.clocks.gpc_khz >= 3_650_000 {
+                assert!(cur_pt.rail.target_uv >= 920_000);
+                saw_dipped_row = true;
+            }
         }
+        assert!(saw_dipped_row);
 
         // Over-limit voltage spike followed by a higher-frequency lower-voltage dip MUST stop
         // pass 2 instead of admitting the dipped higher-frequency row as an undervolt.
         let mut spike_status = status.clone();
-        // Index 46 sits at ~2946 MHz (+152 = 3098 MHz) / 910 mV; spike index 46 to 1_150_000 uV
-        // (> 950 mV cap) and dip index 50 (~3178+152 MHz) to 860_000 uV (<= 950 mV cap).
-        let spike_off = 0x110 + 46 * 0xa0;
+        // Index 42 sits at 3386 MHz (+152 = 3538 MHz) / 870 mV; spike index 42 to 1_150_000 uV
+        // (> 950 mV cap) while index 44 (3534+152 MHz) stays at 890_000 uV (<= 950 mV cap).
+        let spike_off = 0x110 + 42 * 0xa0;
         spike_status[spike_off + 16..spike_off + 20].copy_from_slice(&1_150_000u32.to_le_bytes());
-        spike_status[dip_off + 16..dip_off + 20].copy_from_slice(&860_000u32.to_le_bytes());
         let n_spike = ladder
             .populate_from_curve(&rom, &fll_group, &spike_status, rated, 152_000, 950_000)
             .unwrap();
         let top_spike = ladder.get(n_spike - 1).unwrap();
-        // Must not admit index 50 (~3330 MHz) after the 1150 mV spike at index 46 (~3098 MHz).
-        assert!(top_spike.clocks.gpc_khz < 3_098_000);
+        assert!(top_spike.clocks.gpc_khz < 3_538_000);
         assert!(top_spike.rail.target_uv <= 950_000);
 
-        // Pass 1 monotonic envelope violation: a sub-rated point (1728 MHz) requiring more
-        // voltage (900 mV) than `rated` (2600 MHz @ 843.75 mV) makes the rated anchor
+        // Pass 1 monotonic envelope violation: a sub-rated point (row 20 = 1758 MHz) requiring
+        // more voltage (900 mV) than `rated` (2607 MHz @ 843.75 mV) makes the rated anchor
         // inconsistent with the VF curve; fail closed and leave the ladder empty.
         let mut sub_spike_status = status.clone();
-        let sub_spike_off = 0x110 + 25 * 0xa0;
+        let sub_spike_off = 0x110 + 20 * 0xa0;
         sub_spike_status[sub_spike_off + 16..sub_spike_off + 20]
             .copy_from_slice(&900_000u32.to_le_bytes());
         assert_eq!(
@@ -1079,26 +1115,86 @@ mod tests {
         );
         assert!(ladder.is_empty());
 
-        // Frequency regression AFTER an above-rated voltage excursion (2700 MHz @ 900 mV
-        // followed by 2500 MHz @ 950 mV against rated 2607 MHz @ 843.75 mV) MUST still reject
-        // the inconsistent rated anchor and clear any previously populated ladder.
+        // Frequency regressions anywhere in the VF curve MUST fail closed and clear any
+        // previously populated ladder:
+        // (a) Sub-rated regression with both voltages below rated (row 30 2498 MHz @ 750 mV ->
+        //     row 31 regressed to 2400 MHz @ 760 mV).
         let _ = ladder
             .populate_from_curve(&rom, &fll_group, &status, rated, 152_000, 950_000)
             .unwrap();
         assert!(!ladder.is_empty());
-        let mut freq_reg_status = status.clone();
-        let hi_off = 0x110 + 44 * 0xa0;
-        freq_reg_status[hi_off + 12..hi_off + 14].copy_from_slice(&2700u16.to_le_bytes());
-        freq_reg_status[hi_off + 16..hi_off + 20].copy_from_slice(&900_000u32.to_le_bytes());
-        let reg_off = 0x110 + 45 * 0xa0;
-        freq_reg_status[reg_off + 12..reg_off + 14].copy_from_slice(&2500u16.to_le_bytes());
-        freq_reg_status[reg_off + 16..reg_off + 20].copy_from_slice(&950_000u32.to_le_bytes());
+        let mut sub_reg = status.clone();
+        let r31 = 0x110 + 31 * 0xa0;
+        sub_reg[r31 + 12..r31 + 14].copy_from_slice(&2400u16.to_le_bytes());
         assert_eq!(
-            ladder
-                .populate_from_curve(&rom, &fll_group, &freq_reg_status, rated, 152_000, 950_000,),
+            ladder.populate_from_curve(&rom, &fll_group, &sub_reg, rated, 152_000, 950_000),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert!(ladder.is_empty());
+
+        // (b) Above-rated boost frequency regression (row 42 3386 MHz @ 870 mV -> row 43
+        //     regressed to 3300 MHz), both within voltage cap (880 mV) and over voltage cap (1150 mV).
+        for reg_uv in [880_000u32, 1_150_000u32] {
+            let _ = ladder
+                .populate_from_curve(&rom, &fll_group, &status, rated, 0, 950_000)
+                .unwrap();
+            assert!(!ladder.is_empty());
+            let mut boost_reg = status.clone();
+            let r43 = 0x110 + 43 * 0xa0;
+            boost_reg[r43 + 12..r43 + 14].copy_from_slice(&3300u16.to_le_bytes());
+            boost_reg[r43 + 16..r43 + 20].copy_from_slice(&reg_uv.to_le_bytes());
+            assert_eq!(
+                ladder.populate_from_curve(&rom, &fll_group, &boost_reg, rated, 0, 950_000),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+            assert!(ladder.is_empty());
+        }
+
+        // (c) Frequency regression AFTER an above-rated voltage excursion (row 44 3534 MHz @
+        //     900 mV -> row 45 regressed to 2500 MHz @ 950 mV).
+        let _ = ladder
+            .populate_from_curve(&rom, &fll_group, &status, rated, 152_000, 950_000)
+            .unwrap();
+        assert!(!ladder.is_empty());
+        let mut late_reg = status.clone();
+        let r45 = 0x110 + 45 * 0xa0;
+        late_reg[r45 + 12..r45 + 14].copy_from_slice(&2500u16.to_le_bytes());
+        late_reg[r45 + 16..r45 + 20].copy_from_slice(&950_000u32.to_le_bytes());
+        assert_eq!(
+            ladder.populate_from_curve(&rom, &fll_group, &late_reg, rated, 152_000, 950_000),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
+
+        // (d) Wrong VF source kind, voltage below LUT expected floor, or frequency above
+        //     program.max_mhz (3822 MHz) MUST fail closed and clear any populated ladder.
+        for mutate in [
+            |st: &mut [u8]| {
+                st[0x110 + 10 * 0xa0] = 2; // Frequency kind on FllVoltage program
+            },
+            |st: &mut [u8]| {
+                // Row 40 expected_voltage_uv is 850 mV; drop to 800 mV.
+                st[0x110 + 40 * 0xa0 + 16..0x110 + 40 * 0xa0 + 20]
+                    .copy_from_slice(&800_000u32.to_le_bytes());
+            },
+            |st: &mut [u8]| {
+                // Row 70 above program.max_mhz (3822 MHz).
+                st[0x110 + 70 * 0xa0 + 12..0x110 + 70 * 0xa0 + 14]
+                    .copy_from_slice(&3900u16.to_le_bytes());
+            },
+        ] {
+            let _ = ladder
+                .populate_from_curve(&rom, &fll_group, &status, rated, 152_000, 950_000)
+                .unwrap();
+            assert!(!ladder.is_empty());
+            let mut bad_vf = status.clone();
+            mutate(&mut bad_vf);
+            assert_eq!(
+                ladder.populate_from_curve(&rom, &fll_group, &bad_vf, rated, 152_000, 950_000),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+            assert!(ladder.is_empty());
+        }
 
         // Rated anchor with an off-grid FLL clock (2005 MHz is not on the 405/16 MHz FLL grid:
         // 79 -> 1999 MHz, 80 -> 2025 MHz) fails closed and empties any previously populated ladder.
@@ -1148,9 +1244,10 @@ mod tests {
         // on the FLL grid (405/16 = 25.3125 MHz -> 45*25.3125 = 1139.06 -> 1139, while 1139
         // rounds down to 44*25.3125 = 1113 MHz < 1139 MHz) must be excluded.
         let mut floor_status = status.clone();
-        let off0 = 0x110usize;
-        floor_status[off0 + 12..off0 + 14].copy_from_slice(&1139u16.to_le_bytes());
-        floor_status[off0 + 16..off0 + 20].copy_from_slice(&781_250u32.to_le_bytes());
+        // Row 11 sits between row 10 (1018 MHz) and row 12 (1166 MHz), keeping monotonicity intact.
+        let off11 = 0x110usize + 11 * 0xa0;
+        floor_status[off11 + 12..off11 + 14].copy_from_slice(&1139u16.to_le_bytes());
+        floor_status[off11 + 16..off11 + 20].copy_from_slice(&781_250u32.to_le_bytes());
         let n3 = ladder
             .populate_from_curve(&rom, &fll_group, &floor_status, rated, 152_000, 1_068_750)
             .unwrap();
@@ -2139,5 +2236,59 @@ mod tests {
         );
         assert_eq!(out, FailClosedOutcome::AlreadyAtRated);
         assert_eq!(out.unconfirmed(), None);
+
+        // 6. `unverified_point` always maintains `target_uv >= minimum_uv` even when one point's
+        // floor exceeds the other's target.
+        let low_target = OperatingPoint {
+            clocks: rated.clocks,
+            rail: LogicRail {
+                target_uv: 800_000,
+                minimum_uv: 700_000,
+            },
+        };
+        let high_floor = OperatingPoint {
+            clocks: rated.clocks,
+            rail: LogicRail {
+                target_uv: 750_000,
+                minimum_uv: 820_000,
+            },
+        };
+        let merged = unverified_point(low_target, high_floor);
+        assert_eq!(merged.rail.minimum_uv, 820_000);
+        assert_eq!(merged.rail.target_uv, 820_000);
+        assert!(validate_operating_point(merged));
+
+        // 7. Malformed or above-rated `restore_baseline` return value MUST be rejected instead
+        // of marking `at_baseline = true` (which would falsely return `AlreadyAtRated` next time).
+        for bad_base in [
+            boosted, // above rated
+            OperatingPoint {
+                clocks: ZERO_POINT.clocks,
+                rail: baseline.rail,
+            }, // invalid zero clocks
+        ] {
+            let mut cur = TrackedOperatingPoint::confirmed(boosted);
+            let bad_out = execute_fail_closed_step_down(
+                &mut (),
+                &mut cur,
+                rated,
+                |_| false,
+                |_, _| Err(TransitionFailure::Partial(NvStatus::NOT_SUPPORTED)),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_| Ok(bad_base),
+            );
+            assert_eq!(
+                bad_out,
+                FailClosedOutcome::Failed {
+                    err: NvStatus::NOT_SUPPORTED,
+                    clocks_lowered: false,
+                }
+            );
+            assert_eq!(cur.upper_bound, MAX_POINT);
+            assert_eq!(cur.lower_bound, ZERO_POINT);
+            assert!(!cur.is_confirmed());
+            assert!(!cur.is_at_baseline());
+        }
     }
 }
