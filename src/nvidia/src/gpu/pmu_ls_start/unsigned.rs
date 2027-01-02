@@ -124,7 +124,8 @@ impl Program {
             .boot_vector
             .checked_sub(loader.bootloader_imem_offset)?;
         // The loader code is the first part of each known image; stock adds the word at +54.
-        let offset = crate::le::get::u32(record, if record.get(8)? < &4 { 0x50 } else { 0x54 })?;
+        let version = crate::le::get::u32(record, 8)?;
+        let offset = crate::le::get::u32(record, if version < 4 { 0x50 } else { 0x54 })?;
         let aligned = (address | flush_page | u64::from(loader.bootloader_imem_offset)) & 0xff == 0;
         (offset == 0
             && aligned

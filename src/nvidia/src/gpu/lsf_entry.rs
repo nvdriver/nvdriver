@@ -156,11 +156,12 @@ impl Loader {
             offset.checked_add(size).is_some_and(|end| end <= limit)
         };
         self.bootloader_size != 0
-            && self.bootloader_size <= image
             && self
                 .bootloader_size
                 .checked_next_multiple_of(256)
-                .is_some_and(|bytes| within(self.bootloader_imem_offset, bytes, imem))
+                .is_some_and(|bytes| {
+                    bytes <= image && within(self.bootloader_imem_offset, bytes, imem)
+                })
             && self.app_size != 0
             && within(self.app_start, self.app_size, image)
             && within(self.code_offset, self.code_size, self.app_size)

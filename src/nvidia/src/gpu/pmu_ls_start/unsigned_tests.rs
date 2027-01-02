@@ -272,6 +272,35 @@ fn the_instance_word_names_the_memory() {
 }
 
 #[test]
+fn the_loader_offset_follows_the_full_version_word() {
+    let mut record = record();
+    crate::le::idx::put_u32(&mut record, 8, 0x100);
+    assert!(program_of(&record).is_some());
+    crate::le::idx::put_u32(&mut record, 0x54, 0x100);
+    assert!(program_of(&record).is_none());
+}
+
+#[test]
+fn the_image_must_hold_the_last_dma_block() {
+    let mut record = record();
+    for (offset, value) in [
+        (0x58, 0x101),
+        (0x64, 0x100),
+        (0x68, 1),
+        (0x7c, 1),
+        (0x80, 0),
+        (0x84, 0),
+    ] {
+        crate::le::idx::put_u32(&mut record, offset, value);
+    }
+    for (bytes, fits) in [(0x101, false), (0x200, true)] {
+        let program = Program::new(&record, PROGRAM, bytes, InstanceMemory::Framebuffer, 0)
+            .unwrap();
+        assert_eq!(program.fits(0x400c_c080), fits);
+    }
+}
+
+#[test]
 fn a_program_that_the_loader_cannot_start_is_refused() {
     let changed = |offset, value| {
         let mut record = record();
