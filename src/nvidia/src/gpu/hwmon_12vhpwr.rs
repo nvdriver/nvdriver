@@ -626,6 +626,10 @@ pub fn decode_i2c_buffer_read_finn(buf: &[u8], out: &mut [u8]) -> Option<usize> 
 }
 
 #[cfg(test)]
+#[path = "power_provenance_tests.rs"]
+mod power_provenance;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::rmapi::nvml_ctrl;
@@ -660,6 +664,23 @@ mod tests {
         assert_eq!(snap.volt_mv[0], 12_288);
         assert_eq!(snap.curr_ma[1], 49_096);
         assert_eq!(snap.volt_mv[1], 750);
+
+        // The mirror must carry board power and both shunts in the same sample.
+        let mut sample = ht::HwmonSample::default();
+        assert!(ht::mirror_control_reply_with_rails(
+            ht::CMD_PMGR_PWR_MONITOR_GET_STATUS,
+            &status,
+            ht::ThermalChannelMap::default(),
+            None,
+            Some(&map),
+            &mut sample,
+        ));
+        assert_eq!(sample.valid_mask, ht::VALID_POWER | ht::VALID_PIN_TELEMETRY);
+        assert_eq!(sample.power_uw, 39_500_000);
+        assert_eq!(sample.pin_source, PIN_SOURCE_PMGR_RAIL);
+        assert_eq!(sample.pin_valid_mask, 0b11);
+        assert_eq!(sample.curr_pin_ma, snap.curr_ma);
+        assert_eq!(sample.in_pin_mv, snap.volt_mv);
 
         // Vary only the reply mask, leaving both shunts populated. A partial
         // reply keeps the selected rail in its original hwmon slot.

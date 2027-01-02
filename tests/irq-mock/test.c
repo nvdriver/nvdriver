@@ -1,10 +1,13 @@
 #define NV_RS_IRQ_HOST_FIXTURE
+#include <pthread.h>
 #include "irq_mock.h"
 #include "../../kernel-open/nvidia/irq_adapter.c"
 bool nv_rs_pci_get(struct nv_rs_pci*p){if(!p||p->refs<=0)return false;p->refs++;return true;}
 void nv_rs_pci_put(struct nv_rs_pci*p){p->refs--;assert(p->refs>=1);}
 struct device*nv_rs_pci_device(struct nv_rs_pci*p){return &p->pdev.dev;}
 bool nv_rs_pci_is_removed(struct nv_rs_pci*p){return !p||p->removed;}
+static bool aer_mmio_blocked;
+bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci*p){return p && aer_mmio_blocked;}
 static struct nv_rs_irq *expected_retired;
 static struct nv_rs_irq *temporary_owner;
 struct ctx {int mask_error,post_sync_mask_error,unmask_error,top_result,masks,unmasks,temporary_arms,tops,threads,fail_mask_on_call;bool remove_on_mask,remove_on_post_sync_mask,remove_on_unmask,remove_on_fail_mask_call,latch_all_bank_on_unmask;unsigned int active_mask,stuck_mask,effective_en;};
@@ -19,6 +22,41 @@ static int unmask_temporary(void *x)
 }
 static unsigned int top(void*x,unsigned int i){struct ctx*c=x;(void)i;c->tops++;return c->top_result;}
 static void thread(void*x,unsigned int i){struct ctx*c=x;(void)i;c->threads++;}
+static pthread_mutex_t callback_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t callback_event = PTHREAD_COND_INITIALIZER;
+static bool entered, released, finished;
+static pthread_t callback_task;
+static struct kthread_work *running_work;
+
+static void blocking_thread(void *x, unsigned int i)
+{
+    pthread_mutex_lock(&callback_lock);
+    entered = true;
+    pthread_cond_signal(&callback_event);
+    while (!released)
+        pthread_cond_wait(&callback_event, &callback_lock);
+    pthread_mutex_unlock(&callback_lock);
+    thread(x, i);
+    finished = true;
+}
+
+static void *run_callback(void *arg)
+{
+    run_pending(arg);
+    return NULL;
+}
+
+static void join_callback(struct kthread_work *work)
+{
+    if (work != running_work) return;
+    pthread_mutex_lock(&callback_lock);
+    released = true;
+    pthread_cond_signal(&callback_event);
+    pthread_mutex_unlock(&callback_lock);
+    assert(!pthread_join(callback_task, NULL));
+    flush_running = NULL;
+}
+
 static const struct nv_rs_irq_ops ops={mask,unmask,top,thread};
 static void reset(void){assert(module_refs==0&&allocated_vectors==0&&requested_handlers==0&&workers_alive==0);memset(handlers,0,sizeof(handlers));syncs=hard_syncs=nosync_disables=top_lock_acquires=enables=disables=intx_disabled=intx_enabled=queued_works=flushed_works=0;top_lock_hook=NULL;attempt_count=rejected_modes=0;fail_alloc=0;fail_request=-1;fail_worker=-1;vector_result=2;choose_mode=PCI_IRQ_MSIX;module_available=1;runtime_kthread=false;on_enable_irq=NULL;temporary_owner=NULL;}
 static void run_bh(int idx){struct nv_rs_irq_vector *v=handlers[idx].cookie;assert(v&&v->bh_worker);run_pending(v->bh_worker);}
@@ -51,7 +89,7 @@ static void retire(void *owner)
 }
 
 int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.top_result=NV_RS_IRQ_WAKE_THREAD};struct nv_rs_irq*irq=NULL;
- reset();assert(!nv_rs_irq_prepare(&pci,7,4,&ops,&c,&irq));assert(c.masks==1&&pci.refs==2&&module_refs==1&&workers_alive==2);assert(((struct nv_rs_irq_vector*)handlers[0].cookie)->bh_worker->task->sched_fifo==1&&((struct nv_rs_irq_vector*)handlers[1].cookie)->bh_worker->task->sched_fifo==1);assert(nv_rs_irq_vectors(irq)==2&&nv_rs_irq_mode(irq)==1);assert(handlers[0].top(100,handlers[0].cookie)==IRQ_NONE&&c.tops==0);assert(!nv_rs_irq_arm(irq)&&enables==2);assert(handlers[0].top(100,handlers[0].cookie)==IRQ_HANDLED&&queued_works==1);assert(handlers[0].top(100,handlers[0].cookie)==IRQ_HANDLED&&queued_works==1);irq_data[0].effective = 1;
+ reset();assert(!nv_rs_irq_prepare(&pci,7,4,&ops,&c,&irq));assert(c.masks==1&&pci.refs==2&&module_refs==1&&workers_alive==2);assert(((struct nv_rs_irq_vector*)handlers[0].cookie)->bh_worker->task->sched_fifo==1&&((struct nv_rs_irq_vector*)handlers[1].cookie)->bh_worker->task->sched_fifo==1);assert(nv_rs_irq_vectors(irq)==2&&nv_rs_irq_mode(irq)==1);assert(handlers[0].top(100,handlers[0].cookie)==IRQ_NONE&&c.tops==0);assert(!nv_rs_irq_arm(irq)&&enables==2);assert(handlers[0].top(100,handlers[0].cookie)==IRQ_HANDLED&&queued_works==1);assert(handlers[0].top(100,handlers[0].cookie)==IRQ_HANDLED&&queued_works==1);descriptors[0].irq_data.effective = 1;
  assert(handlers[1].top(101, handlers[1].cookie) == IRQ_HANDLED && queued_works == 2);
  struct nv_rs_irq_vector *first = handlers[0].cookie, *second = handlers[1].cookie;
  assert(first->bh_worker->pending == &first->bh_work);
@@ -60,7 +98,7 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(c.threads == 1 && first->bh_work.queued && !second->bh_work.queued);
  run_bh(0);
  assert(c.threads == 2 && first->bh_worker->task->affinity == 1);
- irq_data[0].effective = 2;
+ descriptors[0].irq_data.effective = 2;
  assert(handlers[0].top(100, handlers[0].cookie) == IRQ_HANDLED);
  run_bh(0);
  assert(c.threads == 3 && first->bh_worker->task->affinity == 2);
@@ -135,6 +173,16 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  nv_rs_irq_bh_work(&((struct nv_rs_irq_vector *)handlers[0].cookie)->bh_work);
  assert(enables == 0 && !nv_rs_irq_close(irq));
  assert(pci.refs == 1 && syncs >= 2 && workers_alive == 0);
+ tests++;
+
+ reset();
+ assert(!nv_rs_irq_register_cold_pci(&pci, 1, 2, true, true, &irq));
+ c.mask_error = -ESTALE;
+ assert(nv_rs_irq_bind(irq, &ops, &c) == -ESTALE);
+ assert(irq->mask_required && nv_rs_irq_arm(irq) == -EOPNOTSUPP);
+ assert(nv_rs_irq_close(irq) == -EIO && requested_handlers == 2);
+ c.mask_error = 0;
+ assert(!nv_rs_irq_close(irq) && pci.refs == 1);
  tests++;
 
  reset();
@@ -686,5 +734,38 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  tests++;
 
  reset();
- return tests == 49 ? 0 : 1;
+ struct nv_rs_irq_ops blocking_ops = ops;
+ blocking_ops.thread = blocking_thread;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &blocking_ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ v0 = handlers[0].cookie;
+ assert(handlers[0].top(100, v0) == IRQ_HANDLED);
+ running_work = &v0->bh_work;
+ flush_running = join_callback;
+ assert(!pthread_create(&callback_task, NULL, run_callback, v0->bh_worker));
+ pthread_mutex_lock(&callback_lock);
+ while (!entered)
+     pthread_cond_wait(&callback_event, &callback_lock);
+ pthread_mutex_unlock(&callback_lock);
+ assert(!nv_rs_irq_quiesce(irq));
+ assert(!flush_running && finished);
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+
+ reset();
+ /* The frozen link joins Linux handlers without claiming GPU masking.
+  * Normal quiescence after reset must retry the deferred mask. */
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ masks = c.masks;
+ aer_mmio_blocked = true;
+ assert(nv_rs_irq_quiesce(irq) == -EAGAIN);
+ assert(!irq->armed && !irq->lines_enabled && irq->mask_required);
+ assert(c.masks == masks && disables == 2 && syncs >= 2);
+ aer_mmio_blocked = false;
+ assert(!nv_rs_irq_quiesce(irq) && !irq->mask_required && c.masks > masks);
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+ reset();
+ return tests == 51 ? 0 : 1;
 }

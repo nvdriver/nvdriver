@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Linux IRQ lifetime adapter. Actual GPU interrupt semantics are HAL callbacks. */
 #ifdef NV_RS_IRQ_HOST_FIXTURE
 #include "irq_mock.h"
@@ -6,6 +6,7 @@
 #include <linux/pci.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
+#include <linux/irqdesc.h>
 #include <linux/kthread.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -14,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/version.h>
 #include "gpu_owner.h"
+#include "nv_rs_nongpl.h"
 #endif
 #include "pci_adapter.h"
 #include "irq_adapter.h"
@@ -41,6 +43,7 @@ struct nv_rs_irq {
     void *context;
     unsigned int count, mode;
     bool armed, lines_enabled, mask_required, all_bank_fail_closed, intx_inhibited, pinned_module, closing;
+    bool bind_cleanup;
     struct nv_rs_irq_vector vectors[];
 };
 #ifndef NV_RS_IRQ_HOST_FIXTURE
@@ -128,8 +131,20 @@ static void nv_rs_irq_bh_work(struct kthread_work *work)
     /* Follow affinity changes in sleepable context before each callback. */
     data = irq_get_irq_data(v->linux_irq);
 
-    if (data)
-        set_cpus_allowed_ptr(v->bh_worker->task, irq_data_get_effective_affinity_mask(data));
+    if (data) {
+        /* irq_get_irq_data returns the descriptor's outer irq_data. */
+        struct irq_desc *desc = container_of(data, struct irq_desc, irq_data);
+        cpumask_var_t affinity;
+        unsigned long flags;
+
+        if (alloc_cpumask_var(&affinity, GFP_KERNEL)) {
+            raw_spin_lock_irqsave(&desc->lock, flags);
+            cpumask_copy(affinity, irq_data_get_effective_affinity_mask(data));
+            raw_spin_unlock_irqrestore(&desc->lock, flags);
+            set_cpus_allowed_ptr(v->bh_worker->task, affinity);
+            free_cpumask_var(affinity);
+        }
+    }
     owner->ops.thread(owner->context, v->index);
 }
 /* Dumped from the modeset teardown so the counters land next to the vblank
@@ -254,6 +269,7 @@ static int nv_rs_irq_prepare_internal(struct nv_rs_pci *pci, unsigned int allowe
         }
         sched_set_fifo(v->bh_worker->task);
         kthread_init_work(&v->bh_work, nv_rs_irq_bh_work);
+        /* stock divergence SD-3356 */
         error = request_irq(v->linux_irq, nv_rs_irq_top, irqflags, "nvidia_rs", v);
         if (error) goto fail_handlers;
         v->requested = true;
@@ -324,6 +340,7 @@ int nv_rs_irq_register_cold_pci(struct nv_rs_pci *pci, unsigned int msi_config,
 }
 
 static void irq_restore_intx_if_inhibited(struct nv_rs_irq *owner);
+static int irq_fail_closed_disarm(struct nv_rs_irq *owner, int fail_error, int removed_error);
 
 int nv_rs_irq_bind(struct nv_rs_irq *owner, const struct nv_rs_irq_ops *ops, void *context)
 {
@@ -340,7 +357,13 @@ int nv_rs_irq_bind(struct nv_rs_irq *owner, const struct nv_rs_irq_ops *ops, voi
         error = -ENODEV;
     else {
         error = ops->mask(context);
-        if (!error) {
+        if (error == -ESTALE && ops->mask(context)) {
+            /* Keep the callback for verified cleanup under the transition lock. */
+            owner->ops = *ops;
+            owner->context = context;
+            owner->bind_cleanup = true;
+            error = irq_fail_closed_disarm(owner, error, -ENODEV);
+        } else if (!error) {
             owner->ops = *ops;
             owner->context = context;
             if (!owner->all_bank_fail_closed) {
@@ -402,7 +425,11 @@ static void irq_disarm_and_sync(struct nv_rs_irq *owner)
 static void irq_inhibit_intx_and_disarm(struct nv_rs_irq *owner)
 {
     if (owner->mode == NV_RS_IRQ_INTX && !owner->intx_inhibited) {
+#ifdef NV_RS_IRQ_HOST_FIXTURE
         pci_intx(owner->pdev, 0);
+#else
+        nv_rs_pci_intx(owner->pdev, 0);
+#endif
         owner->intx_inhibited = true;
     }
     irq_disarm_and_sync(owner);
@@ -410,7 +437,11 @@ static void irq_inhibit_intx_and_disarm(struct nv_rs_irq *owner)
 static void irq_restore_intx_if_inhibited(struct nv_rs_irq *owner)
 {
     if (owner->intx_inhibited && !nv_rs_pci_is_removed(owner->pci)) {
+#ifdef NV_RS_IRQ_HOST_FIXTURE
         pci_intx(owner->pdev, 1);
+#else
+        nv_rs_pci_intx(owner->pdev, 1);
+#endif
         owner->intx_inhibited = false;
     }
 }
@@ -460,7 +491,7 @@ int nv_rs_irq_arm_with(struct nv_rs_irq *owner, int (*bound)(void *),
     mutex_lock(&owner->transition);
     if (owner->closing) { error = -ENODEV; goto done; }
     if (owner->armed) { error = -EBUSY; goto done; }
-    if (!owner->context) { error = -EOPNOTSUPP; goto done; }
+    if (!owner->context || owner->bind_cleanup) { error = -EOPNOTSUPP; goto done; }
     if (nv_rs_pci_is_removed(owner->pci)) { error = -ENODEV; goto done; }
     if (owner->all_bank_fail_closed) { error = -EIO; goto done; }
     if (owner->mode != NV_RS_IRQ_INTX) {
@@ -526,6 +557,15 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live, bool for_clo
     if (!owner) return -EINVAL;
     mutex_lock(&owner->transition);
     if (owner->closing) { error = -ENODEV; goto done; }
+    /* LiveEngine can retain its IRQ binding across a frozen-link reset.
+     * Report host quiescence separately from verified device masking. */
+    if (hardware_live && !nv_rs_pci_is_removed(owner->pci) &&
+        nv_rs_pci_is_aer_mmio_blocked(owner->pci)) {
+        irq_inhibit_intx_and_disarm(owner);
+        owner->mask_required = true;
+        error = -EAGAIN;
+        goto done;
+    }
     was_armed = owner->armed;
     need_mask = was_armed || owner->mask_required;
     was_lines_enabled = owner->lines_enabled;

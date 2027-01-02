@@ -33,14 +33,29 @@ typedef int irqreturn_t;
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 struct task_struct { int sched_fifo; unsigned int affinity; };
 struct irq_data { unsigned int effective; };
-static struct irq_data irq_data[2];
-static struct irq_data *irq_get_irq_data(int irq) { return &irq_data[irq - 100]; }
+struct irq_desc { int lock; struct irq_data irq_data; };
+static struct irq_desc descriptors[2];
+static struct irq_data *irq_get_irq_data(int irq) { return &descriptors[irq - 100].irq_data; }
+typedef unsigned int *cpumask_var_t;
+#define alloc_cpumask_var(mask, flags) (*(mask) = malloc(sizeof(unsigned int)))
+#define free_cpumask_var(mask) free(mask)
+#define raw_spin_lock_irqsave(lock, flags) do { (flags) = 0; assert(!*(lock)); *(lock) = 1; } while (0)
+#define raw_spin_unlock_irqrestore(lock, flags) do { (void)(flags); assert(*(lock)); *(lock) = 0; } while (0)
+static void cpumask_copy(unsigned int *dst, const unsigned int *src)
+{
+    assert(descriptors[0].lock || descriptors[1].lock);
+    *dst = *src;
+}
 static const unsigned int *irq_data_get_effective_affinity_mask(struct irq_data *data)
 {
     return &data->effective;
 }
 static int set_cpus_allowed_ptr(struct task_struct *task, const unsigned int *mask)
 {
+    for (int i = 0; i < 2; i++) {
+        assert(!descriptors[i].lock);
+        assert(mask != &descriptors[i].irq_data.effective);
+    }
     task->affinity = *mask;
     return 0;
 }
@@ -80,10 +95,12 @@ static void run_pending(struct kthread_worker *worker)
     work->queued = false;
     work->func(work);
 }
+static void (*flush_running)(struct kthread_work *);
 static void kthread_flush_work(struct kthread_work *work)
 {
     assert(work);
     flushed_works++;
+    if (flush_running) flush_running(work);
     if (work->queued) {
         assert(work->worker->pending == work);
         run_pending(work->worker);
