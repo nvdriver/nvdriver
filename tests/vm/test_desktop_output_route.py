@@ -384,6 +384,7 @@ static uint32_t g_gpu_id = 7, g_page_kind = 0xfe, g_page_gen = 0;
 static int scanout_active, atomic_enable_cnt, atomic_disable_cnt;
 static int blob_cnt, fb_cnt, dumb_cnt, pending_flip, nvkms_cmd59_head = -1;
 static uint64_t pending_cookie;
+static int drop_enable_flip;
 static uint32_t evo_unsupported_cmd = 10;
 
 static int evo_open(const char *path, int flags, ...) {
@@ -465,7 +466,7 @@ static int evo_ioctl(int fd, unsigned long op, ...) {
             q->count_props = 1;
         } else if (q->obj_type == DRM_MODE_OBJECT_CRTC) {
             uint32_t pids[2] = {300, 301};
-            uint64_t pvals[2] = {0, 0};
+            uint64_t pvals[2] = {scanout_active, 0};
             if (q->count_props >= 2 && q->props_ptr) {
                 memcpy((void *)(uintptr_t)q->props_ptr, pids, sizeof(pids));
                 memcpy((void *)(uintptr_t)q->prop_values_ptr, pvals, sizeof(pvals));
@@ -484,17 +485,33 @@ static int evo_ioctl(int fd, unsigned long op, ...) {
         return 0;
     }
     if (op == DRM_IOCTL_MODE_CREATE_DUMB) { ((struct drm_mode_create_dumb *)arg)->handle = 77; dumb_cnt++; return 0; }
-    if (op == DRM_IOCTL_MODE_DESTROY_DUMB) { dumb_cnt--; return 0; }
+    if (op == DRM_IOCTL_MODE_DESTROY_DUMB) {
+        assert(dumb_cnt == 1 && ((struct drm_mode_destroy_dumb *)arg)->handle == 77);
+        dumb_cnt--;
+        return 0;
+    }
     if (op == DRM_IOCTL_MODE_ADDFB2) { ((struct drm_mode_fb_cmd2 *)arg)->fb_id = 88; fb_cnt++; return 0; }
-    if (op == DRM_IOCTL_MODE_RMFB) { fb_cnt--; return 0; }
+    if (op == DRM_IOCTL_MODE_RMFB) {
+        assert(fb_cnt == 1 && *(uint32_t *)arg == 88);
+        fb_cnt--;
+        return 0;
+    }
     if (op == DRM_IOCTL_MODE_CREATEPROPBLOB) { ((struct drm_mode_create_blob *)arg)->blob_id = 99; blob_cnt++; return 0; }
-    if (op == DRM_IOCTL_MODE_DESTROYPROPBLOB) { blob_cnt--; return 0; }
+    if (op == DRM_IOCTL_MODE_DESTROYPROPBLOB) {
+        assert(blob_cnt == 1 && ((struct drm_mode_destroy_blob *)arg)->blob_id == 99);
+        blob_cnt--;
+        return 0;
+    }
     if (op == DRM_IOCTL_MODE_ATOMIC) {
         struct drm_mode_atomic *q = arg;
         uint64_t *vals = (uint64_t *)(uintptr_t)q->prop_values_ptr;
+        assert(!(q->flags & DRM_MODE_ATOMIC_TEST_ONLY));
         if (vals[1] == 1) { scanout_active = 1; atomic_enable_cnt++; }
         else { scanout_active = 0; atomic_disable_cnt++; }
-        if (q->flags & DRM_MODE_PAGE_FLIP_EVENT) { pending_flip = 1; pending_cookie = q->user_data; }
+        if ((q->flags & DRM_MODE_PAGE_FLIP_EVENT) && !(drop_enable_flip && vals[1])) {
+            pending_flip = 1;
+            pending_cookie = q->user_data;
+        }
         return 0;
     }
     if (op == DRM_IOCTL_NVIDIA_GEM_ALLOC_NVKMS_MEMORY) {
@@ -605,6 +622,7 @@ int main(void) {
         for (k = 0; k < sizeof(evo_cmds) / sizeof(evo_cmds[0]); k++) {
             evo_unsupported_cmd = evo_cmds[k];
             crtc_hw_head = (uint32_t)k;
+            scanout_active = k == 1;
             other_active_heads = 1u << ((k + 2) % 4);
             ms_open_seq = 0; next_ev_fd = -1; nvkms_cmd59_head = -1;
             atomic_enable_cnt = atomic_disable_cnt = 0;
@@ -615,7 +633,7 @@ int main(void) {
             assert(evo_page_kind(&r) == 1);
             assert(check_modeset_ioctl("./mock-ms", mock_drm_fd, &r) == 1);
             assert(nvkms_cmd59_head == (int)crtc_hw_head);
-            assert(atomic_enable_cnt == 1 && atomic_disable_cnt == 1 && !scanout_active);
+            assert(atomic_enable_cnt == 1 && atomic_disable_cnt == (k == 1 ? 2 : 1) && !scanout_active);
             assert(blob_cnt == 0 && fb_cnt == 0 && dumb_cnt == 0);
         }
 
@@ -628,6 +646,15 @@ int main(void) {
         assert(atomic_enable_cnt == 1 && atomic_disable_cnt == 1 && !scanout_active);
         assert(blob_cnt == 0 && fb_cnt == 0 && dumb_cnt == 0);
         crtc_hw_head = 0; other_active_heads = 0;
+
+        /* The enable committed even though its completion event was lost. */
+        struct smoke_active_crtc scanout;
+        drop_enable_flip = 1;
+        atomic_enable_cnt = atomic_disable_cnt = 0;
+        assert(!smoke_crtc_scanout_begin(mock_drm_fd, &r, &scanout));
+        assert(atomic_enable_cnt == 1 && atomic_disable_cnt == 1 && !scanout_active);
+        assert(blob_cnt == 0 && fb_cnt == 0 && dumb_cnt == 0);
+        drop_enable_flip = 0;
     }
 
     /* 2. Non-EVO physical GPU: -EOPNOTSUPP on each of these commands must still fail, and at that command: each is

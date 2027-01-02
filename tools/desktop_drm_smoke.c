@@ -1384,8 +1384,6 @@ static int atomic_commit_crtc(int fd, const struct smoke_atomic_props *p,
 	req.user_data = cookie;
 	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
 		return 0;
-	if (flags & DRM_MODE_PAGE_FLIP_EVENT)
-		return wait_drm_flip_event(fd, 1000, cookie, p->crtc_id);
 	return 1;
 }
 
@@ -1413,6 +1411,8 @@ static int smoke_crtc_scanout_end(struct smoke_active_crtc *s)
 		ok = atomic_commit_crtc(s->drm_fd, &s->props, 0, 0, s->width, s->height,
 					DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT,
 					0xdeadcafe0002ULL, 0);
+		if (ok)
+			ok = wait_drm_flip_event(s->drm_fd, 1000, 0xdeadcafe0002ULL, s->props.crtc_id);
 		s->active = 0;
 	}
 	if (s->blob_id) {
@@ -1456,6 +1456,8 @@ static int smoke_crtc_scanout_begin(int fd, const struct smoke_result *r,
 				0xdeadcafe0001ULL, 1))
 		goto fail;
 	s->active = 1;
+	if (!wait_drm_flip_event(fd, 1000, 0xdeadcafe0001ULL, s->props.crtc_id))
+		goto fail;
 	return 1;
 
 fail:
@@ -1496,18 +1498,21 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	/* 2. Live atomic modeset + PAGE_FLIP_EVENT -> wait for this CRTC and cookie. */
 	if (!atomic_commit_crtc(fd, &props, blob_id, fb_id1, w, h,
 				DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT,
-				0x11223344ULL, 1))
+				0x11223344ULL, 1) ||
+	    !wait_drm_flip_event(fd, 1000, 0x11223344ULL, props.crtc_id))
 		goto out_blob;
 
 	/* 3. Live non-modeset atomic page flip switching to fb_id2 + PAGE_FLIP_EVENT. */
 	if (!atomic_commit_crtc(fd, &props, blob_id, fb_id2, w, h,
-				DRM_MODE_PAGE_FLIP_EVENT, 0x55667788ULL, 1))
+				DRM_MODE_PAGE_FLIP_EVENT, 0x55667788ULL, 1) ||
+	    !wait_drm_flip_event(fd, 1000, 0x55667788ULL, props.crtc_id))
 		goto out_blob;
 
 	/* 4. Atomic CRTC disable with PAGE_FLIP_EVENT (tests atomic_disable event delivery). */
 	if (!atomic_commit_crtc(fd, &props, 0, 0, w, h,
 				DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT,
-				0x99aabbccULL, 0))
+				0x99aabbccULL, 0) ||
+	    !wait_drm_flip_event(fd, 1000, 0x99aabbccULL, props.crtc_id))
 		goto out_blob;
 
 	ok = 1;
@@ -2503,9 +2508,20 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			uint32_t vb_head, vb_heads = physical ? num_heads : 1u, busy = 0;
 			int stage, rc;
 
-			/* The CRTC index is not the hardware head: nvidia-drm registers the firmware head first, and no
-			 * ioctl reports the mapping. The head of the selected CRTC is the one that starts to deliver
-			 * vblanks with its scanout, so heads that deliver before it belong to other CRTCs. */
+			/* Establish the baseline with the selected CRTC off, even if it
+			 * was already scanning out. Other heads can keep delivering. */
+			if (physical) {
+				uint64_t active;
+				struct smoke_atomic_props props;
+
+				if (!drm_object_property(drm_fd, r->first_crtc_id, DRM_MODE_OBJECT_CRTC,
+							 "ACTIVE", &active))
+					MS_FAIL(99);
+				if (active && (!lookup_atomic_props(drm_fd, r, &props) ||
+				    !atomic_commit_crtc(drm_fd, &props, 0, 0, r->first_mode.hdisplay,
+							r->first_mode.vdisplay, DRM_MODE_ATOMIC_ALLOW_MODESET, 0, 0)))
+					MS_FAIL(99);
+			}
 			for (vb_head = 0; physical && vb_head < vb_heads; vb_head++)
 				if (nvkms_notify_vblank(ms_fd, r->modeset_path, dev_h, disp_h, vb_head) == 0)
 					busy |= 1u << vb_head;
