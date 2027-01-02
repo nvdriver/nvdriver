@@ -258,13 +258,26 @@ fn gv100_enabled_fbpa_mask_checked(io: &mut impl RegisterIo) -> Result<u16, HbmS
     // Both words are read, in stock order, before either is judged.
     let num_fbpas = read_or_raw(io, PTOP_SCAL_NUM_FBPAS);
     let fbio_fuse = read_or_raw(io, FUSE_OPT_FBIO);
-    let num_fbpas = match num_fbpas {
-        Ok(n) if n != 0 && n as usize <= FBPA_COUNT => n,
-        Ok(raw) | Err(raw) => return Err(fault(HbmSurveyFaultKind::FbpaCountUnusable, raw)),
-    };
-    let fbio_fuse = fbio_fuse.map_err(|raw| fault(HbmSurveyFaultKind::FbioFuseUnusable, raw))?;
+    let num_fbpas = num_fbpas.unwrap_or_else(|raw| raw);
+    let fbio_fuse = fbio_fuse.unwrap_or_else(|raw| raw);
+    enabled_fbpa_mask_from_words(num_fbpas, fbio_fuse).map_err(|(kind, raw)| fault(kind, raw))
+}
+
+/// Judges the FBPA count and FBIO fuse words (raw, bus-error words included) and returns the
+/// enabled-partition mask. `Err` names the refused word: its fault kind and raw value. Shared
+/// by the GV100 and GP100 mask readers so the rule is written once.
+const fn enabled_fbpa_mask_from_words(
+    num_fbpas: u32,
+    fbio_fuse: u32,
+) -> Result<u16, (HbmSurveyFaultKind, u32)> {
+    if is_bus_error(num_fbpas) || num_fbpas == 0 || (num_fbpas as usize) > FBPA_COUNT {
+        return Err((HbmSurveyFaultKind::FbpaCountUnusable, num_fbpas));
+    }
+    if is_bus_error(fbio_fuse) {
+        return Err((HbmSurveyFaultKind::FbioFuseUnusable, fbio_fuse));
+    }
     match fbio_enabled_mask(num_fbpas, fbio_fuse) {
-        0 => Err(fault(HbmSurveyFaultKind::FbioFuseUnusable, fbio_fuse)),
+        0 => Err((HbmSurveyFaultKind::FbioFuseUnusable, fbio_fuse)),
         // num_fbpas <= FBPA_COUNT, so the mask fits in FBPA_COUNT bits.
         mask => Ok(mask as u16),
     }
@@ -2681,14 +2694,10 @@ pub fn check_plm_writable(io: &mut impl RegisterIo, profile: &HbmArchProfile) ->
 /// matching stock 580.178.04 `_nv020152rm`. Returns `None` when either register word is
 /// unusable or no GP100 HBMPLL site is enabled.
 pub const fn gp100_enabled_hbm_site_mask_from_words(num_fbpas: u32, fbio_fuse: u32) -> Option<u16> {
-    if is_bus_error(num_fbpas)
-        || num_fbpas == 0
-        || (num_fbpas as usize) > FBPA_COUNT
-        || is_bus_error(fbio_fuse)
-    {
-        return None;
+    match enabled_fbpa_mask_from_words(num_fbpas, fbio_fuse) {
+        Ok(mask) => gp100_site_mask(mask),
+        Err(_) => None,
     }
-    gp100_site_mask(fbio_enabled_mask(num_fbpas, fbio_fuse) as u16)
 }
 
 /// Keeps the GP100 HBMPLL sites of an enabled-FBPA mask; `None` when none of them is enabled.
