@@ -1,13 +1,21 @@
 # Field Report: NVIDIA Quadro K4200 (`GK104GL`, `10de:11b4`)
 
-Bare-metal and VFIO validation notes for clean-room Kepler (`GK104`) support in `nvdriver` (`nvidia_rs.ko` + standalone `nvidia_rs_kepler_drm.ko`). All observations below come from a single card (`N=1`) and have not been independently reproduced. They are marked `[R]` for replacement-driver hardware execution (`nvidia_rs`), which is kept separate from `[O]` observed original-driver behaviour (AGENTS.md §1). This report contains no `[O]` results.
+Bare-metal validation notes for clean-room Kepler (`GK104`) support in `nvdriver` (`nvidia_rs.ko` + standalone `nvidia_rs_kepler_drm.ko`). No VFIO run is reported here; every `[R]` result below is from bare-metal execution on a single card (`N=1`) and has not been independently reproduced. Results are marked `[R]` for replacement-driver hardware execution (`nvidia_rs`), kept separate from `[O]` observed original-driver behaviour (AGENTS.md §1). This report contains no `[O]` results.
 
 > **Status on `master`:** `experimental_kepler` is currently **reserved and not yet active** on `master` (Kepler startup returns `-EOPNOTSUPP` regardless of its value), and `nvidia_rs_kepler_drm.ko` is **not yet built by `master`'s `kernel-open/Kbuild`** (proposed in draft PR #5550). All `[R]` hardware results below were captured on development branch `feat/kepler-gk104` (commit `418b3167`; refs #5).
 
 ## 1. Hardware & Software Stack (`N=1`)
-- **GPU:** `[R]` NVIDIA Quadro K4200 (`GK104GL`, PCI ID `10de:11b4`, 4 GiB GDDR5, `sm_30`, 7 SMs / 1344 CUDA cores, 4 GPCs, TPC masks `[2, 2, 2, 1]`).
+- **Test date:** `2026-12-30` (commit date of development branch `feat/kepler-gk104` `418b3167`).
+- **Setup:** `[R]` Bare-metal single-GPU host (BIOS/UEFI pre-POSTed; no VFIO run in this report).
+- **Distro:** `[R]` Ubuntu `26.04.1 LTS`.
+- **GPU:** `[R]` NVIDIA Quadro K4200 (`GK104GL`, PCI ID `10de:11b4`, 4 GiB GDDR5, `sm_30`, 7 SMs / 1344 CUDA cores, 4 GPCs, TPCs per GPC `[2, 2, 2, 1]`).
 - **Kernel:** `[R]` Linux `7.0.0-48-generic` (standalone `nvidia_rs_kepler_drm.o` and `kepler_aux.o` compile cleanly on `7.0.0-56-generic` headers; requires `CONFIG_DRM`, `CONFIG_DRM_KMS_HELPER`, `CONFIG_DRM_GEM_SHMEM_HELPER`, `CONFIG_AUXILIARY_BUS`, and Linux `>= 6.3`).
 - **Userspace:** `[R]` Unmodified NVIDIA R470 (`470.256.02`) / CUDA 11.4 userspace (`libcuda.so`, `nvidia-smi`, CUDA `deviceQuery`, `bandwidthTest`).
+
+### Reproduction & Verification
+- Check out `feat/kepler-gk104` (`418b3167`) with `nouveau` blacklisted (reboot before loading — never unbind live `nouveau` fbcon).
+- Build and load `nvidia_rs.ko` (with `uvm_sysfs_compat=1` and major-195 compat device nodes) and standalone `nvidia_rs_kepler_drm.ko` on a BIOS/UEFI pre-POSTed card, then run unmodified R470 `nvidia-smi`, CUDA 11.4 `deviceQuery`, `bandwidthTest`, and DP/DVI hotplug/vblank checks.
+- **Verification / hygiene:** Documentation-only PR (`#5564`); no source or firmware binaries included, no raw PCI serials or host secrets recorded, and hardware results are labeled `[R]` (separate from `[O]`). Per-slice unit tests and kbuild checks run on the corresponding code PRs (`#5541`–`#5568`).
 
 ## 2. Observed Capabilities (`[R]`, `N=1`)
 - **Compute & UVM:**

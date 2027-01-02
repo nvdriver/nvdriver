@@ -111,6 +111,10 @@ difference. For that comparison, repeat both runs with the same model hash and w
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
+## Quadro K4200 (GK104GL, `10de:11b4`, 4 GiB), bare-metal Ubuntu 26.04.1 LTS kernel `7.0.0-48-generic` (`feat/kepler-gk104`, R470 / CUDA 11.4) — [full report](FIELD-REPORT-quadro-k4200-gk104.md)
+
+Single-card (`N=1`) bare-metal validation notes on development branch `feat/kepler-gk104` (`418b3167`, not yet active on `master`): unmodified R470 `nvidia-smi`, CUDA 11.4 `deviceQuery`/`bandwidthTest`, UVM, and standalone `nvidia_rs_kepler_drm.ko` DP/DVI KMS with hotplug and vblank page flips (all results labeled `[R]`, no VFIO run).
+
 ## GeForce RTX 4070 Ti SUPER (AD102, `10de:2689`, 16 GiB), Fedora 43 — [full report](FIELD-REPORT-rtx-4070-ti-super-ad102-fedora.md)
 
 Trial install next to RPM Fusion's 580.178.04 on kernel 7.2.11, with the two Fedora-specific steps it needed.
