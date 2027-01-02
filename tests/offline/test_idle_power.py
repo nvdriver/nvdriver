@@ -70,9 +70,10 @@ struct delayed_work { struct work_struct work; };
 #define INIT_DELAYED_WORK(w, f) INIT_WORK(&(w)->work, f)
 #define system_freezable_wq 0
 #define msecs_to_jiffies(x) (x)
-#define queue_work(q, w) ((w)->queued = true)
+static bool set_queued(struct work_struct *w, bool queued) { bool was = w->queued; w->queued = queued; return was; }
+#define queue_work(q, w) (!set_queued(w, true))
 #define queue_delayed_work(q, w, d) ((w)->work.queued = true)
-#define cancel_work_sync(w) ((w)->queued = false)
+#define cancel_work_sync(w) set_queued(w, false)
 static void no_sem(void);
 /* the work items take the semaphore */
 #define cancel_delayed_work_sync(w) (no_sem(), (w)->work.queued = false)
@@ -164,7 +165,8 @@ static void (*while_settling)(void);
 static bool nv_rs_uvm_gpu_in_use(u32 id) { return uvm; }
 static bool nv_rs_dmabuf_any_live(void) { return dmabuf; }
 static void nv_rs_rmapi_pause_user_mappings(u32 id, bool p) { assert(id == 7); paused = p; }
-static void nv_rs_acpi_sync_initial(struct nv_rs_pci *p) { assert(!p->pdev->dev.suspended); }
+/* somebody has to keep the GPU on while it is told */
+static void nv_rs_acpi_sync_initial(struct nv_rs_pci *p) { assert(!p->pdev->dev.suspended && p->pdev->dev.usage); }
 static void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *p) { (void)p; }
 """
 
@@ -190,7 +192,7 @@ bool nv_rs_ga10x_sleep_end(u32 id) { ends++; if (end_ok) paused = false; return 
 static int kms_suspends;
 void nv_rs_modeset_notify_suspend(u32 id) { polling = false; kms_suspends++; }
 
-void nv_rs_modeset_notify_resume(u32 id) { assert(!gpu.dev.suspended); polling = true; }
+void nv_rs_modeset_notify_resume(u32 id) { assert(!gpu.dev.suspended && gpu.dev.usage); polling = true; }
 void nv_rs_pm_restart_soon(void) { restarts++; }
 /* the policy itself is tested in rtd3_pm.rs */
 bool nv_rs_idle_observe(void *policy, u64 activity, u32 b)
@@ -272,7 +274,7 @@ int main(void)
     asleep_now();
     assert(nv_rs_idle_status(7, &status) && status.asleep && status.sleeps == 1);
     taken = nv_rs_idle_get_all();
-    assert(taken == 1 && gpu.dev.usage == 3);
+    assert(taken == 1 && gpu.dev.usage == 4); /* the programs', this call's and the work's that tells of it */
     nv_rs_idle_put_all(taken);
     awake_with(2);
 
@@ -471,8 +473,32 @@ int main(void)
     no_power = asleep = paused = false; /* the system resume restores it, without the runtime PM callback */
     resume_requested = false;
     nv_rs_idle_system_sleep(false);
-    assert(resume_requested && !nv_rs_idle_is_sleep(&gpu) && gpu.dev.usage == 1 && !pci.pm_lent);
+    assert(resume_requested && !nv_rs_idle_is_sleep(&gpu) && gpu.dev.usage == 2 && !pci.pm_lent); /* one is the work's */
     gpu.dev.suspended = false; /* the runtime resume finds nothing to do */
+    awake_with(1);
+
+    /* the last program closes the GPU before the work that tells of the wake-up runs: that keeps it on */
+    look(3);
+    asleep_now();
+    touch();
+    resume(&gpu.dev);
+    assert(g->resumed.queued && gpu.dev.usage == 2);
+    nv_rs_pci_pm_lendable_remove(&pci);
+    nv_rs_pci_power_put(&pci);
+    assert(pm_runtime_suspend(&gpu.dev) == -EAGAIN && !polling);
+    awake_with(0);
+    nv_rs_pci_power_get(&pci);
+    nv_rs_pci_pm_lendable_add(&pci);
+    /* the GPU does not get power for it: it is told at the next wake-up */
+    look(3);
+    asleep_now();
+    touch();
+    resume(&gpu.dev);
+    gpu.dev.suspended = no_power = true;
+    run(&g->resumed);
+    assert(!polling && gpu.dev.usage == 1 && g->notify);
+    gpu.dev.suspended = no_power = false;
+    nv_rs_idle_resumed(&gpu, true);
     awake_with(1);
 
     /* with a second GPU that cannot sleep this way */
