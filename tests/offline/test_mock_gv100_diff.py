@@ -14,6 +14,37 @@ SOURCE = Path(__file__).resolve().parents[2] / "tools/mock_gv100_diff.py"
 
 
 class OracleReportTests(unittest.TestCase):
+    def test_check_without_boolean_verdict_cannot_pass(self):
+        tree = ast.parse(SOURCE.read_text())
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == "main")
+        passing = {"name": "complete", "passed": True}
+        trace_metadata = {"name": "b3_trace_tlb_invalidate", "total_flushes": 2}
+        names = {node.id for node in ast.walk(main) if isinstance(node, ast.Name)
+                 and node.id.startswith("check_")}
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.json"
+            for record, status in ((passing, 0), ({"name": "incomplete"}, 1),
+                                   ({"name": "invalid", "passed": "false"}, 1)):
+                with self.subTest(record=record):
+                    scope = dict.fromkeys(names, lambda *_: passing)
+                    scope.update(
+                        __file__=str(SOURCE), MockGv100Card=SimpleNamespace(
+                            from_trace=lambda _: SimpleNamespace(regs={})),
+                        TRACE_BAR0=None, REPORT_OUT=report, json=json, sys=sys, Path=Path,
+                        check_rm_multistate_subprocess=lambda: [passing],
+                        check_b3_trace_tlb_invalidate=lambda: trace_metadata,
+                        check_uvm_fault_and_access_counter_c_parity=lambda: record,
+                    )
+                    exec(compile(ast.Module(body=[main], type_ignores=[]), str(SOURCE), "exec"), scope)
+                    with patch("importlib.import_module", return_value=SimpleNamespace(run_checks=lambda: [])), \
+                            patch.object(sys, "path", sys.path.copy()), redirect_stdout(io.StringIO()):
+                        self.assertEqual(scope["main"](), status)
+                    result = json.loads(report.read_text())
+                    self.assertIn(record, result["checks"])
+                    self.assertIn(trace_metadata, result["checks"])
+                    self.assertIs(result["passed"], status == 0)
+
     def test_incomplete_or_invalid_subprocess_report_fails(self):
         tree = ast.parse(SOURCE.read_text())
         function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
