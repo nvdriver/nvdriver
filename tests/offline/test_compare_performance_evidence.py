@@ -409,6 +409,34 @@ class EvidenceTest(unittest.TestCase):
             pair["candidate"]["metrics"] = {"throughput": 120, "energy_j": 9}
         self.assertTrue(p.compare(f)["passes_declared_checks"])
 
+    def test_artifact_symlink_loop_exits_2_with_diagnostic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = structured_captures(self.latency_fixture(), root)
+            path = root / "manifest.json"
+            path.write_text(json.dumps(manifest))
+            artifact = root / manifest["pairs"][0]["stock"]["artifact_path"]
+            artifact.unlink()
+            artifact.symlink_to(artifact.name)
+            cmd = [sys.executable, p.__file__, str(path), "--artifact-dir", tmp]
+            refused = subprocess.run(cmd, check=False, capture_output=True, text=True)
+            self.assertEqual(refused.returncode, 2)
+            self.assertEqual(refused.stdout, "")
+            self.assertIn("error: ", refused.stderr)
+            self.assertNotIn("Traceback", refused.stderr)
+
+    def test_deeply_nested_manifest_exits_2_with_diagnostic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            path.write_text('{"schema": 1, "pairs": ' + "[" * 1100 + "]" * 1100 + "}")
+            cmd = [sys.executable, p.__file__, str(path)]
+            refused = subprocess.run(cmd, check=False, capture_output=True, text=True)
+            self.assertEqual(refused.returncode, 2)
+            self.assertEqual(refused.stdout, "")
+            # The decoder may accept this depth and leave rejection to schema validation.
+            self.assertIn("error: ", refused.stderr)
+            self.assertNotIn("Traceback", refused.stderr)
+
     def test_cli_rejects_missing_metric_in_a_completed_pair(self):
         manifest = fixture()
         manifest["required_metrics"] = ["throughput", "energy_j"]
