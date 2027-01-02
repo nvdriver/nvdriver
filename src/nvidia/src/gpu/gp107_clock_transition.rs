@@ -129,25 +129,24 @@ impl FllClocks {
     }
 }
 
-/// Traverse and validate all evaluated VF rows belonging to `domain_index`, enforcing kind,
-/// per-program FLL monotonicity, expected frequency, and expected voltage floor across every
-/// program row, and invoking `on_point(program_index, point, expected_uv)` for each in-range row
-/// (`program.min_mhz < frequency_mhz <= program.max_mhz`). Returning `Ok(false)` stops traversal.
+/// Traverse and validate every evaluated VF row belonging to `domain_index`, enforcing kind,
+/// per-program FLL monotonicity, expected frequency, and expected voltage floor across all
+/// program rows without early stopping, and invoking `on_point(program_index, point, expected_uv)`
+/// for each in-range row (`program.min_mhz < frequency_mhz <= program.max_mhz`).
 pub(crate) fn visit_validated_vf_points(
     domains: &ClockDomains<'_>,
     programs: &ClockPrograms<'_>,
     status: &[u8],
     domain_index: u8,
-    mut on_point: impl FnMut(u8, VfPair, Option<u32>) -> Result<bool, NvStatus>,
+    mut on_point: impl FnMut(u8, VfPair, Option<u32>) -> Result<(), NvStatus>,
 ) -> Result<(), NvStatus> {
     let (first, last) = domains
         .domains()
         .find(|domain| domain.index == domain_index)
         .and_then(|domain| domain.program_range)
         .ok_or(NvStatus::NOT_SUPPORTED)?;
-    let mut stop = false;
     programs.visit_vf_programs(domains, LUT_POINTS, |program| {
-        if stop || !(first..=last).contains(&program.program_index) {
+        if !(first..=last).contains(&program.program_index) {
             return Ok(());
         }
         let expected_kind = match program.source {
@@ -177,10 +176,7 @@ pub(crate) fn visit_validated_vf_points(
             if point.frequency_mhz <= program.min_mhz || point.frequency_mhz > program.max_mhz {
                 continue;
             }
-            if !on_point(program.program_index, point, expected_uv)? {
-                stop = true;
-                break;
-            }
+            on_point(program.program_index, point, expected_uv)?;
         }
         Ok(())
     })
@@ -218,7 +214,7 @@ fn point_at_or_above(
                     chosen = Some((program_index, point));
                 }
             }
-            Ok(true)
+            Ok(())
         },
     )?;
     chosen.ok_or(NvStatus::NOT_SUPPORTED)
