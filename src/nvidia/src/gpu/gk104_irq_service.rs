@@ -152,12 +152,10 @@ pub struct Gk104IrqServicer {
     /// Bitmask of channels whose `PDISP_RM_INTR_ERR` bit is cleared and whose
     /// `PDISP_CHANNEL_ERROR_CLEAR` (`0x9000_0000`) write still needs to complete.
     pending_disp_err_clear_mask: u32,
-    /// Consecutive calls where the same deferred PDISP/PGRAPH record stayed asserted
-    /// without clearing progress.
-    pdisp_defer_streak: u32,
-    pgraph_defer_streak: u32,
-    last_deferred_fecs: (u32, u32, u32),
-    last_deferred_disp_err: Option<(u32, [u32; 3])>,
+    /// Consecutive acknowledgements where hardware readback showed the bit still latched.
+    pdisp_sv_stuck_streak: u32,
+    pdisp_err_stuck_streak: u32,
+    pgraph_fecs_stuck_streak: u32,
     /// Acknowledged work retained across an error return so callers can still observe
     /// supervisor stops and FECS error details cleared in hardware before a later failure.
     pending_outcome: Gk104IrqOutcome,
@@ -175,10 +173,9 @@ impl Gk104IrqServicer {
             disp_err_in_flight_chid: None,
             disp_err_delivered: false,
             pending_disp_err_clear_mask: 0,
-            pdisp_defer_streak: 0,
-            pgraph_defer_streak: 0,
-            last_deferred_fecs: (0, 0, 0),
-            last_deferred_disp_err: None,
+            pdisp_sv_stuck_streak: 0,
+            pdisp_err_stuck_streak: 0,
+            pgraph_fecs_stuck_streak: 0,
             pending_outcome: Gk104IrqOutcome {
                 pfifo_serviced: 0,
                 pgraph_serviced: 0,
@@ -405,6 +402,13 @@ impl Gk104IrqServicer {
                             }
                         }
                         io.write32(PDISP_RM_INTR_ERR, ch_bit)?;
+                        let err_after = read_checked(io, PDISP_RM_INTR_ERR)?;
+                        if (err_after & ch_bit) != 0 {
+                            self.pdisp_err_stuck_streak =
+                                self.pdisp_err_stuck_streak.saturating_add(1);
+                        } else {
+                            self.pdisp_err_stuck_streak = 0;
+                        }
                         self.disp_err_in_flight_chid = None;
                         self.disp_err_delivered = false;
                         self.pending_disp_err_clear_mask |= ch_bit;
@@ -428,6 +432,12 @@ impl Gk104IrqServicer {
             if !pdisp_already_acked && (dispatch & disp_irq_regs::DISPATCH_SV_BIT) != 0 {
                 let stop = gk104_disp_super::ack_supervisor_irq(io)?;
                 if stop != 0 {
+                    let sv_after = read_checked(io, disp_irq_regs::NV_PDISP_DSI_RM_INTR_SV)?;
+                    if (sv_after & stop) != 0 {
+                        self.pdisp_sv_stuck_streak = self.pdisp_sv_stuck_streak.saturating_add(1);
+                    } else {
+                        self.pdisp_sv_stuck_streak = 0;
+                    }
                     outcome.display_stops |= stop;
                     self.pending_outcome.display_stops |= stop;
                     pdisp_deferred = true;
@@ -494,6 +504,13 @@ impl Gk104IrqServicer {
                         }
                         if fecs_intr != 0 {
                             io.write32(PGRAPH_FECS_INTR_CLEAR, fecs_intr)?;
+                            let fecs_after = read_checked(io, PGRAPH_FECS_INTR)?;
+                            if (fecs_after & fecs_intr) != 0 {
+                                self.pgraph_fecs_stuck_streak =
+                                    self.pgraph_fecs_stuck_streak.saturating_add(1);
+                            } else {
+                                self.pgraph_fecs_stuck_streak = 0;
+                            }
                         }
                         // Clear in-flight and delivery suppression right after the FECS leaf ack
                         // succeeds: any error latched after this point is a new error to defer,
@@ -538,25 +555,23 @@ impl Gk104IrqServicer {
     ) -> Result<Gk104IrqOutcome, NvStatus> {
         let mut outcome = self.pending_outcome;
         let mut pdisp_deferred = outcome.display_stops != 0;
-        let mut pgraph_deferred = false;
-        let mut last_tail = 0u32;
         let mut remaining = 0u32;
 
         for _ in 0..MAX_SERVICE_PASSES {
             let (pdisp_now_deferred, pgraph_now_deferred) =
                 self.service_once(io, &mut outcome, pdisp_deferred)?;
             pdisp_deferred = pdisp_now_deferred;
-            pgraph_deferred = pgraph_now_deferred;
             let tail = read_checked(io, PMC_INTR_0)?;
-            last_tail = tail;
             let mut non_deferred = tail & self.active_mask;
-            // `ack_supervisor_irq` and occupied error records intentionally defer one pass;
-            // bound consecutive deferrals across calls so a persistent latch still trips the
-            // storm guard.
-            if pdisp_deferred && self.pdisp_defer_streak + 1 < MAX_SERVICE_PASSES {
+            // Defer only while the hardware readback immediately after ack confirmed progress;
+            // ineffective acks accumulate stuck streaks and quarantine in-loop.
+            if pdisp_deferred
+                && self.pdisp_sv_stuck_streak < MAX_SERVICE_PASSES
+                && self.pdisp_err_stuck_streak < MAX_SERVICE_PASSES
+            {
                 non_deferred &= !NV_PMC_INTR_PDISP_BIT;
             }
-            if pgraph_deferred && self.pgraph_defer_streak + 1 < MAX_SERVICE_PASSES {
+            if pgraph_now_deferred && self.pgraph_fecs_stuck_streak < MAX_SERVICE_PASSES {
                 non_deferred &= !PMC_BIT_PGRAPH;
             }
             if non_deferred == 0 {
@@ -565,48 +580,14 @@ impl Gk104IrqServicer {
             }
             remaining = non_deferred;
         }
-        let cur_fecs = (
-            outcome.fecs_err_info,
-            outcome.fecs_err_mthd,
-            outcome.fecs_err_data,
-        );
-        let cur_disp_err = outcome
-            .display_channel_error
-            .map(|w| (outcome.display_channel_error_chid, w));
-        let same_fecs = pgraph_deferred && cur_fecs.0 != 0 && self.last_deferred_fecs == cur_fecs;
-        let same_disp =
-            pdisp_deferred && cur_disp_err.is_some() && self.last_deferred_disp_err == cur_disp_err;
-        if pdisp_deferred && (last_tail & self.active_mask & NV_PMC_INTR_PDISP_BIT) != 0 {
-            if same_disp {
-                self.pdisp_defer_streak = self.pdisp_defer_streak.saturating_add(1);
-                if self.pdisp_defer_streak >= MAX_SERVICE_PASSES {
-                    self.pdisp_defer_streak = 0;
-                    self.last_deferred_disp_err = None;
-                }
-            } else {
-                // Distinct display error cleared this call: reset lack-of-progress streak.
-                self.pdisp_defer_streak = 1;
-                self.last_deferred_disp_err = cur_disp_err;
-            }
-        } else {
-            self.pdisp_defer_streak = 0;
-            self.last_deferred_disp_err = None;
+        if self.pdisp_sv_stuck_streak >= MAX_SERVICE_PASSES {
+            self.pdisp_sv_stuck_streak = 0;
         }
-        if pgraph_deferred && (last_tail & self.active_mask & PMC_BIT_PGRAPH) != 0 {
-            if same_fecs {
-                self.pgraph_defer_streak = self.pgraph_defer_streak.saturating_add(1);
-                if self.pgraph_defer_streak >= MAX_SERVICE_PASSES {
-                    self.pgraph_defer_streak = 0;
-                    self.last_deferred_fecs = (0, 0, 0);
-                }
-            } else {
-                // Distinct FECS error cleared this call: reset lack-of-progress streak.
-                self.pgraph_defer_streak = 1;
-                self.last_deferred_fecs = cur_fecs;
-            }
-        } else {
-            self.pgraph_defer_streak = 0;
-            self.last_deferred_fecs = (0, 0, 0);
+        if self.pdisp_err_stuck_streak >= MAX_SERVICE_PASSES {
+            self.pdisp_err_stuck_streak = 0;
+        }
+        if self.pgraph_fecs_stuck_streak >= MAX_SERVICE_PASSES {
+            self.pgraph_fecs_stuck_streak = 0;
         }
 
         if remaining != 0 {
@@ -1568,5 +1549,50 @@ mod tests {
         }
         assert_eq!(ssvc.stuck_mask, PMC_BIT_PGRAPH);
         assert_eq!(ssvc.active_mask, 0);
+
+        // Sticky SV1 supervisor stop (ack write no-ops) quarantines PDISP.
+        struct StickySv(MockGk104);
+        impl RegisterIo for StickySv {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == disp_irq::NV_PDISP_DSI_RM_INTR_SV {
+                    return Ok(());
+                }
+                self.0.write32(offset, value)
+            }
+        }
+        let mut svgpu = StickySv(MockGk104::new());
+        svgpu.0.regs.insert(PMC_INTR_EN_0, 1);
+        svgpu
+            .0
+            .regs
+            .insert(disp_irq::NV_PDISP_DSI_RM_INTR_SV, disp_irq::SV_INTR_SV1);
+        let mut svsvc = Gk104IrqServicer::new(NV_PMC_INTR_PDISP_BIT);
+        for _ in 0..MAX_SERVICE_PASSES {
+            let _ = svsvc.thread_service(&mut svgpu).unwrap();
+            if svsvc.stuck_mask != 0 {
+                break;
+            }
+        }
+        assert_eq!(svsvc.stuck_mask, NV_PMC_INTR_PDISP_BIT);
+        assert_eq!(svsvc.active_mask, 0);
+
+        // Repeated identical FECS errors that actually clear must never quarantine PGRAPH.
+        let mut rgpu = MockGk104::new();
+        rgpu.regs.insert(PMC_INTR_EN_0, 1);
+        rgpu.regs.insert(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+        rgpu.regs.insert(PGRAPH_FECS_INTR, 1);
+        rgpu.regs.insert(PGRAPH_FECS_CTXCTL_CODE, 0x0002);
+        rgpu.regs.insert(PGRAPH_FIFO, PGRAPH_FIFO_ENABLE_ALL);
+        let mut rsvc = Gk104IrqServicer::new(PMC_BIT_PGRAPH);
+        for _ in 0..(MAX_SERVICE_PASSES + 2) {
+            rgpu.second_fecs_code = 0x0002;
+            let out = rsvc.thread_service(&mut rgpu).unwrap();
+            assert_eq!(out.fecs_err_info, FECS_ERR_VALID | 2);
+            assert_eq!(rsvc.stuck_mask, 0);
+            assert_eq!(rsvc.active_mask, PMC_BIT_PGRAPH);
+        }
     }
 }
