@@ -3285,57 +3285,6 @@ pub(crate) fn apply_poll_schedule(gpu_id: u32, schedule: PollSchedule) {
     }
 }
 
-impl LiveEngine {
-    /// Plans the RC worker follow-up poll for `outcome`, bounding consecutive
-    /// [`PfifoPollOutcome::RetryableIoError`] polls to `5 ms` for the first
-    /// `MAX_IO_ERROR_POLL_FAST_RETRIES` attempts and `1000 ms` thereafter so a persistent
-    /// PRI fault (e.g. unstarted Pascal GR0/FECS returning `0xbadf1201`) cannot spin the RC
-    /// worker at 200 Hz. Only a clean [`PfifoPollOutcome::Complete`] drain resets the streak.
-    #[cfg(not(nv_rs_edu_guest))]
-    pub(crate) fn plan_poll_for_outcome(&mut self, outcome: PfifoPollOutcome) -> PollSchedule {
-        match outcome {
-            // Yield via a 1 ms delayed poll so a continuously reasserting PGRAPH source
-            // with `live_pci_irq=0` cannot spin the RC worker unboundedly.
-            PfifoPollOutcome::BudgetExhausted => PollSchedule::Delayed(1),
-            // Capacity-aware follow-up: `nv_rs_pgraph_rc_work_fn` only polls when
-            // `(count + reserved) < RING_CAP`, so a full RC ring waits until capacity
-            // frees while a full local 8-entry batch resumes cleanly after flushing.
-            PfifoPollOutcome::Deferred => PollSchedule::Immediate,
-            PfifoPollOutcome::RetryableIoError => {
-                let next = self
-                    .io_error_poll_retries
-                    .saturating_add(1)
-                    .min(MAX_IO_ERROR_POLL_FAST_RETRIES.saturating_add(1));
-                self.io_error_poll_retries = next;
-                let delay_ms = if next <= MAX_IO_ERROR_POLL_FAST_RETRIES {
-                    IO_ERROR_POLL_RETRY_DELAY_MS
-                } else {
-                    IO_ERROR_POLL_SLOW_RETRY_DELAY_MS
-                };
-                PollSchedule::Delayed(delay_ms)
-            }
-            PfifoPollOutcome::Complete => {
-                self.io_error_poll_retries = 0;
-                PollSchedule::None
-            }
-        }
-    }
-}
-
-impl LiveEnginePool {
-    /// Plans the RC worker follow-up poll for `gpu_id` while `LIVE_ENGINES` is borrowed.
-    #[cfg(not(nv_rs_edu_guest))]
-    pub(crate) fn plan_poll_for_gpu(
-        &mut self,
-        gpu_id: u32,
-        outcome: PfifoPollOutcome,
-    ) -> PollSchedule {
-        match self.by_gpu_mut(gpu_id) {
-            Some(eng) => eng.plan_poll_for_outcome(outcome),
-            None => PollSchedule::None,
-        }
-    }
-}
 
 /// Whether the one attempt of a probe failed only on an unread error register. It has cleared nothing
 /// that it did not report, so a bound interrupt can be armed: its thread reads the rest again, and its
@@ -4161,6 +4110,41 @@ impl LiveEngine {
     /// The end of a recovery on a GP102 whose MSI handler owns the PMC enables. Masking would turn its
     /// non-stall bits off for good, so this only serves what waits into `faults`. The handler, or for an
     /// error without room the worker, comes back for the rest.
+    /// Plans the RC worker follow-up poll for `outcome`, bounding consecutive
+    /// [`PfifoPollOutcome::RetryableIoError`] polls to `5 ms` for the first
+    /// `MAX_IO_ERROR_POLL_FAST_RETRIES` attempts and `1000 ms` thereafter so a persistent
+    /// PRI fault (e.g. unstarted Pascal GR0/FECS returning `0xbadf1201`) cannot spin the RC
+    /// worker at 200 Hz. Only a clean [`PfifoPollOutcome::Complete`] drain resets the streak.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn plan_poll_for_outcome(&mut self, outcome: PfifoPollOutcome) -> PollSchedule {
+        match outcome {
+            // Yield via a 1 ms delayed poll so a continuously reasserting PGRAPH source
+            // with `live_pci_irq=0` cannot spin the RC worker unboundedly.
+            PfifoPollOutcome::BudgetExhausted => PollSchedule::Delayed(1),
+            // Capacity-aware follow-up: `nv_rs_pgraph_rc_work_fn` only polls when
+            // `(count + reserved) < RING_CAP`, so a full RC ring waits until capacity
+            // frees while a full local 8-entry batch resumes cleanly after flushing.
+            PfifoPollOutcome::Deferred => PollSchedule::Immediate,
+            PfifoPollOutcome::RetryableIoError => {
+                let next = self
+                    .io_error_poll_retries
+                    .saturating_add(1)
+                    .min(MAX_IO_ERROR_POLL_FAST_RETRIES.saturating_add(1));
+                self.io_error_poll_retries = next;
+                let delay_ms = if next <= MAX_IO_ERROR_POLL_FAST_RETRIES {
+                    IO_ERROR_POLL_RETRY_DELAY_MS
+                } else {
+                    IO_ERROR_POLL_SLOW_RETRY_DELAY_MS
+                };
+                PollSchedule::Delayed(delay_ms)
+            }
+            PfifoPollOutcome::Complete => {
+                self.io_error_poll_retries = 0;
+                PollSchedule::None
+            }
+        }
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     fn serve_for_msi_owner(&mut self, faults: Option<&mut FatalFaultBatch>) {
         if let Some(faults) = faults {
@@ -19914,6 +19898,19 @@ impl LiveEnginePool {
     }
 
     #[inline(never)]
+    /// Plans the RC worker follow-up poll for `gpu_id` while `LIVE_ENGINES` is borrowed.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn plan_poll_for_gpu(
+        &mut self,
+        gpu_id: u32,
+        outcome: PfifoPollOutcome,
+    ) -> PollSchedule {
+        match self.by_gpu_mut(gpu_id) {
+            Some(eng) => eng.plan_poll_for_outcome(outcome),
+            None => PollSchedule::None,
+        }
+    }
+
     pub(crate) fn service_interrupts_for_gpu_outcome(
         &mut self,
         gpu_id: u32,

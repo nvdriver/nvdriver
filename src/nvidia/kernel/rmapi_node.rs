@@ -17276,6 +17276,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             true
         };
         if rearm_ok {
+            // SAFETY: Caller holds `nv_rs_rmapi_lock`, which serializes `LIVE_ENGINES` access;
+            // IRQ callbacks never borrow `LIVE_ENGINES`.
             let schedule = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
                 .plan_poll_for_gpu(gpu_id, poll_outcome);
             crate::rmapi_engine::apply_poll_schedule(gpu_id, schedule);
