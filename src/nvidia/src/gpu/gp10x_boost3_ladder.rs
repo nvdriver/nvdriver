@@ -544,18 +544,27 @@ fn visit_gpc_vf_points(
     status: &[u8],
     mut on_point: impl FnMut(VfPair) -> Result<(), NvStatus>,
 ) -> Result<(), NvStatus> {
-    let mut last_prog_freq: Option<(u8, u16)> = None;
+    let mut pending: Option<(u8, VfPair)> = None;
     visit_validated_vf_points(domains, programs, status, GPC_DOMAIN, |program, pt, _| {
-        // Within a single program, equal-frequency plateau rows (e.g. a saturated lower program
-        // repeating its `max_mhz` at rising voltages) are still validated above, but only the
-        // lowest-voltage row of the run is forwarded so redundant plateau rows cannot falsely
-        // inflate the running voltage envelope and discard later programs.
-        if last_prog_freq == Some((program, pt.frequency_mhz)) {
-            return Ok(());
+        // Within a single program, equal-frequency plateau rows are all validated above, and only
+        // the minimum-voltage row of each equal-frequency run is forwarded (handling both
+        // ascending and descending voltage plateaus).
+        if let Some((prev_prog, ref mut prev_pt)) = pending {
+            if prev_prog == program && prev_pt.frequency_mhz == pt.frequency_mhz {
+                prev_pt.voltage_uv = prev_pt.voltage_uv.min(pt.voltage_uv);
+                return Ok(());
+            }
+            let emit = *prev_pt;
+            pending = Some((program, pt));
+            return on_point(emit);
         }
-        last_prog_freq = Some((program, pt.frequency_mhz));
-        on_point(pt)
-    })
+        pending = Some((program, pt));
+        Ok(())
+    })?;
+    if let Some((_, emit)) = pending {
+        on_point(emit)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -628,9 +637,13 @@ impl Boost3Ladder {
     /// `required_rated.rail` and clocks do not exceed `required_rated.clocks`). Requiring the
     /// exact curve generation ensures a warm VF refresh that raises an above-rated row's voltage
     /// without changing the rated anchor still invalidates stale boost rungs until rebuilt.
+    /// True when this ladder was populated for the nonzero VF `curve_generation`.
+    pub const fn matches_generation(&self, curve_generation: u64) -> bool {
+        curve_generation != 0 && self.curve_generation == curve_generation
+    }
+
     pub fn is_fresh_for(&self, required_rated: OperatingPoint, curve_generation: u64) -> bool {
-        curve_generation != 0
-            && self.curve_generation == curve_generation
+        self.matches_generation(curve_generation)
             && self.rated_point().is_some_and(|lr| {
                 rail_supports(lr.rail, required_rated.rail)
                     && clocks_at_or_below(lr.clocks, required_rated.clocks)
@@ -1055,16 +1068,36 @@ impl Boost3Ladder {
             if stop_admitting {
                 return Ok(());
             }
+            let raw_gpc_khz = u32::from(pt.frequency_mhz).saturating_mul(1000);
+            let unclipped_mhz = pt.frequency_mhz.saturating_add(delta_mhz);
+            let clipped_to_ceiling = unclipped_mhz > max_gpc_mhz;
+            let eff_mhz = unclipped_mhz.min(max_gpc_mhz);
+            let rounded_gpc_mhz = gpc_scale.round_down(eff_mhz);
+            let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
+
             let Ok(vid_uv) = regulator.round_up_uv(pt.voltage_uv) else {
+                if raw_gpc_khz > rated_peak.clocks.gpc_khz
+                    && !clipped_to_ceiling
+                    && len - 1 > rated_idx
+                    && gpc_khz <= self.points[len - 1].clocks.gpc_khz
+                {
+                    len -= 1;
+                }
                 stop_admitting = true;
                 return Ok(());
             };
             boost_running_max_uv = boost_running_max_uv.max(vid_uv);
             if boost_running_max_uv > max_uv {
+                if raw_gpc_khz > rated_peak.clocks.gpc_khz
+                    && !clipped_to_ceiling
+                    && len - 1 > rated_idx
+                    && gpc_khz <= self.points[len - 1].clocks.gpc_khz
+                {
+                    len -= 1;
+                }
                 stop_admitting = true;
                 return Ok(());
             }
-            let raw_gpc_khz = u32::from(pt.frequency_mhz).saturating_mul(1000);
             if raw_gpc_khz <= rated_peak.clocks.gpc_khz
                 || boost_running_max_uv < rated_peak.rail.target_uv
             {
@@ -1072,19 +1105,26 @@ impl Boost3Ladder {
             }
             let target_uv = boost_running_max_uv.max(self.points[len - 1].rail.target_uv);
             if target_uv > max_uv {
+                if !clipped_to_ceiling
+                    && len - 1 > rated_idx
+                    && gpc_khz <= self.points[len - 1].clocks.gpc_khz
+                {
+                    len -= 1;
+                }
                 stop_admitting = true;
                 return Ok(());
             }
-            let eff_mhz = pt.frequency_mhz.saturating_add(delta_mhz).min(max_gpc_mhz);
-            let rounded_gpc_mhz = gpc_scale.round_down(eff_mhz);
-            let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
             if gpc_khz <= self.points[len - 1].clocks.gpc_khz {
                 // `rated_idx` is already proven covered at `rated_peak.rail.target_uv` by Pass 1;
                 // a strictly higher raw frequency that rounds down to `rated_peak` does not
-                // undervolt `rated_peak`. For emitted boost rungs (`len - 1 > rated_idx`), raise
-                // the stored rung's voltage to cover every raw row that collapsed onto this step
-                // (even when `len == MAX_LADDER_POINTS`).
-                if len - 1 > rated_idx && target_uv > self.points[len - 1].rail.target_uv {
+                // undervolt `rated_peak`. Similarly, faster rows clipped down to `max_gpc_mhz`
+                // must not inflate the already-stored ceiling rung's voltage. For unclipped
+                // boost rows that collide onto the same FLL step (`len - 1 > rated_idx`), raise
+                // the stored rung's voltage (even when `len == MAX_LADDER_POINTS`).
+                if !clipped_to_ceiling
+                    && len - 1 > rated_idx
+                    && target_uv > self.points[len - 1].rail.target_uv
+                {
                     self.points[len - 1].rail.target_uv = target_uv;
                 }
                 return Ok(());
@@ -1207,8 +1247,8 @@ pub fn select_rated_operating_point(
 ) -> OperatingPoint {
     match boost3 {
         Some((ladder, stored_rated, curve_generation)) => {
-            let fresh_ladder_rated = (curve_generation != 0
-                && ladder.curve_generation() == curve_generation)
+            let fresh_ladder_rated = ladder
+                .matches_generation(curve_generation)
                 .then(|| ladder.rated_point())
                 .flatten();
             match fresh_ladder_rated {
@@ -2611,6 +2651,87 @@ mod tests {
         let rung_3214 = ladder.get(idx_3214).unwrap();
         assert_eq!(rung_3214.clocks.gpc_khz, 3_214_000);
         assert_eq!(rung_3214.rail.target_uv, 893_750);
+
+        // Over-cap unclipped collapse (Astra regression): with `vrel_uv = 880_000` between row 40
+        // (3218 MHz -> 3214 MHz @ 875 mV) and row 41 (3235 MHz -> 3214 MHz @ 893.75 mV > 880 mV),
+        // the 3214 MHz rung MUST be popped rather than left selectable at 875 mV.
+        ladder
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &col_status,
+                &test_regulator(),
+                rated_3164,
+                0,
+                880_000,
+            )
+            .unwrap();
+        assert_eq!(ladder.get(ladder.len() - 1), Some(rated_3164));
+
+        // Descending-voltage equal-frequency plateau (Astra regression): rows 38 and 39 both
+        // report 3164 MHz at 900 mV then 840 mV (both >= LUT floors 830 mV and 840 mV). The
+        // plateau deduplicator must forward the minimum voltage (840 mV -> 843.75 mV) so the
+        // valid rated anchor is accepted rather than rejected on the higher leading row.
+        let mut desc_plateau = status.clone();
+        let off38 = 0x110 + 38 * 0xa0;
+        let off39 = 0x110 + 39 * 0xa0;
+        desc_plateau[off38 + 12..off38 + 14].copy_from_slice(&3164u16.to_le_bytes());
+        desc_plateau[off38 + 16..off38 + 20].copy_from_slice(&900_000u32.to_le_bytes());
+        desc_plateau[off39 + 12..off39 + 14].copy_from_slice(&3164u16.to_le_bytes());
+        desc_plateau[off39 + 16..off39 + 20].copy_from_slice(&840_000u32.to_le_bytes());
+        let n_desc = ladder
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &desc_plateau,
+                &test_regulator(),
+                rated_3164,
+                0,
+                950_000,
+            )
+            .unwrap();
+        assert!(n_desc > ladder.rated_idx() + 1);
+        assert_eq!(ladder.rated_point(), Some(rated_3164));
+
+        // Board-ceiling clipped rows must NOT inflate the ceiling rung's voltage (CodeRabbit
+        // regression): on Tesla P4 ceiling (3062 MHz) with +152 MHz delta and vrel = 950 mV,
+        // faster rows clipped to 3062 MHz must leave the ceiling rung at its lowest sufficient
+        // voltage (<= 850 mV) so `cap_index_for_voltage(850_000)` still reaches the ceiling rung.
+        let rated_p4 = {
+            let domains_p = ClockDomains::from_rom(&rom).unwrap();
+            let progs_p = ClockPrograms::from_rom(&rom).unwrap();
+            let pstates_p = ClockPstates::from_rom(&rom).unwrap();
+            let active_p = pstates_p.state_by_id(0).unwrap();
+            build_ladder_point(
+                &domains_p,
+                &progs_p,
+                &fll_group,
+                2607,
+                active_p.clocks[usize::from(XBAR_DOMAIN)],
+                active_p.clocks[usize::from(SYS_DOMAIN)],
+                843_750,
+                781_250,
+                false,
+            )
+            .unwrap()
+        };
+        ladder
+            .populate_from_curve_bounded(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                rated_p4,
+                152_000,
+                950_000,
+                3_062,
+            )
+            .unwrap();
+        let top_p4 = ladder.get(ladder.len() - 1).unwrap();
+        assert!(top_p4.clocks.gpc_khz <= 3_062_000);
+        assert!(top_p4.clocks.gpc_khz > rated_p4.clocks.gpc_khz);
+        assert!(top_p4.rail.target_uv <= 850_000);
+        assert_eq!(ladder.cap_index_for_voltage(850_000), ladder.len() - 1);
         // Capacity-boundary final-rung voltage collapse (Astra regression):
         // Fill all `MAX_LADDER_POINTS` (80) slots via a two-program curve (40 sub-rated rungs in
         // program 0 + 1 rated anchor + 39 distinct boost rungs in program 1), then follow slot 79
