@@ -97,6 +97,8 @@ const STATUS_PRESET: u8 = super::pmu_fbq::STATUS_PRESET;
 const URGENT: u8 = 0;
 /// Where the program puts the status of a command in the reply.
 const REPLY_STATUS: usize = 5;
+/// More messages than the 128 bytes of the queue hold.
+const MESSAGES_PER_PASS: u32 = 32;
 /// Unit and function of an event in its frame.
 const EVENT: core::ops::Range<usize> = 5..7;
 
@@ -362,11 +364,13 @@ impl<S: Io> Messages for Port<'_, '_, '_, S> {
         };
         let failed = pmu_irq::Error::Handler;
         let messages = init.queues[2];
-        while let Some(message) = self
-            .replies
-            .receive(&mut registers, messages, self.frame)
-            .map_err(failed)?
-        {
+        // A program that never stops sending must not keep the register lock. The service sets the
+        // interrupt again when messages are left.
+        for _ in 0..MESSAGES_PER_PASS {
+            let received = self.replies.receive(&mut registers, messages, self.frame);
+            let Some(message) = received.map_err(failed)? else {
+                break;
+            };
             match pmu_reply::classify(message).map_err(failed)? {
                 Message::Command { sequence, flags } => {
                     let memory = &mut init.command_memory;

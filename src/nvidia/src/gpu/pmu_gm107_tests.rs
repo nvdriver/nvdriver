@@ -381,6 +381,24 @@ fn a_halted_falcon_ends_the_session() {
 }
 
 #[test]
+fn a_program_that_never_stops_sending_does_not_keep_the_driver() {
+    let mut session = ready();
+    let mut player = Player::new(vec![]);
+    player.after.extend([
+        (0x10a008, 0x40),
+        (0x10a018, 0x3871),
+        (0x10a01c, 0x1_0072),
+        (0x10a4c8, 0x57c4),
+        (0x10a4cc, 0x57bc),
+        // Each message is an event of unit 1 with 8 bytes, and the next one is there at once.
+        (0x10a1c4, 0x801),
+    ]);
+    assert_eq!(session.service(&mut player), Ok(()));
+    assert_eq!(session.0.other_events, MESSAGES_PER_PASS);
+    assert_eq!(player.extra.last(), Some(&Access(true, 0x10a000, 0x40)));
+}
+
+#[test]
 fn no_command_goes_out_before_the_first_message() {
     let mut player = Player::new(vec![]);
     let status = new().execute(&mut player, 1, &mut [0; 0x14]);

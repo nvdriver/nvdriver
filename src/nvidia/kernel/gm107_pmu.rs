@@ -12,7 +12,6 @@
 use crate::{
     devinit_bringup::HeapBuf,
     firmware_pack::{self, LoadedPack},
-    ga10x_gsp::Heap,
     gp104_pmu_i2c::{pramin_zero_range, Bus},
     gpu::{GpuLease, LockedGpuRegisters},
     kernel_vec::{AutoKernelVec, KernelVec},
@@ -32,7 +31,7 @@ use nv_rs_core::{
         pmu_level,
         pmu_ls_start::{
             self,
-            unsigned::{InstanceMemory, Program, FLUSH_PAGE},
+            unsigned::{self, InstanceMemory, Program, FLUSH_PAGE},
             Inputs,
         },
         pmu_space_gm107::{Mapping, START},
@@ -89,13 +88,20 @@ fn note(pci: *mut c_void, code: u32, value: u32) {
     unsafe { nv_rs_bringup_note(pci, code, value) };
 }
 
-/// The program while it runs. [`stop`](Self::stop) has to end it.
-pub(crate) struct Session {
-    program: Program,
+/// The state of [`Session`]. It is in the heap and gets its values there, because it is too big for
+/// the stack and for a copy without `memcpy`.
+struct State {
     /// Whether the Falcon may still run the program without an error.
     running: bool,
+    program: Option<Program>,
     session: pmu_gm107::Session,
-    buffers: Heap<pmu_gm107::Buffers>,
+    buffers: pmu_gm107::Buffers,
+}
+
+/// The program while it runs. [`stop`](Self::stop) has to end it.
+pub(crate) struct Session {
+    /// One [`State`], which needs no drop.
+    storage: HeapBuf,
 }
 
 /// The record and the image of the program, unpacked.
@@ -151,8 +157,30 @@ fn reserve(pci: *mut c_void, probed: Option<u64>, vram_bytes: u64) -> Option<Lay
 }
 
 impl Session {
-    /// Starts the program and waits for its first message. A start that fails leaves the PMU
-    /// stopped and is no reason to end the runtime, which works without the program.
+    #[inline(never)]
+    fn empty() -> Option<Self> {
+        let mut storage = HeapBuf::alloc(mem::size_of::<State>())?;
+        let state = storage.as_mut_slice().as_mut_ptr().cast::<State>();
+        // SAFETY: the buffer has the size of a `State` and the alignment of any type, and nothing else
+        // refers to it. It is zeroed, which is valid for `buffers` (see `Buffers`), and every other
+        // field gets its value here.
+        unsafe {
+            (&raw mut (*state).running).write(false);
+            (&raw mut (*state).program).write(None);
+            (&raw mut (*state).session).write(pmu_gm107::Session::default());
+        }
+        Some(Self { storage })
+    }
+
+    fn state(&mut self) -> &mut State {
+        // SAFETY: `empty` made the one `State` in the storage, and this borrow of `self` is the only
+        // way to it.
+        unsafe { &mut *self.storage.as_mut_slice().as_mut_ptr().cast::<State>() }
+    }
+
+    /// Starts the program and waits for its first message. After a start that fails, the PMU is reset
+    /// ([`Step::Stop`] in the log if that fails too). That is no reason to end the runtime, which works
+    /// without the program.
     #[inline(never)]
     pub(crate) fn start(
         lease: &GpuLease,
@@ -174,6 +202,7 @@ impl Session {
         }
     }
 
+    #[inline(never)]
     fn try_start(
         lease: &GpuLease,
         firmware: &Result<LoadedPack, firmware_pack::Error>,
@@ -186,32 +215,40 @@ impl Session {
             .ok_or((Step::Firmware, NvStatus::INVALID_ARGUMENT))?;
         let layout = reserve(lease.pci_token(), probed_vram, vram_bytes)
             .ok_or((Step::Memory, NvStatus::NOT_SUPPORTED))?;
-        // SAFETY: zeros are valid `Buffers`, as their documentation says.
-        let buffers = unsafe { Heap::zeroed() }.ok_or((Step::Memory, FAILED))?;
+        let mut session = Session::empty().ok_or((Step::Memory, FAILED))?;
         let locked = || {
             // SAFETY: the runtime worker may sleep and holds no register lock.
             unsafe { lease.lock_register_io() }.map_err(|_| FAILED)
         };
 
         let mut guard = locked().map_err(|status| (Step::Write, status))?;
+        // The start writes the address of the flush page again. This driver keeps the one in use.
+        let flush_page = read32_checked_gpu_lost(&mut guard, FLUSH_PAGE)
+            .map_err(|status| (Step::Load, status))?;
+        let state = session.state();
+        state.program = Program::new(
+            firmware.record.as_slice(),
+            START,
+            pmu_gm107::IMAGE_BYTES,
+            InstanceMemory::Framebuffer,
+            u64::from(flush_page) << 8,
+        );
+        let unusable = (Step::Load, NvStatus::NOT_SUPPORTED);
+        let program = state.program.as_ref().ok_or(unusable)?;
+        // A program that an earlier stop could not end may still use the memory.
+        match unsigned::reset(&mut PmuIo::new(&mut guard, None), program) {
+            Ok(NvStatus::OK) => {}
+            Ok(status) | Err(status) => return Err((Step::Load, status)),
+        }
         let surface = write_memory(&mut guard, &layout, firmware.image.as_slice())
             .map_err(|status| (Step::Write, status))?;
-        let program = program(&mut guard, firmware.record.as_slice())
-            .map_err(|status| (Step::Load, status))?;
         drop(firmware);
-        let mut session = Self {
-            program,
-            running: false,
-            session: pmu_gm107::Session::default(),
-            buffers,
-        };
-
-        let loaded = load(&mut guard, &layout, surface, &session.program);
+        let loaded = load(&mut guard, &layout, surface, program);
         drop(guard);
         let failed = match loaded {
             Ok(NvStatus::OK) => match session.wait_ready(&locked) {
                 Ok(()) => {
-                    session.running = true;
+                    session.state().running = true;
                     return Ok(session);
                 }
                 Err(status) => (Step::FirstMessage, status),
@@ -229,7 +266,7 @@ impl Session {
         for _ in 0..FIRST_MESSAGE_SLEEPS {
             let mut guard = locked()?;
             self.service(&mut guard)?;
-            if self.session.is_ready() {
+            if self.state().session.is_ready() {
                 return Ok(());
             }
             drop(guard);
@@ -240,15 +277,16 @@ impl Session {
     }
 
     fn service(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), NvStatus> {
+        let state = self.state();
         let io = &mut PmuIo::new(guard, None);
-        self.session.service(io, self.buffers.get())
+        state.session.service(io, &mut state.buffers)
     }
 
     /// Takes the messages that the program sent since the last call, so that its queue never
     /// fills. After an error the program is left alone until [`stop`](Self::stop).
     #[inline(never)]
     pub(crate) fn tick(&mut self, lease: &GpuLease) {
-        if !self.running {
+        if !self.state().running {
             return;
         }
         // SAFETY: the runtime worker may sleep and holds no register lock.
@@ -256,7 +294,7 @@ impl Session {
             return;
         };
         if let Err(status) = self.service(&mut guard) {
-            self.running = false;
+            self.state().running = false;
             note(lease.pci_token(), NOTE_STAGE, Step::Service as u32);
             note(lease.pci_token(), NOTE_STATUS, status.0);
         }
@@ -266,18 +304,20 @@ impl Session {
     #[inline(never)]
     pub(crate) fn stop(mut self, lease: &GpuLease) {
         let pci = lease.pci_token();
+        let state = self.state();
         // SAFETY: the runtime worker may sleep and holds no register lock.
         let stopped = unsafe { lease.lock_register_io() }
             .map_err(|_| FAILED)
             .and_then(|mut guard| {
                 let io = &mut PmuIo::new(&mut guard, None);
-                self.session
-                    .stop(io, self.buffers.get(), &self.program)
+                let program = state.program.as_ref().ok_or(FAILED)?;
+                state.session.stop(io, &mut state.buffers, program)
             });
         let (stage, status) = match stopped {
             Ok(Stopped::Detached) => (DETACHED, NvStatus::OK),
             Ok(Stopped::Reset(status)) => (WAS_RESET, status),
-            // The next start stops the engine before it uses the memory again.
+            // The Falcon may still run. Its tables reach only its own part of the memory, which nothing
+            // else uses, and the next start resets the engine before it writes there.
             Err(status) => (Step::Stop as u32, status),
         };
         note(pci, NOTE_STAGE, stage);
@@ -343,19 +383,6 @@ fn put_entries(page: &mut [u8], mapping: Mapping) -> Result<(), NvStatus> {
         idx::put_u64(slot, 0, entry);
     }
     Ok(())
-}
-
-fn program(guard: &mut LockedGpuRegisters, record: &[u8]) -> Result<Program, NvStatus> {
-    // The start writes the address of the flush page again. This driver keeps the one in use.
-    let flush_page = read32_checked_gpu_lost(guard, FLUSH_PAGE)?;
-    Program::new(
-        record,
-        START,
-        pmu_gm107::IMAGE_BYTES,
-        InstanceMemory::Framebuffer,
-        u64::from(flush_page) << 8,
-    )
-    .ok_or(NvStatus::NOT_SUPPORTED)
 }
 
 #[inline(never)]

@@ -597,7 +597,9 @@ Existing entries keep their original numbers.
 - **nvdriver:** the program starts only with the module parameter `gm107_pmu=1`. All of its memory is in the 4 MiB at the top
   of the video memory, above what the driver gives out, and the second buffer is not there. The driver sends the detach
   command and nothing else. The table entries stay, because nothing uses the tables again. A start or a detach that fails
-  ends with a reset of the PMU (the enable bit in `0x200`), and the runtime goes on without the program. The driver does not
+  ends with a reset of the PMU (the enable bit in `0x200`), and the runtime goes on without the program. If the reset
+  fails too, the log says so and the Falcon may still run; it can only reach these 4 MiB, which nothing else uses, and
+  the next start resets it first. The driver does not
   set the fan: the start ends the program of the VBIOS that controls it, and the fan keeps its last speed.
 - **Why:** this is the base for the memory clock change of a GM107, whose script runs on the PMU. Work for the program comes
   in later changes.
