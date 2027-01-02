@@ -189,6 +189,30 @@ fn values_far_outside_give_no_setting_and_no_panic() {
 }
 
 #[test]
+fn a_scale_or_a_p_that_its_register_cannot_hold_gives_no_setting() {
+    let detector = Detector::new(900_000, 9_000).unwrap();
+    let setting = |change: fn(&mut Vec<u8>)| {
+        let mut r = rom(GM204);
+        change(&mut r);
+        let pll = pll(&r, GM204).unwrap();
+        pll.setting(1_000_000, 990_000, &detector, Range::High)
+    };
+    fn scale(r: &mut [u8], scale: i32) {
+        r[NOISE + 12..NOISE + 16].fill(0);
+        r[NOISE + 16..NOISE + 20].copy_from_slice(&(scale * 10_000).to_le_bytes());
+    }
+    assert_eq!(setting(|r| scale(r, 127)).unwrap().scale, 127);
+    assert_eq!(setting(|r| scale(r, 128)), None);
+
+    fn p_only(r: &mut [u8], p: u8) {
+        put(r, RECORD + 16, &[50_000, 65_000, 40, 110]);
+        r[RECORD + 16 + 8..][..6].copy_from_slice(&[1, 1, 8, 255, p, p]);
+    }
+    assert_eq!(setting(|r| p_only(r, 63)).unwrap().p, 63);
+    assert_eq!(setting(|r| p_only(r, 64)), None);
+}
+
+#[test]
 fn an_image_without_the_tables_is_refused() {
     let refusal = |change: fn(&mut Vec<u8>)| {
         let mut r = rom(GM204);
@@ -205,6 +229,9 @@ fn an_image_without_the_tables_is_refused() {
     assert_eq!(refusal(|r| put(r, ENTRY + 12, &[1900])), Refusal::Entry);
     assert_eq!(refusal(|r| put(r, RECORD + 16, &[0])), Refusal::Entry);
     assert_eq!(refusal(|r| r[RECORD + 12..][..2].fill(0)), Refusal::Entry);
+    assert_eq!(refusal(|r| r[RECORD + 16 + 9] = 9), Refusal::Entry);
+    assert_eq!(refusal(|r| r[RECORD + 11] = 7), Refusal::Entry);
+    assert_eq!(refusal(|r| put(r, RECORD + 2, &[1399])), Refusal::Entry);
     assert_eq!(refusal(|r| r[NOISE + 4] = 0), Refusal::NoiseAwareOff);
     assert_eq!(
         refusal(|r| r[NOISE] = 0x30),

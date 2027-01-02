@@ -24,6 +24,10 @@ const DEFAULT_SCALE: (i64, i64) = (-946, 1_250_000);
 const ONE: i64 = 8192;
 const SDM_STEP: i64 = 256;
 const SDM_MAX: i64 = ONE / 2;
+/// The scale has seven bits in `0x137010`.
+const SCALE_MAX: i64 = 0x7f;
+/// P has six bits in `0x137004`.
+const P_MAX: i64 = 0x3f;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -156,7 +160,11 @@ impl GpcPll {
         if highest? != limits[0].reference
             || switch_khz[0] > switch_khz[1]
             || limits.iter().any(|limits| {
-                *limits.vco.start() == 0 || limits.p.is_empty() || *limits.p.end() == 0
+                *limits.vco.start() == 0
+                    || *limits.p.end() == 0
+                    || [&limits.vco, &limits.input, &limits.m, &limits.n, &limits.p]
+                        .into_iter()
+                        .any(|range| range.is_empty())
             })
         {
             return Err(Refusal::Entry);
@@ -189,7 +197,10 @@ impl GpcPll {
             _ => in_use,
         };
         let (slope, offset) = self.scale;
-        let scale = ((slope * i64::from(uv / 1000) + offset) / 10_000).clamp(0, 255);
+        let scale = ((slope * i64::from(uv / 1000) + offset) / 10_000).max(0);
+        if scale > SCALE_MAX {
+            return None;
+        }
         let limits = &self.limits[range as usize];
         let part = scale * detector.steps(uv) * 128;
         let (m, n, p, sdm) = match self.search {
@@ -197,11 +208,12 @@ impl GpcPll {
             Search::Gm20x => gm20x_search(khz, part, limits),
         }?;
         let vco = vco_khz(limits, m, n, sdm + part);
+        // Stock divergence SD-5686: stock's search gives a value also if its register field is too small for it.
         Some(Setting {
             range,
             m: u8::try_from(m).ok()?,
             n: u8::try_from(n).ok().filter(|&n| n != 0)?,
-            p: u8::try_from(p).ok()?,
+            p: u8::try_from(p).ok().filter(|_| p <= P_MAX)?,
             sdm: i16::try_from(sdm).ok()?,
             scale: scale as u8,
             khz: u32::try_from(vco / p).ok()?,
