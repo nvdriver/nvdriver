@@ -27,6 +27,7 @@ use super::{
         slave_frequency, FllClocks, LogicRail, OperatingPoint, GPC2CLK, GPC_DOMAIN, SYS2CLK,
         SYS_DOMAIN, XBAR2CLK, XBAR_DOMAIN,
     },
+    gp107_voltage::ThermalVid,
     gp10x_boost3_governor::{
         FailClosedOutcome, MAX_BOOST3_GPC2_MHZ, MAX_BOOST3_VOLTAGE_UV, MAX_FACTORY_DELTA_KHZ,
         MAX_LADDER_POINTS, MIN_SUBRATED_GPC2_MHZ,
@@ -184,8 +185,7 @@ impl TrackedOperatingPoint {
     }
 
     pub const fn confirmed_rail_supports(&self, required: LogicRail) -> bool {
-        self.lower_bound.rail.target_uv >= required.target_uv
-            && self.lower_bound.rail.minimum_uv >= required.minimum_uv
+        rail_supports(self.lower_bound.rail, required)
     }
 
     pub const fn confirmed_clocks_at_or_above(&self, required: FllClocks) -> bool {
@@ -543,12 +543,14 @@ impl Boost3Ladder {
 
     /// Populate this ladder from the VBIOS clock/program tables and PMU-evaluated VF `status`,
     /// bounded by the default GP102 Boost 3.0 GPC2CLK ceiling (`MAX_BOOST3_GPC2_MHZ`).
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub fn populate_from_curve(
         &mut self,
         rom: &[u8],
         fll: &[u8],
         status: &[u8],
+        regulator: &ThermalVid,
         rated_peak: OperatingPoint,
         factory_delta_khz: i32,
         vrel_uv: u32,
@@ -557,6 +559,7 @@ impl Boost3Ladder {
             rom,
             fll,
             status,
+            regulator,
             rated_peak,
             factory_delta_khz,
             vrel_uv,
@@ -566,7 +569,8 @@ impl Boost3Ladder {
 
     /// Populate this ladder from the VBIOS clock/program tables and PMU-evaluated VF `status`,
     /// enforcing an explicit board-specific GPC2CLK ceiling (`max_boost_gpc2_mhz`, e.g.
-    /// `MAX_BOOST3_GPC2_MHZ` on GP102 or `GP104_TESLA_P4_MAX_BOOST3_GPC2_MHZ` on Tesla P4).
+    /// `MAX_BOOST3_GPC2_MHZ` on GP102 or `GP104_TESLA_P4_MAX_BOOST3_GPC2_MHZ` on Tesla P4) and
+    /// quantizing/validating every published rail voltage against the board's `ThermalVid` PWM grid.
     ///
     /// On any error the ladder is left empty (`len == 0, rated_idx == 0`).
     #[allow(clippy::too_many_arguments)]
@@ -576,6 +580,7 @@ impl Boost3Ladder {
         rom: &[u8],
         fll: &[u8],
         status: &[u8],
+        regulator: &ThermalVid,
         rated_peak: OperatingPoint,
         factory_delta_khz: i32,
         vrel_uv: u32,
@@ -592,6 +597,8 @@ impl Boost3Ladder {
         {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        regulator.expected_duty(rated_peak.rail.target_uv)?;
+        regulator.expected_duty(rated_peak.rail.minimum_uv)?;
 
         let pstates = ClockPstates::from_rom(rom)?;
         let active = pstates.state_by_id(0).ok_or(NvStatus::NOT_SUPPORTED)?;
@@ -670,23 +677,30 @@ impl Boost3Ladder {
                 let raw_gpc_khz = u32::from(pt.frequency_mhz).saturating_mul(1000);
                 let rounded_gpc_mhz = gpc_scale.round_down(pt.frequency_mhz);
                 let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
-                if raw_gpc_khz <= rated_peak.clocks.gpc_khz || gpc_khz <= rated_peak.clocks.gpc_khz
-                {
-                    sub_running_max_uv = sub_running_max_uv.max(pt.voltage_uv);
+                let pt_vid_uv = regulator.round_up_uv(pt.voltage_uv);
+                if raw_gpc_khz <= rated_peak.clocks.gpc_khz {
+                    let vid_uv = pt_vid_uv?;
+                    sub_running_max_uv = sub_running_max_uv.max(vid_uv);
                     if sub_running_max_uv > rated_peak.rail.target_uv {
                         return Err(NvStatus::INVALID_ARGUMENT);
                     }
-                } else if pt.voltage_uv > rated_peak.rail.target_uv {
-                    // Stop admitting further sub-rated points, but keep scanning the full VF
-                    // curve so a later frequency regression cannot bypass rated-anchor validation.
-                    saw_above_rated_over_volt = true;
-                }
-                if !saw_above_rated_over_volt
-                    && sub_running_max_uv <= rated_peak.rail.target_uv
-                    && pt.voltage_uv <= rated_peak.rail.target_uv
-                    && gpc_khz >= rated_peak.clocks.gpc_khz
-                {
-                    rated_covered = true;
+                    if gpc_khz >= rated_peak.clocks.gpc_khz {
+                        rated_covered = true;
+                    }
+                } else {
+                    match pt_vid_uv {
+                        Ok(vid_uv) if vid_uv <= rated_peak.rail.target_uv => {
+                            if !saw_above_rated_over_volt && gpc_khz >= rated_peak.clocks.gpc_khz {
+                                rated_covered = true;
+                            }
+                        }
+                        _ => {
+                            // Strictly above-rated frequency requiring more voltage than rated
+                            // (or above regulator ceiling): stop admitting further sub-rated
+                            // points while continuing to validate remaining VF rows.
+                            saw_above_rated_over_volt = true;
+                        }
+                    }
                 }
                 if saw_above_rated_over_volt || len >= sub_rated_cap {
                     return Ok(true);
@@ -732,12 +746,12 @@ impl Boost3Ladder {
 
         // Pass 2: Boost 3.0 points above `rated_peak`, applying the VBIOS Factory OC delta
         // (`BIT 'P' +0x98`, e.g. +152 MHz GPC2 on factory-OC GP102 boards) as a rightward
-        // frequency shift of the PMU-evaluated base VF curve at each row's evaluated voltage
+        // frequency shift of the PMU-evaluated base VF curve at each row's VID-quantized voltage
         // (`SD-5588`), bounded by `min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`.
         // Require the unshifted base VF row to sit strictly above `rated_peak.clocks.gpc_khz` so a
         // sub-rated base row can never be promoted above `rated_peak` at `rated_peak`'s voltage,
-        // and stop immediately once `boost_running_max_uv` exceeds `max_uv` so a subsequent
-        // dipped voltage row can never be admitted as an undervolt.
+        // and stop immediately once the quantized running voltage exceeds `max_uv` (or the
+        // regulator ceiling) so a subsequent dipped voltage row can never be admitted.
         let mut boost_running_max_uv = min_uv;
         visit_gpc_vf_points(
             &domains,
@@ -749,7 +763,10 @@ impl Boost3Ladder {
                 if len >= MAX_LADDER_POINTS {
                     return Ok(false);
                 }
-                boost_running_max_uv = boost_running_max_uv.max(pt.voltage_uv);
+                let Ok(vid_uv) = regulator.round_up_uv(pt.voltage_uv) else {
+                    return Ok(false);
+                };
+                boost_running_max_uv = boost_running_max_uv.max(vid_uv);
                 if boost_running_max_uv > max_uv {
                     return Ok(false);
                 }
@@ -864,8 +881,14 @@ mod tests {
         }
     }
 
+    fn test_regulator() -> ThermalVid {
+        super::super::gp107_voltage::test_rom::synthetic_thermal_vid(
+            128, 450_000, 1_250_000, 450_000, 800_000,
+        )
+    }
+
     fn test_vid_grid_ok(uv: u32) -> bool {
-        (450_000..=1_250_000).contains(&uv) && (uv - 450_000) % 6_250 == 0
+        test_regulator().expected_duty(uv).is_ok()
     }
 
     fn make_synthetic_ladder_fixture(
@@ -1021,7 +1044,15 @@ mod tests {
         let mut ladder = Boost3Ladder::empty();
         // Ask with huge vrel_uv (1.2 V) -> must still clamp strictly at MAX_BOOST3_VOLTAGE_UV.
         let n = ladder
-            .populate_from_curve(&rom, &fll_group, &status, rated, 152_000, 1_200_000)
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                rated,
+                152_000,
+                1_200_000,
+            )
             .unwrap();
         let rated_idx = ladder.rated_idx();
         assert!(rated_idx > 0);
@@ -1040,8 +1071,19 @@ mod tests {
         assert!(top.clocks.xbar_khz <= 3_695_000);
         assert!(top.clocks.sys_khz <= 3_417_000);
         assert!(floor.clocks.gpc_khz >= 1_594_000);
+        let reg = test_regulator();
         for i in 0..n {
             let pt = ladder.get(i).unwrap();
+            assert!(
+                reg.expected_duty(pt.rail.target_uv).is_ok(),
+                "entry {i}: target_uv {} not on board VID grid",
+                pt.rail.target_uv
+            );
+            assert!(
+                reg.expected_duty(pt.rail.minimum_uv).is_ok(),
+                "entry {i}: minimum_uv {} not on board VID grid",
+                pt.rail.minimum_uv
+            );
             assert!(
                 pt.clocks.xbar_khz <= pt.clocks.gpc_khz,
                 "entry {i}: xbar {} > gpc {}",
@@ -1092,6 +1134,7 @@ mod tests {
                 &rom,
                 &fll_group,
                 &status,
+                &test_regulator(),
                 rated,
                 152_000,
                 MAX_BOOST3_VOLTAGE_UV,
@@ -1114,7 +1157,15 @@ mod tests {
         let bump_off = 0x110 + 43 * 0xa0;
         dip_status[bump_off + 16..bump_off + 20].copy_from_slice(&920_000u32.to_le_bytes());
         let n2 = ladder
-            .populate_from_curve(&rom, &fll_group, &dip_status, rated, 152_000, 1_068_750)
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &dip_status,
+                &test_regulator(),
+                rated,
+                152_000,
+                1_068_750,
+            )
             .unwrap();
         let mut saw_dipped_row = false;
         for i in 1..n2 {
@@ -1135,7 +1186,15 @@ mod tests {
         let spike_off = 0x110 + 42 * 0xa0;
         spike_status[spike_off + 16..spike_off + 20].copy_from_slice(&1_150_000u32.to_le_bytes());
         let n_spike = ladder
-            .populate_from_curve(&rom, &fll_group, &spike_status, rated, 152_000, 950_000)
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &spike_status,
+                &test_regulator(),
+                rated,
+                152_000,
+                950_000,
+            )
             .unwrap();
         let top_spike = ladder.get(n_spike - 1).unwrap();
         assert!(top_spike.clocks.gpc_khz < 3_538_000);
@@ -1153,6 +1212,7 @@ mod tests {
                 &rom,
                 &fll_group,
                 &sub_spike_status,
+                &test_regulator(),
                 rated,
                 152_000,
                 950_000
@@ -1166,14 +1226,30 @@ mod tests {
         // (a) Sub-rated regression with both voltages below rated (row 30 2498 MHz @ 750 mV ->
         //     row 31 regressed to 2400 MHz @ 760 mV).
         let _ = ladder
-            .populate_from_curve(&rom, &fll_group, &status, rated, 152_000, 950_000)
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                rated,
+                152_000,
+                950_000,
+            )
             .unwrap();
         assert!(!ladder.is_empty());
         let mut sub_reg = status.clone();
         let r31 = 0x110 + 31 * 0xa0;
         sub_reg[r31 + 12..r31 + 14].copy_from_slice(&2400u16.to_le_bytes());
         assert_eq!(
-            ladder.populate_from_curve(&rom, &fll_group, &sub_reg, rated, 152_000, 950_000),
+            ladder.populate_from_curve(
+                &rom,
+                &fll_group,
+                &sub_reg,
+                &test_regulator(),
+                rated,
+                152_000,
+                950_000
+            ),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert!(ladder.is_empty());
@@ -1182,7 +1258,15 @@ mod tests {
         //     regressed to 3300 MHz), both within voltage cap (880 mV) and over voltage cap (1150 mV).
         for reg_uv in [880_000u32, 1_150_000u32] {
             let _ = ladder
-                .populate_from_curve(&rom, &fll_group, &status, rated, 0, 950_000)
+                .populate_from_curve(
+                    &rom,
+                    &fll_group,
+                    &status,
+                    &test_regulator(),
+                    rated,
+                    0,
+                    950_000,
+                )
                 .unwrap();
             assert!(!ladder.is_empty());
             let mut boost_reg = status.clone();
@@ -1190,7 +1274,15 @@ mod tests {
             boost_reg[r43 + 12..r43 + 14].copy_from_slice(&3300u16.to_le_bytes());
             boost_reg[r43 + 16..r43 + 20].copy_from_slice(&reg_uv.to_le_bytes());
             assert_eq!(
-                ladder.populate_from_curve(&rom, &fll_group, &boost_reg, rated, 0, 950_000),
+                ladder.populate_from_curve(
+                    &rom,
+                    &fll_group,
+                    &boost_reg,
+                    &test_regulator(),
+                    rated,
+                    0,
+                    950_000
+                ),
                 Err(NvStatus::INVALID_ARGUMENT)
             );
             assert!(ladder.is_empty());
@@ -1199,7 +1291,15 @@ mod tests {
         // (c) Frequency regression AFTER an above-rated voltage excursion (row 44 3534 MHz @
         //     900 mV -> row 45 regressed to 2500 MHz @ 950 mV).
         let _ = ladder
-            .populate_from_curve(&rom, &fll_group, &status, rated, 152_000, 950_000)
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                rated,
+                152_000,
+                950_000,
+            )
             .unwrap();
         assert!(!ladder.is_empty());
         let mut late_reg = status.clone();
@@ -1207,7 +1307,15 @@ mod tests {
         late_reg[r45 + 12..r45 + 14].copy_from_slice(&2500u16.to_le_bytes());
         late_reg[r45 + 16..r45 + 20].copy_from_slice(&950_000u32.to_le_bytes());
         assert_eq!(
-            ladder.populate_from_curve(&rom, &fll_group, &late_reg, rated, 152_000, 950_000),
+            ladder.populate_from_curve(
+                &rom,
+                &fll_group,
+                &late_reg,
+                &test_regulator(),
+                rated,
+                152_000,
+                950_000
+            ),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert!(ladder.is_empty());
@@ -1220,7 +1328,15 @@ mod tests {
                 .copy_from_slice(&3900u16.to_le_bytes());
         }
         let n_skip = ladder
-            .populate_from_curve(&rom, &fll_group, &over_prog_max, rated, 0, 1_068_750)
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &over_prog_max,
+                &test_regulator(),
+                rated,
+                0,
+                1_068_750,
+            )
             .unwrap();
         assert!(ladder.get(n_skip - 1).unwrap().clocks.gpc_khz <= 3_822_000);
 
@@ -1237,13 +1353,29 @@ mod tests {
             },
         ] {
             let _ = ladder
-                .populate_from_curve(&rom, &fll_group, &status, rated, 152_000, 950_000)
+                .populate_from_curve(
+                    &rom,
+                    &fll_group,
+                    &status,
+                    &test_regulator(),
+                    rated,
+                    152_000,
+                    950_000,
+                )
                 .unwrap();
             assert!(!ladder.is_empty());
             let mut bad_vf = status.clone();
             mutate(&mut bad_vf);
             assert_eq!(
-                ladder.populate_from_curve(&rom, &fll_group, &bad_vf, rated, 152_000, 950_000),
+                ladder.populate_from_curve(
+                    &rom,
+                    &fll_group,
+                    &bad_vf,
+                    &test_regulator(),
+                    rated,
+                    152_000,
+                    950_000
+                ),
                 Err(NvStatus::INVALID_ARGUMENT)
             );
             assert!(ladder.is_empty());
@@ -1252,7 +1384,15 @@ mod tests {
         // Rated anchor with an off-grid FLL clock (2005 MHz is not on the 405/16 MHz FLL grid:
         // 79 -> 1999 MHz, 80 -> 2025 MHz) fails closed and empties any previously populated ladder.
         let _ = ladder
-            .populate_from_curve(&rom, &fll_group, &status, rated, 152_000, 950_000)
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                rated,
+                152_000,
+                950_000,
+            )
             .unwrap();
         assert!(!ladder.is_empty());
         let mut narrow_xbar_rom = rom.clone();
@@ -1267,6 +1407,7 @@ mod tests {
                 &narrow_xbar_rom,
                 &fll_group,
                 &status,
+                &test_regulator(),
                 off_grid_rated,
                 152_000,
                 950_000,
@@ -1284,6 +1425,7 @@ mod tests {
                 &high_ratio_rom,
                 &fll_group,
                 &status,
+                &test_regulator(),
                 rated,
                 152_000,
                 950_000,
@@ -1316,6 +1458,7 @@ mod tests {
                 &rom,
                 &fll_group,
                 &sub_promo_status,
+                &test_regulator(),
                 rated_3164,
                 152_000,
                 950_000,
@@ -1339,8 +1482,72 @@ mod tests {
                 &rom,
                 &fll_group,
                 &uncovered_status,
+                &test_regulator(),
                 rated_3164,
                 152_000,
+                950_000,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
+
+        // Distinct raw frequencies collapsing onto the same rated FLL step: row 39 = 3164 MHz @
+        // 840 mV covers `rated_3164`, and row 40 = 3170 MHz @ 850 mV has raw frequency > 3164 MHz
+        // (even though `round_down(3170) == 3164`). Must NOT false-reject this valid VF curve.
+        let mut collapse_status = status.clone();
+        let r40 = 0x110 + 40 * 0xa0;
+        collapse_status[r40 + 12..r40 + 14].copy_from_slice(&3170u16.to_le_bytes());
+        let n_collapse = ladder
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &collapse_status,
+                &test_regulator(),
+                rated_3164,
+                152_000,
+                950_000,
+            )
+            .unwrap();
+        assert!(n_collapse > ladder.rated_idx());
+        assert_eq!(ladder.rated_point(), Some(rated_3164));
+
+        // Off-grid `rated_peak` target or minimum voltage fails closed and clears the ladder.
+        let mut off_grid_target = rated_3164;
+        off_grid_target.rail.target_uv = 844_000;
+        assert_eq!(
+            ladder.populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                off_grid_target,
+                0,
+                950_000,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
+        let _ = ladder
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                rated_3164,
+                0,
+                950_000,
+            )
+            .unwrap();
+        let mut off_grid_min = rated_3164;
+        off_grid_min.rail.minimum_uv = 781_251;
+        assert_eq!(
+            ladder.populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                off_grid_min,
+                0,
                 950_000,
             ),
             Err(NvStatus::INVALID_ARGUMENT)
@@ -1356,7 +1563,15 @@ mod tests {
         floor_status[off11 + 12..off11 + 14].copy_from_slice(&1139u16.to_le_bytes());
         floor_status[off11 + 16..off11 + 20].copy_from_slice(&781_250u32.to_le_bytes());
         let n3 = ladder
-            .populate_from_curve(&rom, &fll_group, &floor_status, rated, 152_000, 1_068_750)
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &floor_status,
+                &test_regulator(),
+                rated,
+                152_000,
+                1_068_750,
+            )
             .unwrap();
         assert!(n3 > 0);
         for i in 0..n3 {
@@ -1380,6 +1595,7 @@ mod tests {
                 &rom,
                 &fll_group,
                 &status,
+                &test_regulator(),
                 above_ceiling,
                 0,
                 MAX_BOOST3_VOLTAGE_UV,
@@ -1395,6 +1611,7 @@ mod tests {
                 &rom,
                 &fll_group,
                 &status,
+                &test_regulator(),
                 rated,
                 0,
                 MAX_BOOST3_VOLTAGE_UV,
@@ -1408,14 +1625,30 @@ mod tests {
         let mut bad_xbar = rated;
         bad_xbar.clocks.xbar_khz = u32::MAX;
         assert_eq!(
-            ladder.populate_from_curve(&rom, &fll_group, &status, bad_xbar, 0, 1_068_750),
+            ladder.populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                bad_xbar,
+                0,
+                1_068_750
+            ),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert!(ladder.is_empty());
         let mut bad_sys = rated;
         bad_sys.clocks.sys_khz = 3_500_000; // > P0 SYS max 3417 MHz
         assert_eq!(
-            ladder.populate_from_curve(&rom, &fll_group, &status, bad_sys, 0, 1_068_750),
+            ladder.populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                bad_sys,
+                0,
+                1_068_750
+            ),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert!(ladder.is_empty());
@@ -1423,23 +1656,55 @@ mod tests {
         // Rated anchor with GPC below P0 min (278 MHz) or above effective P0 max (3822 + 0 MHz)
         // fails closed and empties any previously populated ladder.
         let _ = ladder
-            .populate_from_curve(&rom, &fll_group, &status, rated, 0, 1_068_750)
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                rated,
+                0,
+                1_068_750,
+            )
             .unwrap();
         let mut low_gpc = rated;
         low_gpc.clocks.gpc_khz = 1;
         assert_eq!(
-            ladder.populate_from_curve(&rom, &fll_group, &status, low_gpc, 0, 1_068_750),
+            ladder.populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                low_gpc,
+                0,
+                1_068_750
+            ),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert!(ladder.is_empty());
 
         let _ = ladder
-            .populate_from_curve(&rom, &fll_group, &status, rated, 0, 1_068_750)
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                rated,
+                0,
+                1_068_750,
+            )
             .unwrap();
         let mut high_gpc = rated;
         high_gpc.clocks.gpc_khz = 3_900_000; // > 3822 MHz when factory_delta_khz == 0
         assert_eq!(
-            ladder.populate_from_curve(&rom, &fll_group, &status, high_gpc, 0, 1_068_750),
+            ladder.populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                high_gpc,
+                0,
+                1_068_750
+            ),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert!(ladder.is_empty());
@@ -1448,7 +1713,15 @@ mod tests {
         let mut over_volt_rated = rated;
         over_volt_rated.rail.target_uv = MAX_BOOST3_VOLTAGE_UV + 6_250;
         assert_eq!(
-            ladder.populate_from_curve(&rom, &fll_group, &status, over_volt_rated, 0, 1_200_000),
+            ladder.populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                over_volt_rated,
+                0,
+                1_200_000
+            ),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert!(ladder.is_empty());
@@ -1456,7 +1729,15 @@ mod tests {
         // Malformed FLL group missing XBAR2CLK fails closed even when vrel_uv == rated voltage
         // (no boost points attempted), emptying any previously populated ladder.
         let _ = ladder
-            .populate_from_curve(&rom, &fll_group, &status, rated, 0, rated.rail.target_uv)
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                rated,
+                0,
+                rated.rail.target_uv,
+            )
             .unwrap();
         assert!(!ladder.is_empty());
         let mut no_xbar_fll = fll_group.clone();
@@ -1464,7 +1745,15 @@ mod tests {
         no_xbar_fll[0x08] &= !(1 << 2);
         no_xbar_fll[0x1c] &= !(1 << 2);
         assert!(ladder
-            .populate_from_curve(&rom, &no_xbar_fll, &status, rated, 0, rated.rail.target_uv)
+            .populate_from_curve(
+                &rom,
+                &no_xbar_fll,
+                &status,
+                &test_regulator(),
+                rated,
+                0,
+                rated.rail.target_uv
+            )
             .is_err());
         assert!(ladder.is_empty());
 
@@ -1472,7 +1761,15 @@ mod tests {
         let mut bad_rated = rated;
         bad_rated.rail.target_uv = bad_rated.rail.minimum_uv - 1;
         assert_eq!(
-            ladder.populate_from_curve(&rom, &fll_group, &status, bad_rated, 0, 1_068_750),
+            ladder.populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                bad_rated,
+                0,
+                1_068_750
+            ),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert!(ladder.is_empty());
@@ -1635,6 +1932,7 @@ mod tests {
                 &rom,
                 &fll_group,
                 &cold_status,
+                &test_regulator(),
                 boot_peak,
                 152_000,
                 1_068_750,
@@ -1669,6 +1967,7 @@ mod tests {
                 &rom,
                 &fll_group,
                 &warm_status,
+                &test_regulator(),
                 refreshed,
                 152_000,
                 1_068_750,
