@@ -36,6 +36,13 @@ static struct pci_driver nv_rs_driver;
 #include "platform_driver.h"
 #include "sriov_reveal.h"
 #include "gpu_owner.h"
+#ifdef KBUILD_MODNAME
+#include "gpu_bridge.h"
+#include "kepler_display.h"
+extern int nv_rs_kepler_init_display(u32 gpu_id, void *lease, u32 *out_conns,
+                                     u32 *out_connected_mask, u32 *out_edid_len);
+extern int nv_rs_kepler_fini_display(u32 gpu_id);
+#endif
 #include "rmapi_node.h"
 #include "gsp_log_adapter.h"
 #include "hwmon_adapter.h"
@@ -363,6 +370,20 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (hwmon_error < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
     nv_rs_gsp_log_register(pdev, nv_rs_pdev_gpu_id(pdev));
+#ifdef KBUILD_MODNAME
+    if (nv_rs_experimental_kepler() && ((info.boot0 >> 20) & 0x1ff) == 0x0e4) {
+        u32 disp_conns = 0, disp_conn_mask = 0, disp_edid_len = 0;
+        u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+
+        if (nv_rs_kepler_init_display(gpu_id, lease, &disp_conns,
+                                      &disp_conn_mask, &disp_edid_len) == 0) {
+            dev_info(&pdev->dev,
+                     "nvdriver: Kepler EVO display ready (connectors=%u connected=0x%x edid=%uB)\n",
+                     disp_conns, disp_conn_mask, disp_edid_len);
+            nv_rs_kepler_aux_add(&pdev->dev, gpu_id);
+        }
+    }
+#endif
     dev_info(&pdev->dev,
              nv_rs_runtime_engines()
                  ? "Rust PCI/DMA preparation complete; runtime engines armed for first open\n"
@@ -492,6 +513,20 @@ static void nv_rs_remove(struct pci_dev *pdev)
     nv_rs_open_trace("remove-enter");
     nv_rs_acpi_power_unregister(pdev);
     nv_rs_hwmon_unregister(pdev);
+#ifdef KBUILD_MODNAME
+    if (nv_rs_experimental_kepler()) {
+        u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+        int found;
+
+        /* Withdraw the aux device first so the display driver turns outputs off while BAR0 answers. */
+        nv_rs_kepler_aux_remove(gpu_id);
+        found = nv_rs_kepler_fini_display(gpu_id);
+        if (found >= 0)
+            dev_info(&pdev->dev, "nvdriver: Kepler EVO quiesced (found=0x%x)\n", found);
+        else if (found != -ENODEV)
+            dev_warn(&pdev->dev, "nvdriver: Kepler EVO did not quiesce (%d)\n", found);
+    }
+#endif
     nv_rs_gsp_log_unregister(pdev);
     /* Block new diagnostic /dev/nvidia-rs-<bdf> opens and join any in-flight
      * diagnostic open before tearing down RMAPI/GA10x state so a diagnostic
