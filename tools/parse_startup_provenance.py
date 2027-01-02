@@ -180,7 +180,7 @@ def parse(raw):
                                 bounded(x, 0xffffffff)
                                 bounded(y, 0xffffffff)
                                 bounded(z, 0xffffffff)
-                            if name == "security" and (x not in (2, 3) or y == 0 or z > 1 or (z and x != 2)):
+                            if name == "security" and (x not in (2, 3) or y == 0 or z > 1 or (z != (x == 2))):
                                 raise ValueError("invalid FWSEC descriptor selection")
                             if name == "policy" and (y > 1 or z > 1):
                                 raise ValueError("invalid policy flags")

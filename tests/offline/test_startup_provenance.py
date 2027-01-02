@@ -221,6 +221,16 @@ class ProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid auxiliary source"):
             parse("\n".join(x.replace("role=6 source=0","role=6 source=2") for x in lines_v4(True)))
 
+    def test_fwsec_descriptor_must_match_generic_loader(self):
+        for capture in (lines_v4, lines_v5):
+            for tu, old, new in ((False, "3 100 0", "2 100 0"), (True, "2 100 1", "3 100 1")):
+                with self.subTest(capture=capture.__name__, tu=tu):
+                    records = [x.replace(old, new) if "security (" in x else x for x in capture(tu)]
+                    if tu:
+                        records = [x.replace("a 193 ", "a 162 ") for x in records]
+                    with self.assertRaisesRegex(ValueError, "invalid FWSEC descriptor selection"):
+                        parse("\n".join(records))
+
     def test_v4_fmc_keeps_only_applicable_auxiliary_inputs(self):
         records = [x.replace("provenance v3", "provenance v4") for x in lines_v3()]
         records = [x for x in records if not any(f"auxiliary attempt=10 role={r} " in x for r in (1,2,3))]
