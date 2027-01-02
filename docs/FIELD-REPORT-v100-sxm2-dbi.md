@@ -155,6 +155,11 @@ sudo insmod ./kernel-open/nvidia_rs.ko \
     pci_target="$bdf" v100_disable_dbi="$bdf" v100_hbm_ndiv=0
 ```
 
+Keep the effective NDIV at zero when starting the runtime. Once running,
+the selected card ignores live NDIV overrides and logs a warning for a
+non-zero request. Other cards still honour their own map entries or the
+global setting. Clear the override before restarting the selected card.
+
 Follow the usual nvdriver bridge and device-node setup. The first device
 open, for example by `nvidia-smi`, triggers the trial. Check the kernel log.
 

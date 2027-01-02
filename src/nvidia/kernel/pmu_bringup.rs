@@ -3334,6 +3334,7 @@ fn run_runtime_engines(
                                 let hbm_ecc =
                                     // SAFETY: startup has seeded the separate history for this hold.
                                     unsafe { (*io.parts.persist.as_ptr()).hbm_ecc.assume_init_mut() };
+                                let dbi_selected = dbi.is_some();
                                 let mut on_tick = |regs: &mut LockedGpuRegisters, tick_aux: &mut TickAux| {
                                     let tick_start_ns = crate::clock::LinuxClock.monotonic_ns();
                                     // Stock divergence SD-5183: poll raw GR/CE and FB busy counts
@@ -3790,7 +3791,16 @@ fn run_runtime_engines(
                                     let pci_token = regs.pci_token();
                                     let cur_hbm_snap = effective_v100_hbm_ndiv(pci_token);
                                     let user_wrote_hbm = tick_aux.hbm_write_tracker.observe(cur_hbm_snap);
-                                    if user_wrote_hbm {
+                                    // Observe the raw generation even when the request is refused.
+                                    // Never queue a live NDIV change on the selected BDF.
+                                    if dbi_selected {
+                                        if user_wrote_hbm && cur_hbm_snap.ndiv != 0 {
+                                            // SAFETY: regs holds the live PCI token for this tick.
+                                            unsafe {
+                                                nv_rs_bringup_note(pci_token, 0x4442_4902, u32::from(cur_hbm_snap.ndiv));
+                                            }
+                                        }
+                                    } else if user_wrote_hbm {
                                         let _ = tick_aux
                                             .hbm_deferred
                                             .record_user_write(cur_hbm_snap.ndiv, &mut tick_aux.hbm_session);
@@ -3976,9 +3986,10 @@ fn run_runtime_engines(
                                                         if matches!(
                                                             phase,
                                                             nv_rs_core::gpu::hbm_clock::HbmWritePhase::Target
-                                                        ) && (crate::rmapi_node::hbm_instability_epoch(
-                                                            this_gpu_id,
-                                                        ) != cur_epoch
+                                                        ) && (dbi_selected
+                                                            || crate::rmapi_node::hbm_instability_epoch(
+                                                                this_gpu_id,
+                                                            ) != cur_epoch
                                                             || effective_v100_hbm_ndiv(pci_token)
                                                                 != cur_hbm_snap)
                                                         {
@@ -6373,7 +6384,11 @@ fn runtime_hbm_startup(
     let gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
     let retained = registers.retained_gv100_hbm();
     let may_change_clock = goes_on && precharged;
-    let requested = if may_change_clock { init_hbm_snap.ndiv } else { 0 };
+    // A sysfs write can race the earlier DBI admission check. Keep the
+    // surveyed baseline and allow retained-state recovery, never a new target.
+    // SAFETY: registers holds the live PCI token for startup.
+    let dbi_selected = unsafe { nv_rs_v100_disable_dbi(registers.pci_token()) };
+    let requested = if may_change_clock && !dbi_selected { init_hbm_snap.ndiv } else { 0 };
     let needs_slot = requested != 0 || (may_change_clock && retained.is_some());
     let have_slot = !needs_slot || crate::rmapi_node::reserve_hbm_instability_slot(gpu_id);
     let target = if have_slot { requested } else { 0 };

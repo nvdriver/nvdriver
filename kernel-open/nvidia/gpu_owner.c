@@ -2893,6 +2893,11 @@ void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
     if (!pci)
         return;
+    if (code == 0x44424902) {
+        dev_warn(nv_rs_pci_device(pci),
+                 "Ignoring live HBM NDIV %u because v100_disable_dbi requires stock clocks\n", value);
+        return;
+    }
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
 void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status)
