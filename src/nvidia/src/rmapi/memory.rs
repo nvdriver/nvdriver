@@ -5584,22 +5584,21 @@ impl<A: RmAlloc> Table<A> {
         engine: &dyn super::channel::Engine,
         gpu: u32,
     ) -> Result<usize, NvStatus> {
-        let cache_slot = self.ensure_video_cache(gpu)?;
-        self.scratch.clear();
-        for &ext in self.video_caches[cache_slot].as_slice() {
-            if !self.scratch.try_push(ext) {
-                return Err(status::INSUFFICIENT_RESOURCES);
-            }
-        }
-        self.append_video_pins(engine, gpu)?;
-        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
-        Ok(merge_sorted_extents(self.scratch.as_mut_slice()))
+        self.collect_occupied_with_pins(gpu, &mut |visit| engine.visit_bar1_pinned_vram(gpu, visit))
     }
 
     fn append_video_pins(
         &mut self,
         engine: &dyn super::channel::Engine,
         gpu: u32,
+    ) -> Result<(), NvStatus> {
+        self.append_video_pin_extents(gpu, &mut |visit| engine.visit_bar1_pinned_vram(gpu, visit))
+    }
+
+    fn append_video_pin_extents(
+        &mut self,
+        gpu: u32,
+        visit_bar1_pins: &mut dyn FnMut(&mut dyn FnMut(u64, u64) -> bool) -> bool,
     ) -> Result<(), NvStatus> {
         // A pinned span (a free under a pin, held until a grant releases it) occupies
         // after the pin itself has retired (R2 LOW-3).
@@ -5609,7 +5608,7 @@ impl<A: RmAlloc> Table<A> {
             &mut self.scratch,
         )?;
         let scratch = &mut self.scratch;
-        if !engine.visit_bar1_pinned_vram(gpu, &mut |base, bytes| {
+        if !visit_bar1_pins(&mut |base, bytes| {
             if bytes == 0 {
                 return true;
             }
@@ -5621,6 +5620,24 @@ impl<A: RmAlloc> Table<A> {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
         Ok(())
+    }
+
+    #[inline(never)]
+    fn collect_occupied_with_pins(
+        &mut self,
+        gpu: u32,
+        visit_bar1_pins: &mut dyn FnMut(&mut dyn FnMut(u64, u64) -> bool) -> bool,
+    ) -> Result<usize, NvStatus> {
+        let cache_slot = self.ensure_video_cache(gpu)?;
+        self.scratch.clear();
+        for &ext in self.video_caches[cache_slot].as_slice() {
+            if !self.scratch.try_push(ext) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        self.append_video_pin_extents(gpu, visit_bar1_pins)?;
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
+        Ok(merge_sorted_extents(self.scratch.as_mut_slice()))
     }
 
     /// Gives the object in `slot` the backing `target`. Both backings are indexed: only the key changes, not the live
@@ -9865,6 +9882,27 @@ impl<A: RmAlloc> Table<A> {
             region,
         ))
     }
+    /// Read-only video-heap stats over `region` including pinned scrub spans and caller-supplied
+    /// dynamic BAR1 pinned ranges, without retrying pending unmaps (zero RPCs).
+    pub fn video_heap_stats_with_pins_no_retry(
+        &mut self,
+        gpu: u32,
+        region: Extent,
+        has_bar1_pins: bool,
+        visit_bar1_pins: &mut dyn FnMut(&mut dyn FnMut(u64, u64) -> bool) -> bool,
+    ) -> Result<(u64, u64), NvStatus> {
+        if region.base > region.last {
+            return Ok((0, 0));
+        }
+        if !has_bar1_pins && !self.has_pinned(gpu) {
+            return self.video_heap_stats(gpu, region);
+        }
+        let merged_len = self.collect_occupied_with_pins(gpu, visit_bar1_pins)?;
+        let (used, largest, _) =
+            Self::heap_stats_for_extents(&self.scratch.as_slice()[..merged_len], region);
+        Ok((used, largest))
+    }
+
     /// True when `region` on `gpu` is completely free for VF admission:
     /// no scrub hold, no live video objects, export pins, CPU-map pins, live or
     /// quarantined dynamic BAR1 mappings (after retrying pending unmaps), pinned

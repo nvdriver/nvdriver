@@ -40,6 +40,21 @@ pub const CLASS: u32 = 0xde;
 pub const CMD_REQUEST_DATA_POLL: u32 = 0x00de_0001;
 /// `NV00DE_CTRL_CMD_REQUEST_POLL_INTERVAL` (`{ NvU32 pollingIntervalMs }`).
 pub const CMD_REQUEST_POLL_INTERVAL: u32 = 0x00de_0002;
+/// `NV00DE_RUSD_POLL_*` bitmask bits (`cl00de.h` of 620.85.02).
+pub const POLL_CLOCK: u64 = 0x01;
+pub const POLL_PERF: u64 = 0x02;
+pub const POLL_MEMORY: u64 = 0x04;
+pub const POLL_POWER: u64 = 0x08;
+pub const POLL_THERMAL: u64 = 0x10;
+pub const POLL_PCI: u64 = 0x20;
+pub const POLL_FAN: u64 = 0x40;
+pub const POLL_PROC_UTIL: u64 = 0x80;
+/// Full kernel telemetry mask for native R620 RUSD (zero-RPC hwmon + LLM health introspection).
+pub const KERNEL_TELEMETRY_MASK: u64 =
+    POLL_CLOCK | POLL_PERF | POLL_MEMORY | POLL_POWER | POLL_THERMAL | POLL_PCI | POLL_FAN;
+// Core R620 sensors required when the expanded subscription is unanswered.
+const CORE_TELEMETRY_MASK: u64 = POLL_CLOCK | POLL_PERF | POLL_POWER | POLL_THERMAL;
+
 fn profile() -> &'static crate::profile::Rusd {
     &crate::profile::current().rusd
 }
@@ -319,6 +334,368 @@ fn write_section(io: &mut impl ShadowIo, offset: usize, words: &[u64]) -> bool {
     true
 }
 
+/// Decoded zero-RPC telemetry snapshot read directly from a native R620 `NV00DE_SHARED_DATA` buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RusdTelemetry {
+    pub temp_mc: Option<i32>,
+    pub power_uw: Option<u64>,
+    pub inst_power_uw: Option<u64>,
+    pub power_cap_uw: Option<u64>,
+    pub gpc_mhz: Option<u32>,
+    pub mem_mhz: Option<u32>,
+    pub video_mhz: Option<u32>,
+    pub gpu_util_pct: Option<u32>,
+    pub mem_util_pct: Option<u32>,
+    pub nvenc_util_pct: Option<u32>,
+    pub nvdec_util_pct: Option<u32>,
+    pub pstate: Option<u32>,
+    pub throttle_reasons: Option<u32>,
+    pub ecc_corrected: Option<u64>,
+    pub ecc_uncorrected: Option<u64>,
+    pub pcie_gen: Option<u32>,
+    pub pcie_corr_errors: Option<u32>,
+    pub pcie_fatal_errors: Option<u32>,
+    pub fan_rpm_0: Option<u32>,
+    pub fan_rpm_1: Option<u32>,
+}
+
+/// Number of independent R620 RUSD telemetry sections tracked by [`RusdExtFreshness`].
+pub const RUSD_EXT_SECTIONS: usize = 12;
+
+/// Byte offsets of the 12 R620 `NV00DE_SHARED_DATA` sections tracked by [`RusdExtFreshness`].
+const RUSD_EXT_BASES: [usize; RUSD_EXT_SECTIONS] = [
+    72, 112, 1992, 2040, 2280, 2296, 2312, 2472, 2496, 2520, 2536, 2584,
+];
+
+/// Per-section RUSD timestamp freshness tracker shared by core hwmon (`N = 5`) and extended R620
+/// telemetry (`N = 12`). Uses all-zero-valid primitive fields (sound under `Heap::zeroed()`) and
+/// an in-place [`Self::reset`] loop to avoid large aggregate `memset` calls in kernel objects.
+///
+/// The first timestamp seen after [`Self::new`] / [`Self::reset`] establishes a baseline of
+/// unknown age (not served until it changes). A subsequent change is dated to the previous read,
+/// and served only while `now_ns - changed_ns <= max_age_ns`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectionFreshness<const N: usize> {
+    seq: [u64; N],
+    changed_ns: [u64; N],
+    read_ns: [u64; N],
+    seen_mask: u16,
+    changed_mask: u16,
+}
+
+impl<const N: usize> Default for SectionFreshness<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> SectionFreshness<N> {
+    pub const fn new() -> Self {
+        Self {
+            seq: [0; N],
+            changed_ns: [0; N],
+            read_ns: [0; N],
+            seen_mask: 0,
+            changed_mask: 0,
+        }
+    }
+
+    /// Resets all section state in place without a bulk aggregate `memset`.
+    #[inline(never)]
+    pub fn reset(&mut self) {
+        // black_box keeps LLVM from turning these stores into a memset call.
+        let mut i = 0usize;
+        while i < N {
+            self.seq[i] = core::hint::black_box(0);
+            self.changed_ns[i] = core::hint::black_box(0);
+            self.read_ns[i] = core::hint::black_box(0);
+            i += 1;
+        }
+        self.seen_mask = 0;
+        self.changed_mask = 0;
+    }
+
+    /// Records section `i`'s valid timestamp `seq` read at `now_ns` and returns the age of its
+    /// last observed change when that age is `<= max_age_ns`.
+    pub fn fresh_age(&mut self, i: usize, seq: u64, now_ns: u64, max_age_ns: u64) -> Option<u64> {
+        if i >= N || i >= 16 {
+            return None;
+        }
+        let bit = 1u16 << i;
+        if (self.seen_mask & bit) != 0 {
+            if self.seq[i] != seq {
+                self.seq[i] = seq;
+                self.changed_ns[i] = self.read_ns[i];
+                self.changed_mask |= bit;
+            }
+        } else {
+            self.seq[i] = seq;
+            self.seen_mask |= bit;
+        }
+        self.read_ns[i] = now_ns;
+        if (self.changed_mask & bit) != 0 {
+            let age = now_ns.saturating_sub(self.changed_ns[i]);
+            (age <= max_age_ns).then_some(age)
+        } else {
+            None
+        }
+    }
+
+    /// Advances section `i`'s baseline/change timestamp from a background observer tick.
+    pub fn observe(&mut self, i: usize, seq: u64, now_ns: u64) {
+        let _ = self.fresh_age(i, seq, now_ns, u64::MAX);
+    }
+}
+
+/// Per-section freshness tracker for [`read_r620_telemetry_fresh_into`].
+pub type RusdExtFreshness = SectionFreshness<RUSD_EXT_SECTIONS>;
+
+impl RusdTelemetry {
+    /// Clears all fields in place without emitting a 200-byte aggregate `memset`.
+    #[inline(never)]
+    pub fn clear(&mut self) {
+        self.temp_mc = None;
+        self.power_uw = None;
+        self.inst_power_uw = None;
+        self.power_cap_uw = None;
+        self.gpc_mhz = None;
+        self.mem_mhz = None;
+        self.video_mhz = None;
+        self.gpu_util_pct = None;
+        self.mem_util_pct = None;
+        self.nvenc_util_pct = None;
+        self.nvdec_util_pct = None;
+        self.pstate = None;
+        self.throttle_reasons = None;
+        self.ecc_corrected = None;
+        self.ecc_uncorrected = None;
+        self.pcie_gen = None;
+        self.pcie_corr_errors = None;
+        self.pcie_fatal_errors = None;
+        self.fan_rpm_0 = None;
+        self.fan_rpm_1 = None;
+    }
+}
+
+/// Reads up to `N` 8-byte words starting at `base + 8` under RUSD's seqlock (`lastModifiedTimestamp` at `base`),
+/// returning `(seq, words)` on a consistent snapshot.
+fn read_seqlock_words<const N: usize>(io: &impl ShadowIo, base: usize) -> Option<(u64, [u64; N])> {
+    use core::sync::atomic::{fence, Ordering};
+    for _ in 0..SHADOW_COPY_ATTEMPTS {
+        let seq = io.load(base);
+        fence(Ordering::Acquire);
+        if !seq_valid(seq) {
+            if seq == TIMESTAMP_INVALID {
+                return None;
+            }
+            continue;
+        }
+        let mut words = [0u64; N];
+        let mut i = 0usize;
+        while i < N {
+            words[i] = io.load(base + 8 + i * 8);
+            i += 1;
+        }
+        fence(Ordering::Acquire);
+        if io.load(base) == seq {
+            return Some((seq, words));
+        }
+    }
+    None
+}
+
+/// Advances [`RusdExtFreshness`] across all 12 R620 RUSD sections on a background observer tick
+/// (12 volatile timestamp loads, zero payload copies, zero RPCs), so slow sysfs scrapes never starve.
+#[inline(never)]
+pub fn observe_r620_telemetry_freshness(
+    io: &impl ShadowIo,
+    fresh: &mut RusdExtFreshness,
+    now_ns: u64,
+) {
+    let mut i = 0usize;
+    while i < RUSD_EXT_SECTIONS {
+        let seq = io.load(RUSD_EXT_BASES[i]);
+        if seq_valid(seq) {
+            fresh.observe(i, seq, now_ns);
+        }
+        i += 1;
+    }
+}
+
+/// Lock-free seqlock decode of R620 `NV00DE_SHARED_DATA` (`cl00de.h` of 620.85.02).
+/// Offsets match `gcc offsetof(NV00DE_SHARED_DATA, ...)` and [`SHADOW_BLOCKS`].
+#[inline(never)]
+pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
+    let mut out = RusdTelemetry::default();
+    read_r620_telemetry_with_filter(io, &mut |_, _| true, &mut out);
+    out
+}
+
+/// Freshness-checked lock-free seqlock decode of R620 `NV00DE_SHARED_DATA` into `out` (in place,
+/// avoiding large aggregate by-value copies in kernel objects). Each section is served only after
+/// its timestamp changes from the new-session baseline and while its age is `<= max_age_ns`.
+#[inline(never)]
+pub fn read_r620_telemetry_fresh_into(
+    io: &impl ShadowIo,
+    fresh: &mut RusdExtFreshness,
+    now_ns: u64,
+    max_age_ns: u64,
+    out: &mut RusdTelemetry,
+) {
+    read_r620_telemetry_with_filter(
+        io,
+        &mut |idx, seq| fresh.fresh_age(idx, seq, now_ns, max_age_ns).is_some(),
+        out,
+    );
+}
+
+#[inline(never)]
+fn read_r620_telemetry_with_filter(
+    io: &impl ShadowIo,
+    allow: &mut dyn FnMut(usize, u64) -> bool,
+    out: &mut RusdTelemetry,
+) {
+    out.clear();
+
+    // clkPublicDomainInfos @ 72: info[0]=GRAPHICS (+8), info[1]=MEMORY (+16), info[2]=VIDEO (+24).
+    // Each entry: { u32 targetClkMHz, u32 actualClkKHz }.
+    if let Some((seq, [gfx, mem, vid])) = read_seqlock_words::<3>(io, 72)
+        && allow(0, seq)
+    {
+        let clock = |word: u64| {
+            let actual = (word >> 32) as u32;
+            let mhz = if actual == 0 || actual == u32::MAX {
+                word as u32
+            } else {
+                actual / 1000
+            };
+            (mhz != 0 && mhz != u32::MAX).then_some(mhz)
+        };
+        out.gpc_mhz = clock(gfx);
+        out.mem_mhz = clock(mem);
+        out.video_mhz = clock(vid);
+    }
+
+    // clkThrottleInfo @ 112: reasonMask @ +8.
+    if let Some((seq, [w0])) = read_seqlock_words::<1>(io, 112)
+        && allow(1, seq)
+    {
+        out.throttle_reasons = Some(w0 as u32);
+    }
+
+    // perfDevUtil @ 1992: { gpuPct, memPct } @ +8, engUtil[NVENC] @ +16, engUtil[NVDEC] @ +24.
+    if let Some((seq, [gm, enc, dec])) = read_seqlock_words::<3>(io, 1992)
+        && allow(2, seq)
+    {
+        out.gpu_util_pct = Some((gm as u32).min(100));
+        out.mem_util_pct = Some(((gm >> 32) as u32).min(100));
+        out.nvenc_util_pct = Some((enc as u32).min(100));
+        out.nvdec_util_pct = Some((dec as u32).min(100));
+    }
+
+    // memEcc @ 2040: count[TOTAL] = { corrVol @ +8, corrAgg @ +16, uncorrVol @ +24, uncorrAgg @ +32 }.
+    if let Some((seq, [corr_vol, _corr_agg, uncorr_vol, _uncorr_agg])) =
+        read_seqlock_words::<4>(io, 2040)
+        && allow(3, seq)
+    {
+        out.ecc_corrected = Some(corr_vol);
+        out.ecc_uncorrected = Some(uncorr_vol);
+    }
+
+    // perfCurrentPstate @ 2280: currentPstate bitmask @ +8 (0x1 = P0, 0x100 = P8).
+    if let Some((seq, [w0])) = read_seqlock_words::<1>(io, 2280)
+        && allow(4, seq)
+    {
+        let mask = w0 as u32;
+        if mask != 0 {
+            let idx = mask.trailing_zeros();
+            if idx <= 15 {
+                out.pstate = Some(idx);
+            }
+        }
+    }
+
+    // powerLimitGpu @ 2296: { requestedmW, enforcedmW } @ +8.
+    if let Some((seq, [w0])) = read_seqlock_words::<1>(io, 2296)
+        && allow(5, seq)
+    {
+        let req_mw = w0 as u32;
+        let enf_mw = (w0 >> 32) as u32;
+        let mw = if enf_mw != 0 { enf_mw } else { req_mw };
+        if mw != 0 {
+            out.power_cap_uw = Some(u64::from(mw).saturating_mul(1000));
+        }
+    }
+
+    // temperatures[GPU=0] @ 2312: NvTemp (24.8 fixed-point deg C) @ +8.
+    if let Some((seq, [w0])) = read_seqlock_words::<1>(io, 2312)
+        && allow(6, seq)
+    {
+        let raw = w0 as u32 as i32;
+        let mc = (i64::from(raw) * 1000) >> 8;
+        if (-40_000..=150_000).contains(&mc) {
+            out.temp_mc = Some(mc as i32);
+        }
+    }
+
+    // Power draw: prefer avgPowerUsage @ 2472, then powerPolicyStatus.tgpmW @ 2520, then instPowerUsage @ 2496.
+    let mut pwr_mw = 0u32;
+    if let Some((seq, [w0])) = read_seqlock_words::<1>(io, 2472)
+        && allow(7, seq)
+    {
+        let avg_gpu = w0 as u32;
+        let avg_mod = (w0 >> 32) as u32;
+        pwr_mw = if avg_gpu != 0 { avg_gpu } else { avg_mod };
+    }
+    if let Some((seq, [w0])) = read_seqlock_words::<1>(io, 2496)
+        && allow(8, seq)
+    {
+        let inst_gpu = w0 as u32;
+        let inst_mod = (w0 >> 32) as u32;
+        let inst = if inst_gpu != 0 { inst_gpu } else { inst_mod };
+        if inst != 0 {
+            out.inst_power_uw = Some(u64::from(inst).saturating_mul(1000));
+        }
+    }
+    if pwr_mw == 0
+        && let Some((seq, [w0])) = read_seqlock_words::<1>(io, 2520)
+        && allow(9, seq)
+    {
+        pwr_mw = w0 as u32;
+    }
+    if pwr_mw != 0 {
+        out.power_uw = Some(u64::from(pwr_mw).saturating_mul(1000));
+    } else {
+        out.power_uw = out.inst_power_uw;
+    }
+
+    // pciBusData @ 2536: data[0..9] @ +8 (cl00de.h:322-330: 0=PCIE_GEN_INFO bits 19:16 = CURR_LEVEL
+    // 0..5 -> Gen1..Gen6; 1..5=linecode/crc/nak/l0s/corr; 6=nonfatal, 7=fatal, 8=unsupported_req).
+    if let Some((seq, [w0, w1, w2, w3, _w4])) = read_seqlock_words::<5>(io, 2536)
+        && allow(10, seq)
+    {
+        let raw_gen = w0 as u32;
+        let link_gen = ((raw_gen >> 16) & 0xf) + 1;
+        let corr = ((w0 >> 32) as u32)
+            .saturating_add(w1 as u32)
+            .saturating_add((w1 >> 32) as u32)
+            .saturating_add(w2 as u32)
+            .saturating_add((w2 >> 32) as u32);
+        let fatal = (w3 >> 32) as u32;
+        out.pcie_gen = Some(link_gen);
+        out.pcie_corr_errors = Some(corr);
+        out.pcie_fatal_errors = Some(fatal);
+    }
+
+    // fanCoolerStatus @ 2584: rpmCurr[0..16] @ +8.
+    if let Some((seq, [w0])) = read_seqlock_words::<1>(io, 2584)
+        && allow(11, seq)
+    {
+        out.fan_rpm_0 = Some(w0 as u32);
+        out.fan_rpm_1 = Some((w0 >> 32) as u32);
+    }
+}
+
 /// `NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT` (Linux), `_TESLA` and `_MIN` (`nvrm_registry.h`; 500, 100, 100 in
 /// 615.71.09).
 pub fn poll_interval_default_ms() -> u32 {
@@ -390,6 +767,14 @@ pub struct Buffer {
     unconfirmed: bool,
     /// Consecutive [`Table::reconcile`] updates of this GPU that failed (refused or unconfirmed).
     reconcile_failures: u8,
+}
+
+impl Buffer {
+    fn core_retry_pending(&self) -> bool {
+        self.dirty
+            && self.kernel_mask == CORE_TELEMETRY_MASK
+            && self.kernel_mask & !self.last_mask != 0
+    }
 }
 
 /// How many consecutive failed reconcile updates of a GPU stay pending: reconcile runs after every escape, so a
@@ -542,7 +927,7 @@ impl<A: RmAlloc> Table<A> {
     /// does not take that request, the update stays pending for [`Self::reconcile`], as a failed one of freed objects.
     /// The kernel side's subscription starts here. Without live objects its bits go in that first request, so the
     /// link sends one request, as without them: a refused one is followed by the empty one (no kernel subscription
-    /// then), an unanswered one leaves the subscription in doubt until the next link.
+    /// then). A refused or unanswered expanded request schedules a core retry on reconciliation.
     pub fn link(
         &mut self,
         gpu: u32,
@@ -557,6 +942,7 @@ impl<A: RmAlloc> Table<A> {
         b.dirty = false;
         b.unconfirmed = false; // a GSP-RM just linked has no earlier request
         b.reconcile_failures = 0;
+        let expanded = b.kernel_mask & KERNEL_TELEMETRY_MASK == KERNEL_TELEMETRY_MASK;
         let (kernel, interval_ms) = (
             if objects { 0 } else { b.kernel_mask },
             b.default_interval_ms,
@@ -597,6 +983,14 @@ impl<A: RmAlloc> Table<A> {
         // (`send_rpc`), not when only the kernel side's subscription is in doubt (the next link asks again)
         if st != status::OK && st != UNCONFIRMED {
             if let Some(b) = self.buffer_mut(gpu) {
+                b.dirty = true;
+            }
+        }
+        // stock divergence SD-1551b: retry core sensors on reconciliation
+        // after either a refusal or a lost reply, without another link RPC.
+        if expanded && !self.kernel_subscribed(gpu, KERNEL_TELEMETRY_MASK) {
+            if let Some(b) = self.buffer_mut(gpu) {
+                b.kernel_mask = CORE_TELEMETRY_MASK;
                 b.dirty = true;
             }
         }
@@ -869,12 +1263,19 @@ impl<A: RmAlloc> Table<A> {
         consume_budget: bool,
         send: &mut impl FnMut(u32, PollRequest) -> NvStatus,
     ) {
-        if let Some(b) = self.buffers.as_mut_slice()[i].as_mut() {
+        // Optional core-telemetry retry is scoped strictly to reconciliation so foreground
+        // object allocations/controls never transmit unconfirmed kernel bits.
+        let retry_core = if let Some(b) = self.buffers.as_mut_slice()[i].as_mut() {
+            let retry = b.core_retry_pending();
             b.dirty = false;
-        }
-        let st = self.helper(gpu, send);
+            retry
+        } else {
+            false
+        };
+        let st = self.update(gpu, send, retry_core);
         if let Some(b) = self.buffers.as_mut_slice()[i].as_mut() {
             if st == status::OK {
+                b.dirty = false;
                 b.reconcile_failures = 0;
             } else if consume_budget {
                 b.reconcile_failures = b.reconcile_failures.saturating_add(1);
@@ -959,6 +1360,38 @@ impl<A: RmAlloc> Table<A> {
             .copied()
     }
 
+    /// Arm the node worker only for a pending core subscription.
+    pub fn link_and_schedule(
+        &mut self,
+        gpu: u32,
+        send: impl FnMut(u32, PollRequest) -> NvStatus,
+        schedule: impl FnOnce(u32),
+    ) {
+        let _ = self.link(gpu, send);
+        if let Some(b) = self.buffer(gpu).filter(|b| b.core_retry_pending()) {
+            schedule(b.default_interval_ms.max(1));
+        }
+    }
+
+    /// One bounded reconciliation pass for pending core subscriptions only.
+    pub fn retry_core(
+        &mut self,
+        mut send: impl FnMut(u32, PollRequest) -> NvStatus,
+    ) -> Option<u32> {
+        let mut next = None;
+        for i in 0..self.buffers.len() {
+            let Some(b) = self.buffers.as_slice()[i].filter(|b| b.core_retry_pending()) else {
+                continue;
+            };
+            self.reconcile_buffer_at(i, b.gpu, true, &mut send);
+            if self.buffers.as_slice()[i].is_some_and(|b| b.core_retry_pending()) {
+                let ms = b.default_interval_ms.max(1);
+                next = Some(next.map_or(ms, |old: u32| old.min(ms)));
+            }
+        }
+        next
+    }
+
     /// Whether [`Self::reconcile`] has work.
     pub fn needs_reconcile(&self) -> bool {
         self.buffers.iter().flatten().any(|b| b.dirty)
@@ -1031,7 +1464,17 @@ impl<A: RmAlloc> Table<A> {
         // With no object left on the GPU an unanswered request falls back too: nobody else would correct a
         // subscription GSP-RM may keep for freed objects' bits, and the empty mask is stock's request here.
         let no_objects = !self.objects.iter().flatten().any(|o| o.gpu == gpu);
-        if st != status::OK && (st != UNCONFIRMED || no_objects) && union.mask & !objects.mask != 0
+        // Only a pure core retry from a known empty state can skip repair.
+        // A freed object's bits may still be polled after a lost reply.
+        let empty_core_retry = no_objects
+            && all_kernel
+            && kernel == CORE_TELEMETRY_MASK
+            && objects_confirmed
+            && confirmed.mask == 0;
+        if st != status::OK
+            && !empty_core_retry
+            && (st != UNCONFIRMED || no_objects)
+            && union.mask & !objects.mask != 0
         {
             st = self.send_rpc(gpu, objects, &mut send, false);
             if st == status::OK {
@@ -1042,10 +1485,14 @@ impl<A: RmAlloc> Table<A> {
         }
         if st == status::OK {
             // GSP-RM holds the live aggregate: a later failed cleanup starts with a fresh retry budget, and the
-            // update an unanswered first request left owed (the fallback's) is settled
+            // update an unanswered first request left owed (the fallback's) is settled — unless a deferred
+            // core-telemetry retry is still owed and this foreground call deliberately skipped unconfirmed bits.
             if let Some(b) = self.buffer_mut(gpu) {
-                b.reconcile_failures = 0;
-                b.dirty = false;
+                let core_retry_owed = !all_kernel && b.core_retry_pending();
+                if !core_retry_owed {
+                    b.reconcile_failures = 0;
+                    b.dirty = false;
+                }
             }
         }
         st

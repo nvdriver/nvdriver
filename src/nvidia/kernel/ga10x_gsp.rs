@@ -1537,6 +1537,9 @@ pub(crate) struct Ga10xGsp {
     pub running: bool,
     pub in_lockdown: bool,
     pub last_os_error: u32,
+    pub gsp_init_ms: u32,
+    pub rpc_ok_count: u64,
+    pub rpc_err_count: u64,
     /// Saved GA100 factory HBM2e `HbmCoeff` when `ga100_hbm_ndiv` tuned the PLL (`0` = untouched).
     ga100_hbm_baseline: u32,
     /// Opt-in Ada (`AD102`–`AD107`) 3-phase `GPC_OVR` handoff state (all-zero = `Inactive`).
@@ -4461,6 +4464,16 @@ impl Ga10xGsp {
         Ok(())
     }
 
+    /// Distinct logical Xid errors observed by this GSP instance (paired notifications counted once).
+    pub(crate) fn xid_count(&self) -> u32 {
+        self.xid.total
+    }
+
+    /// Most recent distinct logical Xid error number observed by this GSP instance (`0` if none).
+    pub(crate) fn last_xid(&self) -> u32 {
+        self.xid.last_xid
+    }
+
     /// Queues an `EVENT_OS_ERROR_LOG` for its `NVRM: Xid` line. A log that gets no such line keeps GSP-RM's text in a
     /// `ga10x:` line, which Xid parsers do not count: the log of an RC whose fallback line already printed (that line
     /// has none of the text), and a log a full ring drops.
@@ -4941,6 +4954,16 @@ impl Ga10xGsp {
         }
     }
 
+    /// Records one terminal RPC outcome for `gsp_health` (`Ok(0)` -> `rpc_ok_count`,
+    /// nonzero firmware result or transport error -> `rpc_err_count`).
+    fn record_rpc_outcome(&mut self, ok: bool) {
+        if ok {
+            self.rpc_ok_count = self.rpc_ok_count.saturating_add(1);
+        } else {
+            self.rpc_err_count = self.rpc_err_count.saturating_add(1);
+        }
+    }
+
     /// Captures a matching `(function, seq)` reply into `self.owed_ctrl` before `take_stale` can drop it.
     #[inline(never)]
     fn keep_owed(&mut self, function: u32, seq: u32, result: u32, reply: &[u8]) -> bool {
@@ -4949,6 +4972,7 @@ impl Ga10xGsp {
         };
         let res = crate::ga10x::rm_control_status(result, reply).ok_or(EIO);
         self.owed_ctrl = OwedReply::Done { ticket, seq, res };
+        self.record_rpc_outcome(result == 0 && res.is_ok());
         self.note_rpc_outcome(None); // here and not at the collection, as in `park_reply`
         true
     }
@@ -4979,6 +5003,9 @@ impl Ga10xGsp {
         consume: bool,
         flush_on_consume: bool,
     ) -> Result<u32, i32> {
+        if matches!(self.owed_ctrl, OwedReply::Waiting { .. }) {
+            self.record_rpc_outcome(false);
+        }
         if mark_stale {
             self.mark_stale(function, seq);
         }
@@ -5097,7 +5124,19 @@ impl Ga10xGsp {
                 return Err((ENODEV, false));
             }
             let seq = fw::LargeRpcIo::take_seq(self);
-            self.push_gmc_record(function::GSP_RM_CONTROL, &req[..req_len], seq, max, None, false)?;
+            if let Err(e) = self.push_gmc_record(
+                function::GSP_RM_CONTROL,
+                &req[..req_len],
+                seq,
+                max,
+                None,
+                false,
+            ) {
+                if e.1 {
+                    self.record_rpc_outcome(false);
+                }
+                return Err(e);
+            }
             seq
         } else {
             // Do not queue another owed control behind an incomplete 580 head: reject with EBUSY
@@ -5514,6 +5553,7 @@ impl Ga10xGsp {
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         fw::copy(&mut kept.get()[..len], &elem[fw::RPC_HEADER_BYTES..][..len]);
         self.parked = fw::Parked::Answered { ticket, result: m.result, len };
+        self.record_rpc_outcome(m.result == 0);
         self.note_rpc_outcome(None); // here and not at the collection: another RPC may time out in between
         true
     }
@@ -5529,6 +5569,7 @@ impl Ga10xGsp {
         if let fw::Parked::Sent { ticket, function, seq, .. } = self.parked {
             self.mark_stale(function, seq);
             self.parked = fw::Parked::Failed { ticket, errno };
+            self.record_rpc_outcome(false);
         }
     }
 
@@ -5660,11 +5701,13 @@ impl Ga10xGsp {
             }
             fw::Parked::Sent { function, seq, deadline_ns, .. } if !late => {
                 let r = self.wait_until(function, seq, rx, deadline_ns);
+                self.record_rpc_outcome(matches!(r, Ok((0, _))));
                 self.note_rpc_outcome(r.as_ref().err().copied());
                 r
             }
             fw::Parked::Sent { function, seq, .. } => {
                 self.mark_stale(function, seq);
+                self.record_rpc_outcome(false);
                 if self.rpc_refused() {
                     Err(ENODEV)
                 } else if stop == ParkStop::BehindPost {
@@ -5696,10 +5739,12 @@ impl Ga10xGsp {
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         if let Err(e) = self.push(function, tx, seq) {
+            self.record_rpc_outcome(false);
             self.note_rpc_outcome(Some(e));
             return Err(e); // no `flush_async`: it would wait for room once more
         }
         let r = self.wait(function, seq, rx, RPC_TIMEOUT_MS);
+        self.record_rpc_outcome(matches!(r, Ok((0, _))));
         self.note_rpc_outcome(r.as_ref().err().copied());
         self.flush_async();
         r
@@ -5748,6 +5793,7 @@ impl Ga10xGsp {
                     .map_err(|e| (e, true)),
             }
         };
+        self.record_rpc_outcome(matches!(r, Ok((0, _))));
         self.finish_staged_failed(function, first_seq, &r);
         self.note_rpc_outcome(r.as_ref().err().map(|e| e.0));
         if Self::bar2_guard() && matches!(r, Err((_, false))) {
@@ -7318,7 +7364,7 @@ impl Ga10xGsp {
         self.finish_ada_tpc_ovr();
         match wait_res {
             Ok((res, _)) => {
-                let elapsed_ms = (now_ns() - t0) / 1_000_000;
+                let elapsed_ms = now_ns().saturating_sub(t0) / 1_000_000;
                 // GSP_INIT_DONE carries GSP-RM's init status: a failed init (e.g. NV_ERR_INVALID_STATE 0x40) answers
                 // no RPC afterwards, so the first one would only time out
                 if res != 0 {
@@ -7328,6 +7374,7 @@ impl Ga10xGsp {
                     self.dump_libos_logs();
                     return Err(EIO);
                 }
+                self.gsp_init_ms = elapsed_ms.min(u64::from(u32::MAX)) as u32;
                 self.note(b"GSP-RM up: ms after booter-load, result\0", elapsed_ms, 0, 0, 0);
             }
             Err(e) => {
@@ -9093,9 +9140,10 @@ impl Ga10xGsp {
             );
             EIO
         })?;
+        let init_ms = now_ns().saturating_sub(t0) / 1_000_000;
         self.note(
             b"gmc: GSP_INIT answered (ms after booter-load, NV_STATUS, static info bytes)\0",
-            (now_ns() - t0) / 1_000_000,
+            init_ms,
             u64::from(status),
             u64::from(len),
             0,
@@ -9106,6 +9154,7 @@ impl Ga10xGsp {
             self.dump_gmc();
             return Err(EIO);
         }
+        self.gsp_init_ms = init_ms.min(u64::from(u32::MAX)) as u32;
         let mut si = unsafe { Heap::<gsp_gmc::StaticInfo>::zeroed() }.ok_or(ENOMEM)?;
         let kv = &elem[ELEM_GMC_DATA..ELEM_GMC_DATA + len as usize];
         if let Err(e) = gsp_gmc::decode_static_info(kv, u64::from(len) / 8, si.get()) {
@@ -13347,5 +13396,61 @@ mod log_mirror_tests {
     fn retained_slots_cover_every_registered_gpu() {
         assert_eq!(super::LOG_RETAIN_SLOTS, crate::gpu_registry::MAX_GPUS);
         assert!(super::LOG_RETAIN_SLOTS > crate::ga10x::MAX_GPUS);
+    }
+
+    #[test]
+    fn rpc_outcome_counts_parked_and_owed_paths_once() {
+        struct RegsGuard;
+        impl Drop for RegsGuard {
+            fn drop(&mut self) {
+                // SAFETY: restores single-threaded test register fixture.
+                unsafe { super::fixture_gsp_regs(false) };
+            }
+        }
+        // SAFETY: enables single-threaded test register fixture for timeout register dumps.
+        unsafe { super::fixture_gsp_regs(true) };
+        let _regs = RegsGuard;
+
+        let control = super::function::GSP_RM_CONTROL;
+        let ctrl_ok = super::test_rm_ctrl_reply_hdr(0);
+        // 1. Parked reply (ok) then parked timeout in park_end.
+        super::with_test_rm_replies(&[(control, &ctrl_ok)], |gsp| {
+            let t1 = gsp.park_send(control, &[0; 8]).unwrap();
+            assert!(gsp.park_over(t1));
+            assert_eq!((gsp.rpc_ok_count, gsp.rpc_err_count), (1, 0));
+            let mut rx = [0u8; 32];
+            assert!(gsp.park_collect(t1, &mut rx).unwrap().is_ok());
+            assert_eq!(
+                (gsp.rpc_ok_count, gsp.rpc_err_count),
+                (1, 0),
+                "park_collect must not double-count"
+            );
+
+            let t2 = gsp.park_send(control, &[0; 8]).unwrap();
+            // SAFETY: moves single-threaded test clock past deadline.
+            unsafe { super::fixture_clock_advance(super::RPC_TIMEOUT_MS * 1_000_000) };
+            assert_eq!(gsp.park_collect(t2, &mut rx), Some(Err(super::ETIMEDOUT)));
+            assert_eq!((gsp.rpc_ok_count, gsp.rpc_err_count), (1, 1));
+        });
+        // 2. Owed reply (ok), owed reply (nonzero firmware RPC result), then owed timeout.
+        let gmc_ok = super::test_gmc_rm_ctrl_record(0, 0, 0);
+        let gmc_fw_err = super::test_gmc_rm_ctrl_record(1, 0x56, 0);
+        let nvdm = nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC;
+        super::with_test_gmc_pci(
+            &[(nvdm, gmc_ok.as_slice()), (nvdm, gmc_fw_err.as_slice())],
+            |gsp| {
+                let (t1, _) = gsp.start_owed_rm_control(1, 2, 0x0080_1909, &[1]).unwrap();
+                assert_eq!(gsp.poll_owed_ctrl(t1), Some(Ok(0)));
+                assert_eq!((gsp.rpc_ok_count, gsp.rpc_err_count), (1, 0));
+
+                let (t2, _) = gsp.start_owed_rm_control(1, 2, 0x0080_1909, &[1]).unwrap();
+                assert_eq!(gsp.poll_owed_ctrl(t2), Some(Ok(0x56)));
+                assert_eq!((gsp.rpc_ok_count, gsp.rpc_err_count), (1, 1));
+
+                let (t3, _) = gsp.start_owed_rm_control(1, 2, 0x0080_1909, &[0]).unwrap();
+                assert_eq!(gsp.timeout_owed_ctrl(t3), Err(super::ETIMEDOUT));
+                assert_eq!((gsp.rpc_ok_count, gsp.rpc_err_count), (1, 2));
+            },
+        );
     }
 }

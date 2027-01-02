@@ -568,6 +568,47 @@ Existing entries keep their original numbers.
   `stock divergence SD-5333`).
 - **Status:** open.
 
+## GSP-RM controls and telemetry
+
+### SD-1551 — Runtime CUDA P2 opt-out
+
+- **Stock:** The 580.178.04 Linux module parameters (`kernel-open/nvidia/nv-reg.h`) have no
+  `disable_cuda_p2` switch. CUDA limit requests normally reach RM.
+- **nvdriver:** An idle GPU can use the writable `disable_cuda_p2` parameter to bypass
+  `0x0080_1909` locally. Outstanding references or pending cleanup block a change.
+- **Why:** Allow a compute workload to retain full memory clocks without reloading the module.
+- **Stock's likely reason:** Guess: keeping the limit under RM control preserves the normal power policy.
+- **Suspect it when:** CUDA runs at higher memory clocks or a parameter write returns `EBUSY`.
+- **Code:** `kernel-open/nvidia/gpu_owner.c` (`stock divergence SD-1551`).
+- **Status:** open.
+
+### SD-1551b — Retry core telemetry after an expanded poll fails
+
+- **Stock:** The 580.178.04 `_gpushareddataInitPollingFrequency` path ignores the initial
+  poll result. Object requests drive subsequent updates.
+- **nvdriver:** A refused or unanswered expanded request schedules a core sensor request
+  on reconciliation. Foreground requests use confirmed kernel bits.
+- **Why:** Preserve basic hwmon readings when firmware cannot supply every extended field.
+- **Stock's likely reason:** Guess: polling follows client demand.
+- **Suspect it when:** Temperature and power recover after a failed link request while fan
+  or PCIe data remain unavailable.
+- **Code:** `src/nvidia/src/rmapi/rusd.rs` (`stock divergence SD-1551b`).
+- **Status:** open.
+
+### SD-1551c — Kernel RUSD subscription without clients
+
+- **Stock:** The 580.178.04 `_gpushareddataInitPollingFrequency` starts with an empty mask.
+  `_handlePollMaskHelper` aggregates the objects' requests.
+- **nvdriver:** GMC links include kernel hwmon and extended telemetry bits even without
+  objects. The 620.85.02 `cl00de.h` poll bits cover clocks, performance, memory, power,
+  thermals, PCIe and fans.
+- **Why:** Serve hwmon and health reads from shared memory without per-read RPCs.
+- **Stock's likely reason:** Guess: avoid firmware polling overhead when nobody requests data.
+- **Suspect it when:** RUSD timestamps advance with no client objects or firmware rejects
+  the combined mask.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`stock divergence SD-1551c`).
+- **Status:** open.
+
 ## GSP-RM events and RC
 
 ### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING

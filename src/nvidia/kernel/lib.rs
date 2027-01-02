@@ -686,3 +686,82 @@ pub extern "C" fn nv_rs_ga10x_pending_tgp_restore_for_probe(
         false
     }
 }
+
+/// Returns `0` when toggling `disable_cuda_p2` is safe (no outstanding `0x0080_1909`
+/// references on any mirrored device), or `-EBUSY` (`-16`) otherwise.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gsp_cuda_p2_toggle_ok() -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        if gsp_route::cuda_p2_toggle_allowed() {
+            0
+        } else {
+            -16 // -EBUSY
+        }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        0
+    }
+}
+
+/// Sets live GPU TGP power limit in milliwatts (`0x2080_e61e`) on an active GA10x+ GPU.
+/// Writes `1` to `out_ambiguous` when the outcome is uncertain (timeout or post-publication
+/// transport failure) so callers do not restore an obsolete cached cap.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_set_power_limit_mw(
+    gpu_id: u32,
+    limit_mw: u32,
+    out_ambiguous: *mut u8,
+) -> i32 {
+    if !out_ambiguous.is_null() {
+        // SAFETY: Caller passes a valid writable u8 pointer (or NULL).
+        unsafe { *out_ambiguous = 0 };
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::set_power_limit_mw(gpu_id, limit_mw, out_ambiguous)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, limit_mw, out_ambiguous);
+        -19
+    }
+}
+
+/// Populates zero-RPC kernel LLM health & fault introspection counters for `gpu_id`.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_llm_health(gpu_id: u32, out: *mut core::ffi::c_void) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::llm_health(gpu_id, out.cast::<ga10x::LlmHealth>())
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, out);
+        -19
+    }
+}
+
+/// Populates deep R620 power rails (12V-2x6 / PCIe / NVVDD / MSVDD), thermal junctions
+/// (Core / Hotspot / GDDR7), fan PWM duty, and die floorplan for `gpu_id`.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_deep_telemetry(
+    gpu_id: u32,
+    query_mask: u32,
+    out: *mut core::ffi::c_void,
+) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::deep_telemetry(gpu_id, query_mask, out.cast::<ga10x::R620DeepTelemetry>())
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, query_mask, out);
+        -19
+    }
+}

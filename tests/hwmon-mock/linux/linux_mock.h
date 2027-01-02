@@ -161,7 +161,6 @@ struct device_attribute {
     static const struct attribute_group _name##_group = { .attrs = _name##_attrs }; \
     static const struct attribute_group *const _name##_groups[] = { &_name##_group, NULL }
 
-#define sysfs_emit(buf, fmt, ...) snprintf(buf, 4096, fmt, __VA_ARGS__)
 #define PAGE_SIZE 4096UL
 /* Kernel scnprintf: returns the bytes stored, never more than size - 1. */
 static inline __attribute__((format(printf, 3, 4), unused))
@@ -179,6 +178,9 @@ int scnprintf(char *buf, size_t size, const char *fmt, ...)
         return 0;
     return (size_t)n >= size ? (int)(size - 1) : n;
 }
+#define sysfs_emit(buf, fmt, ...) scnprintf((buf), 4096, fmt, ##__VA_ARGS__)
+#define sysfs_emit_at(buf, at, fmt, ...) \
+    ((size_t)(at) < 4096 ? scnprintf((buf) + (at), 4096 - (size_t)(at), fmt, ##__VA_ARGS__) : 0)
 
 enum hwmon_sensor_types {
     hwmon_temp, hwmon_in, hwmon_curr, hwmon_power, hwmon_energy,
@@ -226,6 +228,7 @@ struct hwmon_channel_info { enum hwmon_sensor_types type; const u32 *config; };
 struct hwmon_ops {
     umode_t (*is_visible)(const void *drvdata, enum hwmon_sensor_types type, u32 attr, int channel);
     int (*read)(struct device *dev, enum hwmon_sensor_types type, u32 attr, int channel, long *val);
+    int (*write)(struct device *dev, enum hwmon_sensor_types type, u32 attr, int channel, long val);
     int (*read_string)(struct device *dev, enum hwmon_sensor_types type, u32 attr, int channel,
                        const char **str);
 };

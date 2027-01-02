@@ -1063,3 +1063,41 @@ pub extern "C" fn nv_rs_ga10x_set_aux_power_state(
 /// Guest stub for the ACPI NVPCF power-mode notification. The EDU guest has no GA10x power path.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_nvpcf_event() {}
+
+/// Guest stub of the runtime `disable_cuda_p2` idle check.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gsp_cuda_p2_toggle_ok() -> i32 {
+    0
+}
+
+// This backing links independently of kernel/lib.rs. Match its EDU guest
+// exports for the hwmon adapter, which has no GA10x device in this guest.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_set_power_limit_mw(
+    gpu_id: u32,
+    limit_mw: u32,
+    out_ambiguous: *mut u8,
+) -> i32 {
+    let _ = (gpu_id, limit_mw);
+    if !out_ambiguous.is_null() {
+        // SAFETY: hwmon passes a writable byte for the duration of the call.
+        unsafe { *out_ambiguous = 0 };
+    }
+    -19
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_llm_health(gpu_id: u32, out: *mut c_void) -> i32 {
+    let _ = (gpu_id, out);
+    -19
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_deep_telemetry(
+    gpu_id: u32,
+    query_mask: u32,
+    out: *mut c_void,
+) -> i32 {
+    let _ = (gpu_id, query_mask, out);
+    -19
+}
