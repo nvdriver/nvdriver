@@ -333,6 +333,38 @@ class DebianPackagingTests(unittest.TestCase):
             f"find -delete command must prune *.o_binary and Module.symvers: {find_delete_lines!r}",
         )
 
+    def test_dkms_module_locations_match_kbuild(self) -> None:
+        dkms_text = (REPO_ROOT / "dkms.conf").read_text(encoding="utf-8")
+        indexed = re.findall(
+            r"^[ \t]*(BUILT_MODULE_NAME|BUILT_MODULE_LOCATION|DEST_MODULE_LOCATION)\[([^\]\n]*)\][ \t]*=",
+            dkms_text,
+            re.MULTILINE,
+        )
+        # Bash evaluates subscripts arithmetically, so "[00]" or "[1+0]" alias "[0]"/"[1]".
+        # Only canonical decimal indices are accepted, so the key checks below compare exact strings.
+        non_canonical = [f"{field}[{index}]" for field, index in indexed if not re.fullmatch(r"0|[1-9]\d*", index)]
+        self.assertEqual(non_canonical, [], "non-canonical DKMS module index")
+        self.assertCountEqual(indexed, set(indexed), "duplicate DKMS module index assignment")
+        dkms = _parse_kv_file(dkms_text)
+        kbuild = (REPO_ROOT / "kernel-open/Kbuild").read_text(encoding="utf-8")
+        built_modules = [
+            obj.removesuffix(".o")
+            for line in re.findall(r"^obj-m\s*\+=\s*([^#\n]+)", kbuild, re.MULTILINE)
+            for obj in line.split()
+        ]
+        module_names = {
+            key.removeprefix("BUILT_MODULE_NAME"): value.strip('"')
+            for key, value in dkms.items()
+            if re.fullmatch(r"BUILT_MODULE_NAME\[\d+\]", key)
+        }
+        self.assertCountEqual(module_names.values(), built_modules)
+        for field, location in (
+            ("BUILT_MODULE_LOCATION", "kernel-open"),
+            ("DEST_MODULE_LOCATION", "/updates/nvdriver"),
+        ):
+            locations = {key: value.strip('"') for key, value in dkms.items() if key.startswith(f"{field}[")}
+            self.assertEqual(locations, {f"{field}{index}": location for index in module_names})
+
     def test_dkms_config_matches_root_dkms_conf(self) -> None:
         rules_text = (DEB_DIR / "rules").read_text(encoding="utf-8")
         awk_match = re.search(
