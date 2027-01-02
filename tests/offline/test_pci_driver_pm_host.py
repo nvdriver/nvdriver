@@ -1253,7 +1253,7 @@ bool nv_rs_ga10x_sleep_outgrown(u32 gpu_id) { (void)gpu_id; return M.sleep_outgr
 int param_get_int(char *buffer, const struct kernel_param *kp) { (void)buffer; (void)kp; return 0; }
 bool nv_rs_ga10x_sleep_end(u32 gpu_id) { (void)gpu_id; return M.sleep_end_ok; }
 /* idle_power.c, which tests/offline/test_idle_power.py tests */
-static struct { int restarted, entered, armed, disarmed, resumed, sleep_begin, sleep_end; unsigned int failed; bool sleeping, taken, back; } I;
+static struct { int restarted, entered, armed, disarmed, resumed, sleep_begin, sleep_end; unsigned int failed; bool sleeping, restarting, taken, back; } I;
 int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_id) {
     (void)pdev; (void)owner; (void)gpu_id;
     I.armed++;
@@ -1264,7 +1264,9 @@ bool nv_rs_idle_is_sleep(struct pci_dev *pdev) { (void)pdev; return I.sleeping; 
 void nv_rs_idle_resumed(struct pci_dev *pdev, bool back) { (void)pdev; I.resumed++; I.back = back; I.sleeping = false; I.failed = 0; }
 void nv_rs_idle_entered(struct pci_dev *pdev) { (void)pdev; I.entered++; }
 bool nv_rs_idle_was_taken(struct pci_dev *pdev) { (void)pdev; return I.taken; }
-void nv_rs_idle_restarted(struct pci_dev *pdev, bool back) { (void)pdev; I.restarted++; I.back = back; }
+void nv_rs_idle_restarted(struct pci_dev *pdev, bool back) { (void)pdev; I.restarted++; I.back = back; I.restarting = false; }
+bool nv_rs_idle_restart_wanted(struct pci_dev *pdev) { (void)pdev; return !I.sleeping || I.restarting; }
+void nv_rs_idle_restart_due(struct pci_dev *pdev) { (void)pdev; I.restarting = true; }
 unsigned int nv_rs_idle_wake_failed(struct pci_dev *pdev) { (void)pdev; return ++I.failed; }
 void nv_rs_idle_system_sleep(bool begin) { if (begin) I.sleep_begin++; else I.sleep_end++; }
 void nv_rs_ga10x_sleep_reserve(u32 gpu_id, bool reserve) {
@@ -1458,6 +1460,24 @@ static void test_idle_sleep(void)
     assert(pm->runtime_resume(&pdev.dev) == -EIO && M.fail_user_mappings_calls == 1);
     assert(M.ga10x_asleep && !I.resumed && !M.sleep_restore_calls);
     I.sleeping = false;
+
+    /* The restart worker visits every GPU. An idle sleep that lost nothing is left asleep, and one whose state is lost
+     * is restarted. */
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    M.iter_dev = &pdev;
+    M.ga10x_asleep = true;
+    I.sleeping = true;
+    I.restarted = 0;
+    nv_rs_pm_restart_fn(NULL);
+    assert(I.restarted == 0 && M.ga10x_asleep && M.sleep_restore_calls == 0);
+    nv_rs_idle_restart_due(&pdev);
+    assert(nv_rs_idle_restart_wanted(&pdev) && I.restarting);
+    M.iter_dev = NULL;
+    M.ga10x_asleep = false;
+    I.sleeping = false;
+    I.restarting = false;
 }
 
 static void test_pmops_prepare(void)

@@ -108,6 +108,8 @@ static bool exported; static bool nv_rs_dmabuf_any_live(void) { return exported;
 static bool nv_rs_ga10x_asleep(u32 id) { (void)id; return asleep; }
 static int idle_restarts;
 static void nv_rs_idle_restarted(struct pci_dev *p, bool back) { (void)p; (void)back; idle_restarts++; }
+static bool nv_rs_idle_restart_wanted(struct pci_dev *p) { (void)p; return true; }
+static void nv_rs_idle_restart_due(struct pci_dev *p) { (void)p; }
 static int nv_rs_ga10x_sleep_restore(u32 id, bool powered)
 {
     int error = !powered ? -EIO : kept ? restore_error : -EBUSY;

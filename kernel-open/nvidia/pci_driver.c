@@ -1356,6 +1356,7 @@ static void nv_rs_pm_resume_last(struct device *dev, struct pci_dev *pdev, struc
     dev_err(dev, "the GPU does not power on: its programs are lost, and it is tried again until it does\n");
     nv_rs_ga10x_sleep_discard(gpu_id);
     nv_rs_rmapi_fail_user_mappings(gpu_id);
+    nv_rs_idle_restart_due(pdev);
     nv_rs_pm_restart_later();
 }
 
@@ -1411,7 +1412,8 @@ static int nv_rs_pm_restart_one(struct device *dev, void *blocked)
 
     device_lock(dev);
     owner = pci_get_drvdata(pdev);
-    if (owner) {
+    /* The worker visits every GPU: an idle sleep that lost nothing stays asleep until a use wakes it. */
+    if (owner && nv_rs_idle_restart_wanted(pdev)) {
         if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)) ? !nv_rs_pm_restart_asleep(dev, pdev, owner)
                                                         : !nv_rs_pm_restart_blocked(dev, owner, false))
             *(bool *)blocked = true;
@@ -1710,6 +1712,7 @@ static int nv_rs_pm_idle_resume(struct device *dev, struct pci_dev *pdev, struct
             dev_err(dev, "idle sleep: the GPU does not power on: its programs are lost, and it is tried again until it does\n");
             nv_rs_ga10x_sleep_discard(gpu_id);
             nv_rs_rmapi_fail_user_mappings(gpu_id);
+            nv_rs_idle_restart_due(pdev);
             nv_rs_pm_restart_later();
         }
         nv_rs_pm_schedule_runtime_err_recovery(owner, gpu_id);

@@ -208,6 +208,23 @@ bool nv_rs_idle_is_sleep(struct pci_dev *pdev)
     return g && READ_ONCE(g->sleeping);
 }
 
+/* Whether the restart worker has to act on the GPU: not while it is in an idle sleep that lost nothing. */
+bool nv_rs_idle_restart_wanted(struct pci_dev *pdev)
+{
+    struct nv_rs_idle_gpu *g = nv_rs_idle_find(pdev);
+
+    return !g || !READ_ONCE(g->sleeping) || READ_ONCE(g->restarting);
+}
+
+/* The state of the GPU in an idle sleep is lost: it must be restarted, and the restart worker acts on it. */
+void nv_rs_idle_restart_due(struct pci_dev *pdev)
+{
+    struct nv_rs_idle_gpu *g = nv_rs_idle_find(pdev);
+
+    if (g)
+        WRITE_ONCE(g->restarting, true);
+}
+
 void nv_rs_idle_entered(struct pci_dev *pdev)
 {
     struct nv_rs_idle_gpu *g = nv_rs_idle_find(pdev);
