@@ -112,6 +112,8 @@ pub struct Gk104IrqOutcome {
     pub pgraph_serviced: u32,
     /// GK104 display supervisor stops acknowledged by this pass (bits 0..3).
     pub display_stops: u32,
+    /// Display channel awaken mask acknowledged from `NV_PDISP_DSI_RM_INTR_AWAKEN`.
+    pub display_awaken: u32,
     /// Captured core display channel error words (`0x6101f0..0x6101f8`) when raised.
     pub display_channel_error: Option<[u32; 3]>,
     pub fecs_err_info: u32,
@@ -170,6 +172,7 @@ impl Gk104IrqServicer {
                 pfifo_serviced: 0,
                 pgraph_serviced: 0,
                 display_stops: 0,
+                display_awaken: 0,
                 display_channel_error: None,
                 fecs_err_info: 0,
                 fecs_err_mthd: 0,
@@ -255,18 +258,28 @@ impl Gk104IrqServicer {
     }
 
     /// Clears PFIFO leaf sources for `MMU_FAULT` (bit 28), `RUNLIST_EVENT` (bit 30), and
-    /// `PBDMA_INTR` (bit 29, including `PPBDMA_HCE_INTR`) before acknowledging `PFIFO_INTR_0`.
-    fn service_pfifo_leaves(io: &mut impl RegisterIo, fifo: u32) -> Result<(), NvStatus> {
+    /// `PBDMA_INTR` (bit 29, including `PPBDMA_HCE_INTR`) before acknowledging `PFIFO_INTR_0`,
+    /// recording each acknowledged source immediately so a later leaf failure never drops it.
+    fn service_pfifo_leaves(
+        &mut self,
+        io: &mut impl RegisterIo,
+        outcome: &mut Gk104IrqOutcome,
+        fifo: u32,
+    ) -> Result<(), NvStatus> {
         if (fifo & PFIFO_INTR_0_MMU_FAULT) != 0 {
             let fault_ids = read_checked(io, PFIFO_INTR_MMU_FAULT_ID)?;
             if fault_ids != 0 {
                 io.write32(PFIFO_INTR_MMU_FAULT_ID, fault_ids)?;
+                outcome.pfifo_serviced |= PFIFO_INTR_0_MMU_FAULT;
+                self.pending_outcome.pfifo_serviced |= PFIFO_INTR_0_MMU_FAULT;
             }
         }
         if (fifo & PFIFO_INTR_0_RUNLIST_EVENT) != 0 {
             let rl = read_checked(io, PFIFO_INTR_RUNLIST)?;
             if rl != 0 {
                 io.write32(PFIFO_INTR_RUNLIST, rl)?;
+                outcome.pfifo_serviced |= PFIFO_INTR_0_RUNLIST_EVENT;
+                self.pending_outcome.pfifo_serviced |= PFIFO_INTR_0_RUNLIST_EVENT;
             }
         }
         if (fifo & PFIFO_INTR_0_PBDMA_INTR) != 0 {
@@ -290,6 +303,8 @@ impl Gk104IrqServicer {
             }
             if acked != 0 {
                 io.write32(PFIFO_INTR_PBDMA_ID, acked)?;
+                outcome.pfifo_serviced |= PFIFO_INTR_0_PBDMA_INTR;
+                self.pending_outcome.pfifo_serviced |= PFIFO_INTR_0_PBDMA_INTR;
             }
         }
         Ok(())
@@ -336,7 +351,11 @@ impl Gk104IrqServicer {
         if (self.active_mask & NV_PMC_INTR_PDISP_BIT) != 0 {
             let dispatch = read_checked(io, disp_irq_regs::NV_PDISP_DSI_RM_INTR_DISPATCH)?;
             if (dispatch & disp_irq_regs::DISPATCH_AWAKEN_BIT) != 0 {
-                let _ = evo_pushbuf::ack_awaken_irq(io)?;
+                let awaken = evo_pushbuf::ack_awaken_irq(io)?;
+                if awaken != 0 {
+                    outcome.display_awaken |= awaken;
+                    self.pending_outcome.display_awaken |= awaken;
+                }
             }
             let disp_err = read_checked(io, PDISP_RM_INTR_ERR)?;
             if disp_err != 0 {
@@ -387,7 +406,7 @@ impl Gk104IrqServicer {
         if (self.active_mask & PMC_BIT_PFIFO) != 0 {
             let fifo = read_checked(io, PFIFO_INTR_0)?;
             if fifo != 0 {
-                Self::service_pfifo_leaves(io, fifo)?;
+                self.service_pfifo_leaves(io, outcome, fifo)?;
                 io.write32(PFIFO_INTR_0, fifo)?;
                 outcome.pfifo_serviced |= fifo;
                 self.pending_outcome.pfifo_serviced |= fifo;
@@ -1389,5 +1408,37 @@ mod tests {
             gpu3.inner.regs.get(&PDISP_CHANNEL_ERROR_METHOD).copied(),
             Some(PDISP_CHANNEL_ERROR_CLEAR)
         );
+    }
+
+    #[test]
+    fn pfifo_leaf_and_display_awaken_retained_across_fault() {
+        // PFIFO MMU fault leaf is recorded immediately before a later runlist read fault.
+        let mut gpu = MockGk104::new();
+        gpu.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.regs.insert(
+            PFIFO_INTR_0,
+            PFIFO_INTR_0_MMU_FAULT | PFIFO_INTR_0_RUNLIST_EVENT,
+        );
+        gpu.regs.insert(PFIFO_INTR_MMU_FAULT_ID, 0x0001);
+        gpu.inject_read = Some((PFIFO_INTR_RUNLIST, 0xbadf_130a));
+
+        let mut svc = Gk104IrqServicer::new(PMC_BIT_PFIFO);
+        assert_eq!(svc.thread_service(&mut gpu), Err(NvStatus(0x40)));
+        assert_eq!(
+            svc.pending_outcome().pfifo_serviced & PFIFO_INTR_0_MMU_FAULT,
+            PFIFO_INTR_0_MMU_FAULT
+        );
+
+        // Display awaken mask is retained across a subsequent PMC_INTR_EN_0 read fault.
+        let mut dgpu = MockGk104::new();
+        dgpu.regs.insert(PMC_INTR_EN_0, 1);
+        dgpu.regs.insert(disp_irq::NV_PDISP_DSI_RM_INTR_AWAKEN, 0x5);
+        dgpu.fail_next_en_read = true;
+
+        let mut dsvc = Gk104IrqServicer::new(NV_PMC_INTR_PDISP_BIT);
+        assert_eq!(dsvc.thread_service(&mut dgpu), Err(NvStatus(0x40)));
+        assert_eq!(dsvc.pending_outcome().display_awaken, 0x5);
+        let out = dsvc.thread_service(&mut dgpu).unwrap();
+        assert_eq!(out.display_awaken, 0x5);
     }
 }
