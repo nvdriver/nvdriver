@@ -20338,20 +20338,24 @@ impl nv_rs_core::rmapi::gpu::EvictionEngine for LiveEnginePool {
 
 impl Engine for LiveEnginePool {
     #[cfg(not(nv_rs_edu_guest))]
-    fn r580_class_engine_kept(
+    fn gsp_class_engine_kept(
         &mut self,
         gpu: u32,
+        abi: nv_rs_core::rmapi::abi::Abi,
         engine: nv_rs_core::gpu::class_list_gmc::Eng,
     ) -> bool {
         use nv_rs_core::gpu::class_list_gmc::kept;
-        let Some(t) = engine.r580_class_query_instance() else {
+        use nv_rs_core::rmapi::abi::Abi;
+        let Some(t) = engine.class_query_instance() else {
             return false;
         };
         let Some(g) = crate::ga10x::get(gpu) else {
             return false;
         };
         // GET_ENGINES excludes stubbed copies even when FIFO reported their runlists.
-        !g.gmc() && g.mem.exposed_engines().contains(t) && kept(engine, &g.engine_topology())
+        g.gmc() == (abi == Abi::Gmc)
+            && g.mem.exposed_engines().contains(t)
+            && kept(engine, &g.engine_topology())
     }
 
     #[cfg(not(nv_rs_edu_guest))]

@@ -5071,6 +5071,95 @@ fn ada_engine_class_list_counts_and_copies_r580_gr0_classes() {
 }
 
 #[test]
+fn gmc_gb202_and_ad102_engine_class_list_uses_active_profile_class_db() {
+    use super::{
+        abi::{self, Abi},
+        channel::NoEngine,
+        ctrl_ext3::CMD_GPU_0124,
+    };
+    use crate::profile::{self, v620_85_02};
+
+    struct ProfileGuard;
+    impl Drop for ProfileGuard {
+        fn drop(&mut self) {
+            abi::set_thread_override(None);
+            profile::set_thread_override(None);
+        }
+    }
+
+    let _guard = ProfileGuard;
+    profile::set_thread_override(Some(Some(&v620_85_02::PROFILE)));
+    abi::set_thread_override(Some(Abi::Gmc));
+
+    const LIST: u64 = 0x2000;
+    let sw = [0x9072, 0x9074, 0xc076, 0x40, 0x7d, 0x5080];
+    for (boot, pci, gr0) in [
+        (
+            0x1b20_00a1u32,
+            0x2b85u16,
+            &[0xc365, 0xce97, 0xcec0, 0xcd40, 0x902d, 0x8f, 0xc369][..],
+        ),
+        (
+            0x1920_00a1u32,
+            0x2684u16,
+            &[0xc365, 0xc997, 0xc9c0, 0x902d, 0xa140, 0x8f, 0xc369][..],
+        ),
+    ] {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(gsp_gpu(0, 0x100, pci, boot)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, false, 1);
+        let client = root(&mut node, &who);
+        let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut query = |engine: u32, capacity: u32, pointer: u64| {
+            let mut params = [0u8; 16];
+            params[..4].copy_from_slice(&engine.to_le_bytes());
+            params[4..8].copy_from_slice(&capacity.to_le_bytes());
+            params[8..].copy_from_slice(&pointer.to_le_bytes());
+            let mut top = [0u8; 32];
+            top[8..12].copy_from_slice(&CMD_GPU_0124.to_le_bytes());
+            let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+            let mut nested = std::vec![0xa5u8; len];
+            let rc = capability_control(
+                &mut node,
+                &mut NoEngine,
+                &call,
+                [client, subdevice],
+                CMD_GPU_0124,
+                &mut params,
+                &mut nested,
+            );
+            let list: Vec<u32> = (0..len / 4).map(|i| word(&nested, 4 * i)).collect();
+            (nv_rs_abi::NvStatus(rc), word(&params, 4), list)
+        };
+
+        assert_eq!(query(1, 0, 0), (status::OK, gr0.len() as u32, Vec::new()));
+        assert_eq!(
+            query(1, gr0.len() as u32, LIST),
+            (status::OK, gr0.len() as u32, gr0.to_vec())
+        );
+        assert_eq!(
+            query(1, 1, LIST),
+            (status::INVALID_PARAM_STRUCT, 1, std::vec![gr0[0]])
+        );
+        assert_eq!(query(0x22, 0, 0), (status::OK, 6, Vec::new()));
+        assert_eq!(query(0x22, 6, LIST), (status::OK, 6, sw.to_vec()));
+        // Without live topology, indexed engines keep the fallback.
+        assert_eq!(query(0x9, 0, 0).0, status::INVALID_POINTER);
+        assert_eq!(query(0x13, 0, 0).0, status::INVALID_POINTER);
+        assert_eq!(query(0, 0, 0).0, status::INVALID_ARGUMENT);
+    }
+}
+
+#[test]
 fn tu102_class_queries_match_advertised_quadro_engines() {
     use crate::gpu::class_list_gmc::Eng;
     use crate::rmapi::abi::{self, Abi};
