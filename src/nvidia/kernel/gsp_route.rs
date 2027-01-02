@@ -7852,7 +7852,12 @@ pub(crate) fn post(
             }
         }
         0x2b if top.len() >= 0x20 => {
-            let st_off = if top.len() >= 0x30 { 40 } else { 28 };
+            let st_off = match top.len() {
+                0x20 => 28,
+                0x28 => 36,
+                _ if top.len() >= 0x30 => 40,
+                _ => return,
+            };
             if rd(top, st_off) != 0 {
                 return;
             }

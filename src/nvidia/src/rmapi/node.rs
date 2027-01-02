@@ -11485,8 +11485,10 @@ mod version_negotiation_tests {
         assert_eq!(status_offset(escape::RM_ALLOC, 0x28), Some(36));
         let mut node: ControlNode<0, 0> = ControlNode::new();
         let mut top = [0u8; 0x28];
-        // Class 0x41 (NV01_ROOT_CLIENT) on control node: runs cleanly and writes status at +36.
+        // Class 0x41 (NV01_ROOT_CLIENT) on control node: runs cleanly and replaces the
+        // nonzero sentinel at +36 with status::OK while registering the new root handle.
         set_word(&mut top, 0x0c, 0x41);
+        set_word(&mut top, 36, 0xdead_beef);
         let call = Call {
             caller: caller_for(1),
             escape: escape::RM_ALLOC,
@@ -11496,5 +11498,8 @@ mod version_negotiation_tests {
         let rc = node.execute_with_file_owner(&call, 1, &mut top, &mut [], &mut writes);
         assert_eq!(rc, 0);
         assert_eq!(word(&top, 36), status::OK.0);
+        let root = word(&top, 8);
+        assert_ne!(root, 0);
+        assert!(node.server.client_exists(root));
     }
 }
