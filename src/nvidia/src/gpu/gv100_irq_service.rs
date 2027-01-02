@@ -54,6 +54,20 @@ const PGRAPH_WARP_REPORT_1528: u32 = 0x04c5_eb76;
 const PGRAPH_SUBCHANNEL_CLASS: u32 = 0x0040_4200;
 const PGRAPH_INTR_SW_METHOD: u32 = 0x0000_0010;
 const PGRAPH_INTR_EXCEPTION: u32 = 0x0020_0000;
+/// `NV_PGRAPH_INTR_FECS_ERROR`: the summary bit of the FECS host interrupts. It stays set while
+/// [`FECS_HOST_INT_STATUS`] is non-zero, so acknowledging it alone does not clear it.
+const PGRAPH_INTR_FECS_ERROR: u32 = 0x0008_0000;
+/// `NV_PGRAPH_PRI_FECS_HOST_INT_STATUS`. Stock 580.178.04 `_nv032475rm` (Graphics slot +0x1e0 on
+/// GP100 and GV100) reads it and clears its bits through [`FECS_HOST_INT_CLEAR`]
+/// (see `pascal_cilp.rs`); nvgpu `gk20a_gr_handle_fecs_error` does the same for every bit.
+const FECS_HOST_INT_STATUS: u32 = 0x0040_9c18;
+/// `NV_PGRAPH_PRI_FECS_HOST_INT_CLEAR`, write one to clear.
+const FECS_HOST_INT_CLEAR: u32 = 0x0040_9c20;
+/// `CTXSW_INTR1`, "CILP save done": the only FECS host bit that is not an error.
+const FECS_HOST_INT_CTXSW_INTR1: u32 = 1 << 1;
+/// `NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX(6)`: the FECS ucode's error code for `CTXSW_INTR0`
+/// (nvgpu `gk20a_gr_handle_fecs_error`).
+const FECS_CTXSW_MAILBOX6: u32 = 0x0040_9818;
 const PGRAPH_EX_FE: u32 = 1 << 0;
 const PGRAPH_EX_MEMFMT: u32 = 1 << 1;
 const PGRAPH_EX_PD: u32 = 1 << 2;
@@ -1551,6 +1565,10 @@ pub struct ServiceOutcome {
     pub fatal_inst_ptr: u64,
     pub stuck_mask: u32,
     pub rearmed_mask: u32,
+    /// The FECS host interrupt bits ([`FECS_HOST_INT_STATUS`]) this pass cleared.
+    pub fecs_host_status: u32,
+    /// [`FECS_CTXSW_MAILBOX6`] read with the first FECS host interrupt of this pass.
+    pub fecs_mailbox6: u32,
 }
 
 impl ServiceOutcome {
@@ -1586,6 +1604,7 @@ impl ServiceOutcome {
             || self.non_replayable_mmu_fault.is_some()
             || self.fatal_xid != 0
             || self.stuck_mask != 0
+            || self.fecs_host_status != 0
     }
 }
 
@@ -2402,6 +2421,32 @@ impl StormGuardedServicer {
         Ok(())
     }
 
+    /// Clears the FECS host interrupt behind `PGRAPH_INTR_FECS_ERROR`, as stock's `_nv032475rm`
+    /// and nvgpu's `gk20a_gr_handle_fecs_error` do: read [`FECS_HOST_INT_STATUS`], keep it and
+    /// the ucode's error code (mailbox 6) for the log, write the bits to [`FECS_HOST_INT_CLEAR`].
+    /// Without this the summary bit comes back after its acknowledge and the storm breaker turns
+    /// PGRAPH off. Any bit but `CTXSW_INTR1` is an error of the context switch: the pass is
+    /// marked incomplete. An unreadable status clears nothing.
+    fn service_fecs_host_intr(
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+    ) -> Result<bool, NvStatus> {
+        let status = io.read32(FECS_HOST_INT_STATUS)?;
+        if status == 0 {
+            return Ok(true);
+        }
+        if is_pri_fault_word(status) {
+            return Ok(false);
+        }
+        if outcome.fecs_host_status == 0 {
+            let mailbox6 = io.read32(FECS_CTXSW_MAILBOX6)?;
+            outcome.fecs_mailbox6 = mailbox6;
+        }
+        outcome.fecs_host_status |= status;
+        io.write32(FECS_HOST_INT_CLEAR, status)?;
+        Ok(status & !FECS_HOST_INT_CTXSW_INTR1 == 0)
+    }
+
     /// Drains pending `PGRAPH_INTR` bits using at most `*budget` passes. Returns
     /// `Ok((drained, deferred, last_real_ex))` where `drained` is `true` when `PGRAPH_INTR`
     /// read `0` before exhausting budget, `deferred` is `true` when draining stopped BEFORE
@@ -2537,6 +2582,10 @@ impl StormGuardedServicer {
                     sink.record(summary, xid);
                 }
                 clear_res.map_err(PgraphClearPhaseError::status)?;
+            }
+            if (gr_intr & PGRAPH_INTR_FECS_ERROR) != 0 {
+                self.pgraph_fifo_restore_pending = true;
+                incomplete |= !Self::service_fecs_host_intr(io, outcome)?;
             }
             let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
             if other != 0 {
@@ -3286,6 +3335,11 @@ mod tests {
                 PFIFO_INTR_0 | PFIFO_INTR_RUNLIST | PGRAPH_INTR | MMU_FAULT_STATUS => {
                     let cur = self.get(offset);
                     self.regs.insert(offset, cur & !value);
+                    // The FECS summary bit follows the FECS host status, as on the chip.
+                    if offset == PGRAPH_INTR && self.get(FECS_HOST_INT_STATUS) != 0 {
+                        let cur = self.get(PGRAPH_INTR);
+                        self.set(PGRAPH_INTR, cur | PGRAPH_INTR_FECS_ERROR);
+                    }
                     if offset == PGRAPH_INTR
                         && value == PGRAPH_INTR_SW_METHOD
                         && let Some((intr, addr)) = self.after_sw.pop_front()
@@ -3302,12 +3356,80 @@ mod tests {
                     let cur = self.get(PMC_INTR_EN_0);
                     self.regs.insert(PMC_INTR_EN_0, cur & !value);
                 }
+                FECS_HOST_INT_CLEAR => {
+                    let cur = self.get(FECS_HOST_INT_STATUS);
+                    if !is_pri_fault_word(cur) {
+                        self.regs.insert(FECS_HOST_INT_STATUS, cur & !value);
+                    }
+                    self.regs.insert(offset, value);
+                }
                 _ => {
                     self.regs.insert(offset, value);
                 }
             }
             Ok(())
         }
+    }
+
+    /// A FECS host interrupt at the first context (Tesla P4, p4-fecs-start-9cd1ec702 run 2:
+    /// `PGRAPH_INTR = 0x80000`, then the storm breaker turned PGRAPH off). The service clears it
+    /// at `FECS_HOST_INT_STATUS`, so PGRAPH stays on and the status and mailbox 6 are reported.
+    #[test]
+    fn fecs_host_interrupt_is_cleared_at_its_source() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+        gpu.set(FECS_HOST_INT_STATUS, 0x0002_0000);
+        gpu.set(FECS_CTXSW_MAILBOX6, 0x0000_1234);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
+        assert_eq!(out.pgraph_serviced, PGRAPH_INTR_FECS_ERROR);
+        assert_eq!(
+            (out.fecs_host_status, out.fecs_mailbox6),
+            (0x0002_0000, 0x1234)
+        );
+        assert!(out.pgraph_incomplete);
+        assert!(out.should_note_irq_serviced(true));
+        assert_eq!(gpu.get(FECS_HOST_INT_CLEAR), 0x0002_0000);
+        assert_eq!(gpu.get(FECS_HOST_INT_STATUS), 0);
+        assert_eq!(gpu.get(PGRAPH_INTR), 0);
+        assert_eq!(gpu.get(PMC_INTR_EN_0), PMC_BIT_PGRAPH);
+    }
+
+    /// `CTXSW_INTR1` (CILP save done) is cleared the same way and is not an error.
+    #[test]
+    fn fecs_ctxsw_intr1_alone_is_not_an_error() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+        gpu.set(FECS_HOST_INT_STATUS, FECS_HOST_INT_CTXSW_INTR1);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.fecs_host_status, FECS_HOST_INT_CTXSW_INTR1);
+        assert!(!out.pgraph_incomplete);
+        assert_eq!(gpu.get(FECS_HOST_INT_STATUS), 0);
+        assert_eq!(gpu.get(PGRAPH_INTR), 0);
+    }
+
+    /// An unreadable FECS host status is not written back: the bit stays and the storm breaker
+    /// still turns PGRAPH off, as before.
+    #[test]
+    fn unreadable_fecs_host_status_clears_nothing() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+        gpu.set(FECS_HOST_INT_STATUS, 0xbadf_1201);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.fecs_host_status, 0);
+        assert!(!gpu.regs.contains_key(&FECS_HOST_INT_CLEAR));
+        assert_eq!(out.stuck_mask, PMC_BIT_PGRAPH);
     }
 
     #[test]
