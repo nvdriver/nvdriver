@@ -42,6 +42,10 @@ select or omit several tests. `--reps N` changes the sample count and
 incomplete capture. A timed-out worker stops the run and retains completed
 samples.
 
+These repetition counts apply to repeated measurements. Module cycling,
+LLM model load time, and LLM model size each use one sample regardless of
+`--reps`.
+
 Use `run --only managed_untouched` to measure allocation and free latency
 separately for a 64 MiB managed range that neither the CPU nor GPU touches.
 

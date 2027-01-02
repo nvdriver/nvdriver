@@ -32,6 +32,26 @@ COMPILE_TIMEOUT = 120
 PROBE_TIMEOUT = 30
 
 
+def parse_probe_output(output, arrays, filename):
+    lines = iter(output.splitlines())
+    methods = []
+    for arr, cls in arrays:
+        header = next(lines, "").split()
+        if len(header) != 2 or header[0] != arr or not header[1].isascii() or not header[1].isdecimal():
+            raise ValueError(f"missing or invalid probe header for {arr}")
+        count = int(header[1])
+        for _ in range(count):
+            try:
+                mid, size, flags, access = map(int, next(lines, "").split())
+            except ValueError as error:
+                raise ValueError(f"missing or invalid probe row for {arr}") from error
+            methods.append({"class": cls, "id": mid, "size": size, "flags": flags,
+                            "access": access, "file": filename})
+    if next(lines, None) is not None:
+        raise ValueError("unexpected rows after the last exported-method array")
+    return methods
+
+
 def extract(root: Path, jobs_dir: Path):
     rm = root.resolve() / "src/nvidia"  # the compiler runs in rm: every path handed to it is absolute
     methods, failed = [], []
@@ -49,10 +69,11 @@ def extract(root: Path, jobs_dir: Path):
         if not arrays:
             continue
         body = [f'#include "generated/{f.name}"', "#include <stdio.h>", "int main(void) {", "    unsigned i;"]
-        for arr, cls in arrays:
+        for arr, _ in arrays:
+            body.append(f'    printf("{arr} %zu\\n", sizeof({arr}) / sizeof({arr}[0]));')
             body.append(f"    for (i = 0; i < sizeof({arr}) / sizeof({arr}[0]); i++) {{")
             body.append(f"        const struct NVOC_EXPORTED_METHOD_DEF *m = &{arr}[i];")
-            body.append(f'        printf("{cls} %u %u %u %u\\n", (unsigned)m->methodId, (unsigned)m->paramSize, '
+            body.append('        printf("%u %u %u %u\\n", (unsigned)m->methodId, (unsigned)m->paramSize, '
                         "(unsigned)m->flags, (unsigned)m->accessRight);")
             body.append("    }")
         body += ["    return 0;", "}"]
@@ -89,11 +110,10 @@ def extract(root: Path, jobs_dir: Path):
         if run.returncode != 0:
             failed.append((f.name, f"probe exited with {run.returncode}"))
             continue
-        out = run.stdout
-        for line in out.splitlines():
-            cls, mid, size, flags, access = line.split()
-            methods.append({"class": cls, "id": int(mid), "size": int(size), "flags": int(flags),
-                            "access": int(access), "file": f.name})
+        try:
+            methods.extend(parse_probe_output(run.stdout, arrays, f.name))
+        except ValueError as error:
+            failed.append((f.name, str(error)))
     if not methods and not failed:
         failed.append((str(rm / "generated"), "no exported-method declarations found"))
     return methods, failed

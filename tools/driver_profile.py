@@ -19,9 +19,9 @@ own `--extract-only`, which runs the installer's own shell code: give it only a 
 NVIDIA publishes as `--run-sha256`, required, so a different file is refused before it runs), its
 `kernel-open/nvidia/nv-kernel.o_binary`, or tables already decoded. It writes
 `analysis/driver-profiles/<release>/` (every extracted fact, as JSON), the oracle vectors
-`src/nvidia/src/profile/v<release>/vectors/`, renders the Rust (`generate`) and writes the report
+`src/nvidia/src/profile/v<release_with_underscores>/vectors/`, renders the Rust (`generate`) and writes the report
 (`reports/driver-profiles/<release>.md`). `generate` renders every profile from `analysis/driver-profiles/*` without
-any source tree (`--check`: fail when a rendered file is stale; a step of its own, not part of `make check`).
+any source tree (`--check`: fail when a rendered file is stale; also run by `make check`).
 `registry` prints the releases the registry (`src/nvidia/src/profile.rs`) compiles in, oldest first, and fails unless
 its generated block is exactly what `generate` writes for them (the desktop scripts' supported releases,
 tools/desktop_release.sh). In a checkout without the Rust profile module (`src/nvidia/src/profile.rs`) `add`
@@ -968,10 +968,11 @@ def render_class_db(version: str, data: dict) -> str:
         "use crate::profile::ChipClasses;",
         "",
     ]
-    # chips with the same database, entry for entry (class, engine, name), share one array, named after the first
+    # Identical databases share an array named after the first chip in canonical order.
+    chip_order = sorted(data["chips"])
     shared, arrays = {}, []
     ids = gmc_class_db.chip_ids(data)
-    for chip in data["chips"]:
+    for chip in chip_order:
         rows = tuple(gmc_class_db.rows(data, chip))
         if rows not in shared:
             shared[rows] = chip
@@ -982,7 +983,7 @@ def render_class_db(version: str, data: dict) -> str:
         lines += [f"    ({value:#x}, {expr}), // {comment}" for value, expr, comment in rows]
         lines.append("];")
     lines += ["", f"pub static CHIPS: [ChipClasses; {len(data['chips'])}] = ["]
-    for chip in data["chips"]:
+    for chip in chip_order:
         array = shared[tuple(gmc_class_db.rows(data, chip))]
         lines.append(f'    ChipClasses {{ name: "{chip}", chip_id: {ids[chip]:#x}, classes: &{array} }},')
     lines += ["];", ""]
@@ -1009,7 +1010,7 @@ def nest(values: dict) -> dict:
 def render_struct(prefix: str, node: dict, indent: int) -> list:
     pad = " " * indent
     out = []
-    for key in node:
+    for key in sorted(node):
         path = f"{prefix}.{key}" if prefix else key
         v = node[key]
         if isinstance(v, dict):
@@ -1027,7 +1028,7 @@ def invariant_items(facts: dict) -> list:
     """The fixed invariants the release breaks: they need no earlier profile to compare with."""
     return [item("invariant", f"invariant:{k}",
                  f"`{k}` is {d['release']} (nvdriver's GMCAPI code is written for {d['nvdriver']})", True)
-            for k, d in facts.get("invariant_diffs", {}).items()]
+            for k, d in sorted(facts.get("invariant_diffs", {}).items())]
 
 
 def open_items(version: str) -> list:
@@ -1533,6 +1534,7 @@ def class_db_delta_items(version: str, base: str, new: dict, old: dict) -> list:
 
 
 def report_items(version: str, base: str) -> list:
+    check_base(version, base)
     items = []
     new_f, old_f = load(version, "facts.json"), load(base, "facts.json")
     # 1. data carried by the profile
@@ -1749,8 +1751,8 @@ def rpc_items(version: str, base: str) -> list:
             items.append(item("rpc", f"rpc:{kind}:{name}", f"`NV_VGPU_MSG_{kind[:-1].upper()}_{name}` {what}"
                               + (" (nvidia_rs sends it with a fixed number: port it)" if sent else ""), sent,
                               evidence={"base": [base, a.get(name)], "release": [version, b.get(name)]}))
-    od = {d["event"]: d for d in old["dispatch"]}
-    nd = {d["event"]: d for d in new["dispatch"]}
+    od = {d["event"]: {"body_sha256": None, **d} for d in old["dispatch"]}
+    nd = {d["event"]: {"body_sha256": None, **d} for d in new["dispatch"]}
 
     def structure(rpc, d):
         # the layout of the structure the handler reads: a decision on the handler is bound to it as well, and a
@@ -1768,10 +1770,16 @@ def rpc_items(version: str, base: str) -> list:
                               False, evidence=evidence))
             continue
         known = handled is None or name in handled
+        old_digest = a["body_sha256"] if a else None
+        new_digest = b["body_sha256"]
         what = ("newly dispatched" if a is None else
-                f"handler `{b['handler']}` body changed" if a["body_sha256"] != b["body_sha256"] else
+                f"handler `{a['handler']}` removed; event remains listed" if a["handler"] and not b["handler"] else
+                f"handler `{b['handler']}` added to existing event" if b["handler"] and not a["handler"] else
                 f"handler or structure changed ({a['handler']}/{a['structure']} -> {b['handler']}/{b['structure']})"
-                if a != b else f"structure `{b['structure']}` layout changed")
+                if (a["handler"], a["structure"]) != (b["handler"], b["structure"]) else
+                f"handler `{b['handler']}` body changed" if old_digest and new_digest and old_digest != new_digest else
+                f"structure `{b['structure']}` layout changed" if la != lb else
+                f"handler `{b['handler']}` body comparison unavailable (missing digest)")
         note = "" if known else " (not in gsp_event::HANDLED: port it)"
         items.append(item("rpc", f"rpc:dispatch:{name}", f"`{name}`: {what}{note}", True, evidence=evidence))
     for name, fields in sorted(required.items()):
@@ -1801,6 +1809,14 @@ def rpc_items(version: str, base: str) -> list:
         what = "removed" if lb is None else "new" if la is None else f"layout changed ({sa} -> {sb})"
         items.append(item("rpc", f"rpc:request:{prefix}", f"request `{prefix}` {what} (sender encodes the base layout)",
                           True, evidence={"base": [base, la], "release": lb}))
+    old_unlocked = set(old.get("bootup_unlocked", ()))
+    new_unlocked = set(new.get("bootup_unlocked", ()))
+    for name in sorted(old_unlocked ^ new_unlocked):
+        change = "added to" if name in new_unlocked else "removed from"
+        items.append(item("rpc", f"rpc:bootup-unlocked:{name}",
+                          f"`{name}` {change} the boot-time unlocked event list.", False,
+                          evidence={"base": [base, name in old_unlocked],
+                                    "release": [version, name in new_unlocked]}))
     # what kgspInitRm sends once GSP-RM answers (gsp_event::Boot)
     ba, bb = old.get("boot", {}), new.get("boot", {})
     for key in sorted(set(ba) | set(bb)):
@@ -1964,7 +1980,11 @@ def cmd_r580_heap(args) -> int:
     text = json.dumps(data, indent=1, sort_keys=True) + "\n"
     rel = R580_FW_HEAP_JSON.relative_to(ROOT)
     if args.check:
-        if R580_FW_HEAP_JSON.read_text() != text:
+        try:
+            existing = R580_FW_HEAP_JSON.read_text()
+        except FileNotFoundError:
+            die(f"{rel} is missing: run without --check")
+        if existing != text:
             die(f"{rel} differs from {tree}: run without --check")
         print(f"{rel}: current")
         return 0

@@ -61,6 +61,20 @@ class MatrixTests(unittest.TestCase):
     def check(self, rows):
         return qualify({"schema": 1, "candidate_commit": COMMIT, "architectures": rows}, self.root)
 
+    def test_deeply_nested_pinned_report_becomes_row_blocker(self):
+        a, b = self.row(0x17), self.row(0x19)
+        # Python 3.12's C JSON decoder has its own limit, above sys.getrecursionlimit().
+        depth = 200_000
+        raw = b'{"nested":' + b"[" * depth + b"0" + b"]" * depth + b"}"
+        path = self.root / "nested.json"
+        path.write_bytes(raw)
+        b["first_open"] = {"path": path.name, "sha256": hashlib.sha256(raw).hexdigest()}
+        result = self.check([a, b])
+        self.assertEqual(result["rows"][0]["blockers"], [])
+        self.assertEqual(result["rows"][1]["blockers"],
+                         ["nested.json: invalid JSON: evidence JSON is too deeply nested"])
+        self.assertFalse(result["passes_declared_checks"])
+
     def test_report_read_error_names_the_failed_evidence(self):
         row = self.row(0x17)
         name = row["parity"]["path"]

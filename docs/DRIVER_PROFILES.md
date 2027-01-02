@@ -151,12 +151,14 @@ On a machine that has the release's `.run` and network access to GitHub, with `g
 checks them first and names what is missing):
 
 ```sh
-git clone --branch <release> https://github.com/NVIDIA/open-gpu-kernel-modules /path/to/ogkm-<release>
-python3 tools/driver_profile.py add --ogkm /path/to/ogkm-<release> --run NVIDIA-Linux-x86_64-<release>.run \
-    --run-sha256 <NVIDIA's published sha256 of the .run>
+# Set release, ogkm_dir, installer and published_sha256 for the release before running:
+git clone --branch "$release" https://github.com/NVIDIA/open-gpu-kernel-modules "$ogkm_dir"
+python3 tools/driver_profile.py add --ogkm "$ogkm_dir" --run "$installer" \
+    --run-sha256 "$published_sha256"
 ```
 
-(`--nv-kernel <.run>/kernel-open/nvidia/nv-kernel.o_binary` or `--rmapi-tables <json>` instead of `--run`.)
+(`--nv-kernel <extracted-installer-dir>/kernel-open/nvidia/nv-kernel.o_binary` or
+`--rmapi-tables <json>` instead of `--run` and `--run-sha256`.)
 `--run` unpacks the installer with its own `--extract-only`, which executes the installer's shell code as the
 calling user: use only a `.run` downloaded from NVIDIA. `--run` therefore needs `--run-sha256`: `add` copies the
 file, hashes the copy, refuses it before execution when the digest differs, runs only the copy it hashed, and
@@ -370,3 +372,6 @@ checkout path with your local 580.178.04 source tree. Add `--check` to the
 
 `r580-heap` writes `analysis/r580_fw_heap.json`, the 580.178.04 `gsp_fw_heap.h` inputs of the no-profile heap
 (`R580_FW_HEAP`), compiled from that header alone: 580 has no GMCAPI headers for a full `add`.
+`r580-heap --check` requires that file to exist. If it is missing, the check
+prints the missing path on stderr and exits with status `1`; run `r580-heap` without `--check`
+with the same source checkout to create it.

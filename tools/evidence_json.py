@@ -29,5 +29,8 @@ def _float(value):
 
 
 def loads(raw):
-    return json.loads(raw, object_pairs_hook=_object,
-                      parse_constant=_constant, parse_float=_float)
+    try:
+        return json.loads(raw, object_pairs_hook=_object,
+                          parse_constant=_constant, parse_float=_float)
+    except RecursionError as exc:
+        raise ValueError("evidence JSON is too deeply nested") from exc

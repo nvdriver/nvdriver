@@ -1138,6 +1138,14 @@ class DriverBenchTest(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 bench.parse_args(["compare", "a", "b", "--min-effect", value])
 
+    def test_comparison_does_not_display_changes_as_exact_parity(self):
+        name = "warm_context_cycle_us"
+        baseline = capture("nvidia", {name: samples([10000] * 5)})
+        for value, ratio, verdict in ((9999, "0.9999", "better"), (10001, "1.0001", "worse")):
+            with self.subTest(value=value):
+                candidate = capture("nvidia_rs", {name: samples([value] * 5)})
+                self.assertIn(f"| {ratio}× | {verdict} |", bench.compare(baseline, candidate, min_effect=0))
+
     def test_compare_large_latency_regression_exceeds_spread_threshold(self):
         name = "warm_context_cycle_us"
         left = capture("nvidia", {name: samples([993] * 4 + [1040])})
@@ -1611,7 +1619,7 @@ class DriverBenchTest(unittest.TestCase):
             self.assertNotIn("p95", combined)
             self.assertIn("<td>10 ms</td><td>1.59 ms</td><td>0.159× better</td>", combined)
             self.assertIn("<td>0.500× worse</td>", combined)
-            self.assertIn("<td>2 M pages/s</td><td>2 M pages/s</td><td>1.000× noise</td>", combined)
+            self.assertIn("<td>2 M pages/s</td><td>2 M pages/s</td><td>1.0005× noise</td>", combined)
             self.assertIn("<td>1 ms</td><td>n/a <sup>[1]</sup></td><td>n/a <sup>[1]</sup></td>", combined)
             self.assertIn("1. CUDA context creation failed (cuda error 999)", combined)
             self.assertEqual(combined.count("CUDA context creation failed"), 1)

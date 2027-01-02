@@ -375,7 +375,8 @@ stock sends 0 to GSP-RM needs a capture.
   ROUTE_TO_PHYSICAL), i.e. the kernel side's own control there too. `abi_tests` asserts this now; the next
   `nvidia-smi -q` parity checks the bytes.
 - *For a new release (the user, e.g. 621.73.03):* `python3 tools/driver_profile.py add --ogkm
-  <open-gpu-kernel-modules@621.73.03> --run NVIDIA-Linux-x86_64-621.73.03.run`, then work off
+  <open-gpu-kernel-modules@621.73.03> --run NVIDIA-Linux-x86_64-621.73.03.run
+  --run-sha256 <published-sha256>`, then work off
   `reports/driver-profiles/621.73.03.md` (docs/DRIVER_PROFILES.md).
 - *Open point (unchanged):* the GMCAPI path sends `NVGMC_SI_KERNEL_DRIVER_CHANGELIST` = the last official
   changelist while the RM API reports `changelistNumber` 0; whether stock sends 0 to GSP-RM needs a capture.

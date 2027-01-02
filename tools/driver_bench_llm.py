@@ -521,6 +521,12 @@ def parse_llama_bench(payload, reps):
         values = row.get("samples_ts")
         if name in rates or not isinstance(values, list) or len(values) != reps:
             raise ValueError(f"expected one llama-bench row with {reps} samples for {name}")
+        if "samples_ns" in row:
+            runtimes = row["samples_ns"]
+            if not isinstance(runtimes, list) or len(runtimes) != reps:
+                raise ValueError(f"expected {reps} runtime samples for {name}")
+            for runtime in runtimes:
+                number(runtime, f"{name} runtime")
         rates[name] = [number(value, name) for value in values]
     if set(rates) != set(RATES.values()):
         raise ValueError("llama-bench JSON is missing pp512 or tg128")
