@@ -815,7 +815,10 @@ def main(argv=None):
     parser, fuzz = {}, None
     if any(c in PARSER_CHECKS for c in checks):
         if a.parser_jsonl:
-            src = Path(a.parser_jsonl).read_text()
+            try:
+                src = Path(a.parser_jsonl).read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                ap.error(f"cannot read parser output {a.parser_jsonl}: {exc}")
         else:
             try:
                 with staging() as (tmp, lock):
@@ -833,10 +836,25 @@ def main(argv=None):
             except (OSError, subprocess.CalledProcessError) as e:
                 print(f"harness failed: {e}", file=sys.stderr)
                 return 2
-        for line in src.splitlines():
+        source = a.parser_jsonl or "harness output"
+        for lineno, line in enumerate(src.splitlines(), 1):
             if line.strip():
-                r = json.loads(line)
-                parser[r.pop("key")] = r
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    ap.error(f"{source}:{lineno}:{exc.colno}: invalid JSON: {exc.msg}")
+                except RecursionError:
+                    ap.error(f"{source}:{lineno}: JSON nesting too deep")
+                except ValueError as exc:
+                    ap.error(f"{source}:{lineno}: invalid JSON value: {exc}")
+                if not isinstance(r, dict):
+                    ap.error(f"{source}:{lineno}: expected a JSON object")
+                key = r.pop("key", None)
+                if not isinstance(key, str):
+                    ap.error(f"{source}:{lineno}: missing or non-string key")
+                if key in parser:
+                    ap.error(f"{source}:{lineno}: duplicate parser result for {key!r}")
+                parser[key] = r
     del staged
     # ---- compare
     summary = {c: {} for c in checks}
