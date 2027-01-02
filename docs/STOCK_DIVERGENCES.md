@@ -7301,10 +7301,12 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **nvdriver:** `memory_switch_steps` gives a reason (`SwitchRefusal`) and no step when a board, a register or the state
   needs such a part. With `UnflaggedBits` it also refuses a register that holds another value than stock writes, in a
   field that no row of the board uses. What stock does in that case is not known.
-  It does not know if a display head is active: the steps are those of stock for a card that shows no picture.
+  The waits for an active display head are **left out, not refused**: the calculation does not know if a head shows a
+  picture, so the caller gets the steps of stock for a card that shows none.
 - **Why:** a wrong step in a memory clock switch can stop the card, and these parts have no comparison with stock.
 - **Stock's likely reason:** stock supports all boards.
-- **Suspect it when:** a caller gets a `SwitchRefusal` for a switch that stock can do.
+- **Suspect it when:** a caller gets a `SwitchRefusal` for a switch that stock can do. Or the picture flickers or is lost,
+  or the switch fails, when a caller runs these steps while a display head shows a picture.
 - **Code:** `src/nvidia/src/gpu/vbios_memclk/switch.rs` (`SwitchRefusal`, comment `stock divergence SD-5505`).
 - **Status:** open. Nothing calls the calculation yet.
 
