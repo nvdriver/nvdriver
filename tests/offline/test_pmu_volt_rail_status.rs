@@ -6536,11 +6536,13 @@ fn missing_runtime_vbios_keeps_probe_power_limits_while_parsed_tables_update_the
     // 3) Parsed VBIOS with PWR_POLICY TGP (100/250/250 W) publishes those limits.
     let mut rom = PmuVbios::with_fan_policy(0).0;
     rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x280u32.to_le_bytes());
-    rom[0x280..0x28b].copy_from_slice(&[0x30, 0x0b, 14, 1, 0, 0, 0, 0, 0, 0, 0]);
-    rom[0x28b..0x28d].copy_from_slice(&[1, 0]);
-    rom[0x28d..0x291].copy_from_slice(&100_000u32.to_le_bytes());
-    rom[0x291..0x295].copy_from_slice(&250_000u32.to_le_bytes());
-    rom[0x295..0x299].copy_from_slice(&250_000u32.to_le_bytes());
+    // Power Policy Table 3.0: minimum 0x1e-byte header, one 14-byte row after it.
+    rom[0x280..0x29e].fill(0);
+    rom[0x280..0x284].copy_from_slice(&[0x30, 0x1e, 14, 1]);
+    rom[0x29e..0x2a0].copy_from_slice(&[1, 0]);
+    rom[0x2a0..0x2a4].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[0x2a4..0x2a8].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[0x2a8..0x2ac].copy_from_slice(&250_000u32.to_le_bytes());
     *io.state.pmu_vbios.borrow_mut() = Some(PmuVbios(rom));
     let _ = publish_vbios_limits_and_vf(&mut io);
     assert_eq!(VBIOS_LIMIT_OPS.with(|v| v.borrow().clone()), vec![None, Some((100_000, 250_000, 250_000))]);
