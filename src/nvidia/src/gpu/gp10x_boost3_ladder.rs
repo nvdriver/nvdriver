@@ -43,6 +43,10 @@ pub const fn above_rated(current: OperatingPoint, rated: OperatingPoint) -> bool
         || current.rail.target_uv > rated.rail.target_uv
 }
 
+const fn slaves_exceed_gpc(clocks: FllClocks) -> bool {
+    clocks.xbar_khz > clocks.gpc_khz || clocks.sys_khz > clocks.gpc_khz
+}
+
 const fn rail_supports(rail: LogicRail, required: LogicRail) -> bool {
     rail.target_uv >= required.target_uv && rail.minimum_uv >= required.minimum_uv
 }
@@ -275,14 +279,18 @@ where
 /// 1. Normal transition to `rated` (descending clocks, then rated voltage).
 /// 2. Two-phase fallback: lower clocks to `rated.clocks` at `current.upper_bound.rail`, then
 ///    lower rail to `rated.rail`.
-/// 3. Last resort: `restore_baseline` (safe P8 idle clocks/voltage, plus MCLK P8 if active),
-///    returning the confirmed baseline [`OperatingPoint`] so `current` stays accurate.
+/// 3. Last resort: `restore_baseline`, a **rail-first** safe P8 reset (the callback establishes
+///    a rail `>= expected_baseline.rail` *before* programming P8 clocks `<= expected_baseline.clocks`,
+///    plus MCLK P8 if active), returning the confirmed baseline [`OperatingPoint`] validated by
+///    `is_safe_baseline` so `current` stays accurate.
 ///
-/// Both clocks-first recovery paths (stages 1 and 2) require `current.lower_bound.rail`
-/// to meet or exceed `rated.rail`, so rated clocks are never programmed at an unverified or
-/// undervolted rail. When the rail lower bound is insufficient, recovery escalates straight
-/// to stage 3 (`restore_baseline`). If `restore_baseline` fails, `lower_bound.rail` is
-/// invalidated because partial baseline restoration may have lowered the live rail.
+/// Clocks-first recovery stages (1 and 2) are strictly non-raising (`current.lower_bound.clocks
+/// >= rated.clocks`) and require `current.lower_bound.rail` to support `rated.rail`, so rated
+/// clocks are never programmed at an unverified or undervolted rail. When the clock or rail
+/// lower bound is insufficient (including after a partial failure or from below-P8 clocks),
+/// recovery skips stages 1-2 and escalates straight to stage 3's rail-first P8 restoration.
+/// If `restore_baseline` fails or returns a point violating `is_safe_baseline`, confirmed bounds
+/// are invalidated (`[ZERO_POINT, MAX_POINT]`).
 #[allow(clippy::too_many_arguments)]
 pub fn execute_fail_closed_step_down<C, T, F, V, R, P>(
     ctx: &mut C,
@@ -480,15 +488,16 @@ fn build_ladder_point(
     let sys_khz = slave_frequency(fll, SYS2CLK, rounded_u16, sys_ratio, sys_bounds)?;
     // Match `derive_pstate_operating_point(..., cap_gpc_slaves: true)`: reject generated ladder
     // points whose P0-clamped XBAR or SYS slave clock would exceed GPC.
-    if xbar_khz > gpc_khz || sys_khz > gpc_khz {
+    let clocks = FllClocks {
+        gpc_khz,
+        xbar_khz,
+        sys_khz,
+    };
+    if slaves_exceed_gpc(clocks) {
         return Err(NvStatus::NOT_SUPPORTED);
     }
     Ok(OperatingPoint {
-        clocks: FllClocks {
-            gpc_khz,
-            xbar_khz,
-            sys_khz,
-        },
+        clocks,
         rail: LogicRail {
             target_uv,
             minimum_uv,
@@ -675,8 +684,7 @@ impl Boost3Ladder {
             || rated_peak.clocks.gpc_khz > max_gpc_khz
             || !in_domain_bounds(rated_peak.clocks.xbar_khz, xbar_bounds)
             || !in_domain_bounds(rated_peak.clocks.sys_khz, sys_bounds)
-            || rated_peak.clocks.xbar_khz > rated_peak.clocks.gpc_khz
-            || rated_peak.clocks.sys_khz > rated_peak.clocks.gpc_khz
+            || slaves_exceed_gpc(rated_peak.clocks)
         {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -715,7 +723,24 @@ impl Boost3Ladder {
                 } else {
                     match pt_vid_uv {
                         Ok(vid_uv) if vid_uv <= rated_peak.rail.target_uv => {
-                            if !saw_above_rated_over_volt && gpc_khz >= rated_peak.clocks.gpc_khz {
+                            if !saw_above_rated_over_volt
+                                && !rated_covered
+                                && gpc_khz >= rated_peak.clocks.gpc_khz
+                            {
+                                let expected_rated = build_ladder_point(
+                                    fll,
+                                    rated_peak.clocks.gpc_khz / 1000,
+                                    xbar_ratio,
+                                    sys_ratio,
+                                    xbar_bounds,
+                                    sys_bounds,
+                                    rated_peak.rail.target_uv,
+                                    rated_peak.rail.minimum_uv,
+                                )
+                                .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+                                if expected_rated.clocks != rated_peak.clocks {
+                                    return Err(NvStatus::INVALID_ARGUMENT);
+                                }
                                 rated_covered = true;
                             }
                         }
@@ -887,15 +912,28 @@ pub fn select_refreshed_rated_point(
 /// Select the single validated rated operating point shared by acquire, voltage-cap
 /// validation, and fail-closed recovery.
 ///
-/// When Boost 3.0 is present, returns the ladder's anchored rated entry (falling back to
-/// `stored_rated` only when the ladder is empty), never reverting to the cold-boot
-/// `peak_bound`. When Boost 3.0 is absent, returns `peak_bound`.
+/// When Boost 3.0 is present, returns the ladder's anchored rated entry only if it is
+/// consistent with `stored_rated` (clocks at or below `stored_rated` and rail supporting
+/// `stored_rated.rail`), and otherwise falls back to `stored_rated` so a stale cold ladder
+/// can never shadow a warmer or lower-clock refreshed `stored_rated`. Never reverts to the
+/// cold-boot `peak_bound` while Boost 3.0 is present; returns `peak_bound` when Boost 3.0 is
+/// absent.
 pub fn select_rated_operating_point(
     peak_bound: OperatingPoint,
     boost3: Option<(&Boost3Ladder, OperatingPoint)>,
 ) -> OperatingPoint {
     match boost3 {
-        Some((ladder, stored_rated)) => ladder.rated_point().unwrap_or(stored_rated),
+        Some((ladder, stored_rated)) => match ladder.rated_point() {
+            Some(ladder_rated)
+                if ladder_rated.clocks.gpc_khz <= stored_rated.clocks.gpc_khz
+                    && ladder_rated.clocks.xbar_khz <= stored_rated.clocks.xbar_khz
+                    && ladder_rated.clocks.sys_khz <= stored_rated.clocks.sys_khz
+                    && rail_supports(ladder_rated.rail, stored_rated.rail) =>
+            {
+                ladder_rated
+            }
+            _ => stored_rated,
+        },
         None => peak_bound,
     }
 }
@@ -1462,12 +1500,12 @@ mod tests {
         );
         assert!(ladder.is_empty());
 
-        // When generated steps have slave ratio > 100% (xbar > gpc, rejected by
-        // `build_ladder_point`), a valid FLL-grid rated anchor is still preserved cleanly.
+        // When the covering VBIOS clock program's slave ratio > 100% (xbar > gpc, rejected by
+        // `build_ladder_point`), the program cannot produce `rated` and must fail closed.
         let mut high_ratio_rom = rom.clone();
         high_ratio_rom[0x688 + 14] = 105; // XBAR ratio = 105% of GPC -> exceeds GPC on all steps
-        let n_kept = ladder
-            .populate_from_curve(
+        assert_eq!(
+            ladder.populate_from_curve(
                 &high_ratio_rom,
                 &fll_group,
                 &status,
@@ -1475,11 +1513,10 @@ mod tests {
                 rated,
                 152_000,
                 950_000,
-            )
-            .unwrap();
-        assert_eq!(n_kept, 1);
-        assert_eq!(ladder.rated_idx(), 0);
-        assert_eq!(ladder.rated_point(), Some(rated));
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
 
         // Sub-rated base VF row sitting just below `rated` clock at `rated` voltage (row 38 =
         // 3090 MHz @ 843.75 mV vs rated 3164 MHz @ 843.75 mV) MUST NOT be promoted into Pass 2
@@ -1660,6 +1697,26 @@ mod tests {
                 high_xbar_rated,
                 0,
                 950_000,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
+
+        // Inflated rated slave clock (`xbar_khz == gpc_khz` > VBIOS 97% ratio `3_062_000`) MUST
+        // be rejected by the covering-row ratio check even when `vrel_uv == rated.rail.target_uv`
+        // prevents Pass 2 from emitting any boost rungs.
+        let mut inflated_xbar_no_boost = rated_3164;
+        inflated_xbar_no_boost.clocks.xbar_khz = rated_3164.clocks.gpc_khz;
+        assert!(!slaves_exceed_gpc(inflated_xbar_no_boost.clocks));
+        assert_eq!(
+            ladder.populate_from_curve(
+                &rom,
+                &fll_group,
+                &status,
+                &test_regulator(),
+                inflated_xbar_no_boost,
+                0,
+                rated_3164.rail.target_uv,
             ),
             Err(NvStatus::INVALID_ARGUMENT)
         );
@@ -2279,6 +2336,19 @@ mod tests {
             test_vid_grid_ok,
         );
         assert_eq!(refreshed, warm_live);
+        // Ordering A: `stored_rated` updated before the ladder is rebuilt -> stale cold ladder
+        // entry (843.75 mV) must be rejected in favor of warm `stored_rated` (862.5 mV).
+        assert_eq!(
+            select_rated_operating_point(boot_peak, Some((&ladder, refreshed))),
+            warm_live
+        );
+        // Downward-clock `stored_rated` before ladder rebuild -> stale higher-clock ladder rejected.
+        let lower_stored = test_point(2_000_000, 862_500);
+        assert_eq!(
+            select_rated_operating_point(boot_peak, Some((&ladder, lower_stored))),
+            lower_stored
+        );
+        // Ordering B: ladder rebuilt before `stored_rated` is overwritten -> warm ladder wins.
         ladder
             .populate_from_curve(
                 &rom,
@@ -2957,6 +3027,26 @@ mod tests {
             FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
         );
         assert_eq!(bp8_cur, TrackedOperatingPoint::baseline(baseline));
+
+        // Successful direct rail-first baseline restoration from below-P8 clocks (900 MHz):
+        // skips clocks-first stages 1-2 and confirms the validated P8 baseline.
+        let mut bp8_ok_cur = TrackedOperatingPoint::confirmed(below_p8);
+        let bp8_ok_out = execute_fail_closed_step_down(
+            &mut (),
+            &mut bp8_ok_cur,
+            rated,
+            baseline,
+            |_| false,
+            |_, _| unreachable!("must not run clocks-first transition from below P8"),
+            |_, _| unreachable!("must not run clocks-first fallback from below P8"),
+            |_, _| unreachable!(),
+            |_| Ok(baseline),
+        );
+        assert_eq!(
+            bp8_ok_out,
+            FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
+        );
+        assert_eq!(bp8_ok_cur, TrackedOperatingPoint::baseline(baseline));
         assert_eq!(bp8_log, std::vec!["baseline"]);
 
         // 3d. Failed baseline restoration from boosted state invalidates `lower_bound.rail`,
