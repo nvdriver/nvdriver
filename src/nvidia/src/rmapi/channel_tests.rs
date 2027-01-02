@@ -941,7 +941,7 @@ impl OsMemory for TestOs {
         _: u32,
         offset: u64,
         _length: u64,
-        _write_only: bool,
+        _access: crate::rmapi::memory::RegisterAccess,
         _descriptor: i32,
     ) -> Result<u64, NvStatus> {
         Ok(0xec00_0000 + offset)

@@ -11227,9 +11227,23 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         size: u64,
         backing: Backing,
     ) {
+        if let Backing::Register {
+            offset,
+            bytes,
+            access,
+            ..
+        } = backing
+        {
+            if access == memory::RegisterAccess::ReadWrite
+                && !self.memory.has_register_window(gpu, offset, bytes)
+            {
+                os.retire_register_window(gpu, offset, bytes);
+            }
+            return;
+        }
         if matches!(
             backing,
-            Backing::Virtual { .. } | Backing::QuarantinedVirtual { .. } | Backing::Register { .. }
+            Backing::Virtual { .. } | Backing::QuarantinedVirtual { .. }
         ) {
             return;
         }
@@ -16608,7 +16622,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         object: &ObjectRef,
         offset: u64,
         bytes: u64,
-        write_only: bool,
+        access: memory::RegisterAccess,
         bar1: bool,
         compat_window: bool,
     ) -> NvStatus {
@@ -16618,6 +16632,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
+        use crate::gpu::display::DisplayProfile;
+        if access == memory::RegisterAccess::ReadWrite
+            && DisplayProfile::is_register_window_display_class(object.class)
+            && (self
+                .classes
+                .memory
+                .has_register_window(device.gpu_id, offset, bytes)
+                || self.os.register_window_busy(device.gpu_id, offset, bytes))
+        {
+            return status::STATE_IN_USE;
+        }
         // Allow usermode / subdevice-master register windows on all real NVIDIA architectures.
         if !self
             .gpus
@@ -16639,7 +16664,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 backing: Backing::Register {
                     offset,
                     bytes,
-                    write_only,
+                    access,
                     bar1,
                     compat_window,
                 },
@@ -18744,11 +18769,24 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         st
     }
 
-    fn ancestor_allows_display_class(&mut self, object: &ObjectRef) -> bool {
-        self.classes
-            .ancestor_device(object.client, object.parent)
-            .and_then(|d| self.gpus.facts_mut(d.gpu_id))
-            .is_some_and(|f| f.allows_display_rm_class(object.class))
+    /// Checks whether the ancestor device admits `object.class`, returning `None` when refused
+    /// or `Some(matches_fixed_aperture)` indicating whether the GPU's `DisplayProfile` implements
+    /// the local fixed BAR0 aperture for `object.class`.
+    fn ancestor_display_fixed_aperture(&mut self, object: &ObjectRef) -> Option<bool> {
+        let d = self.classes.ancestor_device(object.client, object.parent)?;
+        let f = self.gpus.facts_mut(d.gpu_id)?;
+        if !f.allows_display_rm_class(object.class) {
+            return None;
+        }
+        let is_evo = crate::gpu::display::DisplayProfile::is_evo_sf_user_class(object.class);
+        let matches_profile = f.display_profile().is_some_and(|p| {
+            if is_evo {
+                !p.is_nvdisplay
+            } else {
+                p.is_nvdisplay
+            }
+        });
+        Some(matches_profile)
     }
 }
 
@@ -18838,46 +18876,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         );
         let is_disp_obj_class =
             crate::gpu::display::DisplayProfile::is_display_rm_class(object.class)
-                && !matches!(
+                && !crate::gpu::display::DisplayProfile::is_register_window_display_class(
                     object.class,
-                    0xc371
-                        | 0xc671
-                        | 0xc771
-                        | 0xc971
-                        | 0xca71
-                        | 0xcb71
-                        | 0xc373
-                        | 0xc573
-                        | 0xc673
-                        | 0xc773
-                        | 0xc973
-                        | 0xca73
-                        | 0xcb73
-                        | 0xc37d
-                        | 0xc57d
-                        | 0xc67d
-                        | 0xc77d
-                        | 0xc97d
-                        | 0xca7d
-                        | 0xcb7d
-                        | 0xc37e
-                        | 0xc57e
-                        | 0xc67e
-                        | 0xc97e
-                        | 0xca7e
-                        | 0xcb7e
-                        | 0xc37b
-                        | 0xc57b
-                        | 0xc67b
-                        | 0xc97b
-                        | 0xca7b
-                        | 0xcb7b
-                        | 0xc37a
-                        | 0xc57a
-                        | 0xc67a
-                        | 0xc97a
-                        | 0xca7a
-                        | 0xcb7a
                 );
         if is_gsp_only_class || is_disp_obj_class {
             if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
@@ -19085,7 +19085,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .and_then(|d| self.gpus.facts_mut(d.gpu_id))
                     .and_then(|f| f.bars)
                     .map_or(0x100_0000, |b| b.bar0_size.max(0x100_0000));
-                self.register_window(object, 0, bar0_size, false, false, true)
+                self.register_window(
+                    object,
+                    0,
+                    bar0_size,
+                    memory::RegisterAccess::ReadOnly,
+                    false,
+                    true,
+                )
             }
             // `NV01_MEMORY_LOCAL_USER` (`0xc2`, `_rmAllocMemoryLocalUser`): full-FB alias handle
             // returning FB byte length in `params[0..8]` without reserving VRAM heap.
@@ -19129,44 +19136,68 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let base = if is_gsp { 0xbb_0000 } else { 0x81_0000 };
                 // NV_HOPPER_USERMODE_A_PARAMS: bBar1Mapping, bPriv
                 let bar1 = object.class >= 0xc661 && params.first().is_some_and(|b| *b != 0);
-                self.register_window(object, base, 0x1_0000, true, bar1, false)
+                self.register_window(
+                    object,
+                    base,
+                    0x1_0000,
+                    memory::RegisterAccess::WriteOnly,
+                    bar1,
+                    false,
+                )
             }
-            // NvDisplay `DispSfUser` (`*71`, `kdispGetDisplaySfUserBaseAndSize_v03_00`: BAR0 0x6f0000, 4 KiB)
-            // and `DispCapabilities` (`*73`, `kdispGetDisplayCapsBaseAndSize_v03_00`: BAR0 0x640000, 4 KiB).
-            0xc371 | 0xc671 | 0xc771 | 0xc971 | 0xca71 | 0xcb71 => {
-                if !self.ancestor_allows_display_class(object) {
+            // Fixed 4 KiB display BAR0 windows: EVO `DispSfUser` (0x690000 `_nv040108rm`),
+            // NvDisplay `DispSfUser` (0x6f0000 `_nv040109rm`), and NvDisplay `DispCapabilities`
+            // (0x640000). If a GSP-RM GPU requests a mismatched family's window (e.g. EVO
+            // `DispSfUser` on an NvDisplay GPU), preserve the non-mappable `BinaryApi` path.
+            cls if crate::gpu::display::DisplayProfile::fixed_register_window_base(cls)
+                .is_some() =>
+            {
+                let Some(matches_profile) = self.ancestor_display_fixed_aperture(object) else {
                     return status::NOT_SUPPORTED;
+                };
+                if !matches_profile {
+                    return self.child(object, Kind::BinaryApi);
                 }
-                self.register_window(object, 0x6f_0000, 0x1000, false, false, false)
+                let base =
+                    crate::gpu::display::DisplayProfile::fixed_register_window_base(cls).unwrap();
+                self.register_window(
+                    object,
+                    u64::from(base),
+                    u64::from(crate::gpu::display::display_channels::regs::NV_UDISP_CHANNEL_STRIDE),
+                    if crate::gpu::display::DisplayProfile::is_capabilities_class(cls) {
+                        memory::RegisterAccess::ReadOnly
+                    } else {
+                        memory::RegisterAccess::ReadWrite
+                    },
+                    false,
+                    false,
+                )
             }
-            0xc373 | 0xc573 | 0xc673 | 0xc773 | 0xc973 | 0xca73 | 0xcb73 => {
-                if !self.ancestor_allows_display_class(object) {
-                    return status::NOT_SUPPORTED;
-                }
-                self.register_window(object, 0x64_0000, 0x1000, false, false, false)
-            }
-            // NvDisplay Core / Window / WindowImm / CursorImm channels: register BAR0 user-area
-            // window (`_nv040100rm`) so kernel/userspace `NvRmMapMemory` maps PUT/GET registers.
-            0xc37d | 0xc57d | 0xc67d | 0xc77d | 0xc97d | 0xca7d | 0xcb7d | 0xc37e | 0xc57e
-            | 0xc67e | 0xc97e | 0xca7e | 0xcb7e | 0xc37b | 0xc57b | 0xc67b | 0xc97b | 0xca7b
-            | 0xcb7b | 0xc37a | 0xc57a | 0xc67a | 0xc97a | 0xca7a | 0xcb7a => {
+            // EVO (`0x947d`..`0x987d`, `0x927c`, `0x917e`, `0x917b`, `0x917a`) and NvDisplay
+            // (`0xc37d`..`0xcb7a`) display channels: register the BAR0 user-area window
+            // (`_nv040098rm`/`_nv040099rm` for EVO, `_nv040100rm` for NvDisplay) so
+            // kernel/userspace `NvRmMapMemory` maps PUT/GET registers.
+            cls if crate::gpu::display::DisplayProfile::is_evo_channel_class(cls)
+                || crate::gpu::display::DisplayProfile::is_nvdisp_channel_class(cls) =>
+            {
                 let Some(d) = self.classes.ancestor_device(object.client, object.parent) else {
                     return status::NOT_SUPPORTED;
                 };
-                let (allowed, is_gsp, head_mask, window_mask) = self
+                let (allowed, is_gsp, family, head_mask, window_mask) = self
                     .gpus
                     .facts_mut(d.gpu_id)
-                    .map_or((false, false, 0, 0), |f| {
+                    .map_or((false, false, None, 0, 0), |f| {
                         let is_gsp = f.uses_gsp_rm();
+                        let prof = f.display_profile();
                         let (hmask, wmask) = if is_gsp {
                             (0xff, 0xffff_ffff)
                         } else {
-                            f.display_profile()
-                                .map_or((0, 0), |p| (p.head_mask(), p.window_mask()))
+                            prof.map_or((0, 0), |p| (p.head_mask(), p.window_mask()))
                         };
                         (
                             f.allows_display_rm_class(object.class),
                             is_gsp,
+                            prof.map(|p| p.family),
                             hmask,
                             wmask,
                         )
@@ -19174,23 +19205,40 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if !allowed {
                     return status::NOT_SUPPORTED;
                 }
-                use crate::gpu::display::display_channels::{
-                    nvdisp_user_area, nvdisp_v0300_channel_num, DispChannelClass,
+                use crate::gpu::display::{
+                    display_channels::{
+                        nvdisp_user_area, nvdisp_v0300_channel_num, DispChannelClass,
+                        NV_ERR_NOT_SUPPORTED,
+                    },
+                    pdisp_evo::evo_channel_user_area,
+                    DisplayProfile,
                 };
                 let inst = if params.len() >= 4 { get(params, 0) } else { 0 };
-                let area = DispChannelClass::from_rm_class(object.class).and_then(|cls| {
-                    nvdisp_v0300_channel_num(cls, inst, head_mask, window_mask)
-                        .map(|ch| nvdisp_user_area(cls, ch))
+                let is_evo = DisplayProfile::is_evo_channel_class(cls);
+                let area = DispChannelClass::from_rm_class(cls).and_then(|dcls| {
+                    if is_evo {
+                        let Some(fam) = family else {
+                            return Err(NV_ERR_NOT_SUPPORTED);
+                        };
+                        evo_channel_user_area(fam, dcls, inst, head_mask).map(|(_, a)| a)
+                    } else {
+                        nvdisp_v0300_channel_num(dcls, inst, head_mask, window_mask)
+                            .map(|ch| nvdisp_user_area(dcls, ch))
+                    }
                 });
                 let st = match area {
-                    Ok(a) if a.size != 0 => self.register_window(
-                        object,
-                        u64::from(a.offset),
-                        u64::from(a.size),
-                        false,
-                        false,
-                        false,
-                    ),
+                    Ok(a) if a.size != 0 => {
+                        let off = u64::from(a.offset);
+                        let sz = u64::from(a.size);
+                        self.register_window(
+                            object,
+                            off,
+                            sz,
+                            memory::RegisterAccess::ReadWrite,
+                            false,
+                            false,
+                        )
+                    }
                     Ok(_) | Err(_) if is_gsp => self.child(object, Kind::BinaryApi),
                     Ok(_) => return status::INVALID_ARGUMENT,
                     Err(code) => return NvStatus(code),
@@ -19331,9 +19379,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
-            memory::CLASS_SUBDEVICE_MASTER => {
-                self.register_window(object, 0, 0x1000, false, false, false)
-            }
+            memory::CLASS_SUBDEVICE_MASTER => self.register_window(
+                object,
+                0,
+                0x1000,
+                memory::RegisterAccess::ReadOnly,
+                false,
+                false,
+            ),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
             channel::CLASS_CHANNEL

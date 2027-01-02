@@ -3819,7 +3819,7 @@ pub trait OsMemory {
         _gpu: u32,
         _offset: u64,
         _length: u64,
-        _write_only: bool,
+        _access: RegisterAccess,
         _descriptor: i32,
     ) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
@@ -3836,6 +3836,11 @@ pub trait OsMemory {
     ) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
+    /// A writable BAR0 mapping can survive its RM handle.
+    fn register_window_busy(&mut self, _gpu: u32, _offset: u64, _bytes: u64) -> bool {
+        false
+    }
+    fn retire_register_window(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
     /// Hardware: the end of a BAR0 register-window mapping.
     fn unmap_register(&mut self, _gpu: u32, _address: u64) {}
     /// Stores `bytes` at byte `offset` of a page allocation through its kernel mapping
@@ -4103,6 +4108,15 @@ impl OsMemory for NoOs {
     fn unmap_video(&mut self, _: u32, _: u64) {}
 }
 
+/// Protection bits passed to the OS for register mappings.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisterAccess {
+    ReadOnly = 1,
+    WriteOnly = 2,
+    ReadWrite = 3,
+}
+
 /// What a memory object holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backing {
@@ -4120,7 +4134,7 @@ pub enum Backing {
     Register {
         offset: u64,
         bytes: u64,
-        write_only: bool,
+        access: RegisterAccess,
         /// The client asked for the doorbell in BAR1 (`NV_HOPPER_USERMODE_A_PARAMS.bBar1Mapping`).
         bar1: bool,
         /// `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`): non-admin clients may only map
@@ -9144,6 +9158,21 @@ impl<A: RmAlloc> Table<A> {
             .iter()
             .flatten()
             .any(|object| object.client == client && object.gpu == gpu_id)
+    }
+    /// Returns true if any live object on `gpu_id` currently holds the exact BAR0
+    /// register window `[offset, offset + bytes)`.
+    pub fn has_register_window(&self, gpu_id: u32, offset: u64, bytes: u64) -> bool {
+        self.objects.iter().flatten().any(|object| {
+            object.gpu == gpu_id
+                && matches!(
+                    object.backing,
+                    Backing::Register {
+                        offset: o,
+                        bytes: b,
+                        ..
+                    } if o == offset && b == bytes
+                )
+        })
     }
     pub fn find_mut(&mut self, client: u32, handle: u32) -> Option<&mut Object> {
         let slot = self.obj_slot(client, handle)?;
@@ -15408,7 +15437,7 @@ pub(super) mod tests {
         register.backing = Backing::Register {
             offset: 0,
             bytes: PAGE_4K,
-            write_only: false,
+            access: RegisterAccess::ReadOnly,
             bar1: false,
             compat_window: false,
         };

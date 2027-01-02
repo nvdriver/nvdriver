@@ -1152,7 +1152,12 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         let h_parent = *(nvos21.add(0x04) as *const u32);
         let h_object_new = *(nvos21.add(0x08) as *const u32);
         let h_class = *(nvos21.add(0x0c) as *const u32);
-        if !DisplayProfile::is_display_rm_class(h_class) {
+        // Keep EVO parents and their BAR0 windows in the table used by RM_MAP_MEMORY.
+        if !DisplayProfile::is_display_rm_class(h_class)
+            || DisplayProfile::is_evo_sf_user_class(h_class)
+            || DisplayProfile::is_evo_channel_class(h_class)
+            || matches!(h_class, 0x9470 | 0x9570 | 0x9770 | 0x9870)
+        {
             return None;
         }
         // RM handles are per-client across the whole object namespace. The

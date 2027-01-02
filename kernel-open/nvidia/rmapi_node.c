@@ -1113,6 +1113,12 @@ struct nv_rs_rmapi_file {
     struct list_head userd_link;
     /* A PCI BAR mapping of this file: the page offset of its VMAs, 0 before the first mmap (nv_rs_rmapi_io_lock). */
     unsigned long io_pgoff;
+    /* Protected by nv_rs_rmapi_io_lock, including pending mmap authorizations. */
+    u32 register_gpu;
+    u64 register_offset;
+    unsigned long register_vmas;
+    bool register_window;
+    bool register_retired;
     struct list_head io_link;
     /* Active dynamic BAR1 mapping attached to this GPU file (protected by nv_rs_dyn_bar1_lock). */
     struct nv_rs_dyn_bar1_map *dyn_bar1_map;
@@ -4447,7 +4453,7 @@ void nv_rs_rmapi_os_unmap_pascal_userd(u64 cookie);
 bool nv_rs_rmapi_userd_block_available(u32 gpu_id, u32 block, u64 owner);
 u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 page_index,
                                u32 caching, u64 area_size);
-u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_only,
+u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, u32 protection,
                                 s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
@@ -11197,8 +11203,33 @@ static bool nv_rs_rmapi_context_on_gpu(const struct nv_rs_rmapi_file *context, u
     return node->live && node->gpu_id == gpu_id;
 }
 
+static DEFINE_MUTEX(nv_rs_rmapi_io_lock);
+static LIST_HEAD(nv_rs_rmapi_io_files);
+
+/* The node lock serializes allocation and final backing release. Retiring a
+ * window closes the mmap authorization but existing VMAs retain the aperture. */
+bool nv_rs_rmapi_os_register_window(u32 gpu, u64 offset, u64 bytes, bool retire);
+bool nv_rs_rmapi_os_register_window(u32 gpu, u64 offset, u64 bytes, bool retire)
+{
+    struct nv_rs_rmapi_file *context;
+    bool busy = false;
+
+    mutex_lock(&nv_rs_rmapi_io_lock);
+    list_for_each_entry(context, &nv_rs_rmapi_io_files, io_link) {
+        if (!context->register_window || context->register_gpu != gpu ||
+            context->register_offset < offset || context->register_offset - offset >= bytes)
+            continue;
+        if (retire)
+            context->register_retired = true;
+        if (!context->register_retired || context->register_vmas)
+            busy = true;
+    }
+    mutex_unlock(&nv_rs_rmapi_io_lock);
+    return busy;
+}
+
 /* An uncached IO mapping of registers in BAR0 or BAR1 for a device-node file. */
-static u32 nv_rs_rmapi_map_io(u32 gpu_id, bool bar1, u64 offset, u64 length, bool write_only,
+static u32 nv_rs_rmapi_map_io(u32 gpu_id, bool bar1, u64 offset, u64 length, u32 protection,
                               s32 descriptor, u64 *address)
 {
     struct file *target;
@@ -11225,10 +11256,18 @@ static u32 nv_rs_rmapi_map_io(u32 gpu_id, bool bar1, u64 offset, u64 length, boo
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else {
         int rc;
+        mutex_lock(&nv_rs_rmapi_io_lock);
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         rc = nv_rs_file_map_insert_io(context->owner, io_phys, length,
-                                      write_only ? 2 : 1, 6);
+                                      protection, 6);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (!rc && !bar1 && protection == 3) {
+            context->register_window = true;
+            context->register_gpu = gpu_id;
+            context->register_offset = offset;
+            list_add_tail(&context->io_link, &nv_rs_rmapi_io_files);
+        }
+        mutex_unlock(&nv_rs_rmapi_io_lock);
         if (rc == 0)
             *address = io_phys;
         else if (rc == 1)
@@ -11242,16 +11281,16 @@ static u32 nv_rs_rmapi_map_io(u32 gpu_id, bool bar1, u64 offset, u64 length, boo
 
 /* Attaches a BAR0 IO mapping context (0xc361 VOLTA_USERMODE_A or 0x90e6
  * GF100_SUBDEVICE_MASTER) to a device-node file and returns BAR0 + offset. */
-u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_only,
+u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, u32 protection,
                                 s32 descriptor, u64 *address)
 {
-    return nv_rs_rmapi_map_io(gpu_id, false, offset, length, write_only, descriptor, address);
+    return nv_rs_rmapi_map_io(gpu_id, false, offset, length, protection, descriptor, address);
 }
 
 /* The same for the doorbell page in BAR1 (Hopper and later). */
 u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address)
 {
-    return nv_rs_rmapi_map_io(gpu_id, true, offset, length, true, descriptor, address);
+    return nv_rs_rmapi_map_io(gpu_id, true, offset, length, 2, descriptor, address);
 }
 
 /* Attaches a BAR1 video-memory IO mapping context (0x40 video memory / USERD) to a
@@ -12802,8 +12841,7 @@ static void nv_rs_rmapi_plat_io_release_file(struct file *file);
 
 /* The files with a PCI BAR mapping, and the GPUs whose user mappings wait (nv_rs_rmapi_pause_user_mappings).
  * Lock order: mmap_lock -> nv_rs_rmapi_io_lock -> (nv_rs_rmapi_alloc_lock | i_mmap_lock_write). */
-static DEFINE_MUTEX(nv_rs_rmapi_io_lock);
-static LIST_HEAD(nv_rs_rmapi_io_files);
+
 static u8 nv_rs_rmapi_io_paused[NV_RS_RMAPI_MAX_GPUS];
 #define NV_RS_IO_PAUSED 1 /* an access waits */
 #define NV_RS_IO_GONE 2 /* it ends with SIGBUS: the GPU is off and the program's state given up */
@@ -16509,24 +16547,55 @@ done:
     return result;
 }
 
+static void nv_rs_rmapi_io_open(struct vm_area_struct *vma)
+{
+    struct nv_rs_rmapi_file *context = vma->vm_file->private_data;
+
+    mutex_lock(&nv_rs_rmapi_io_lock);
+    if (context->register_window)
+        context->register_vmas++;
+    mutex_unlock(&nv_rs_rmapi_io_lock);
+}
+
+static void nv_rs_rmapi_io_close(struct vm_area_struct *vma)
+{
+    struct nv_rs_rmapi_file *context = vma->vm_file->private_data;
+
+    mutex_lock(&nv_rs_rmapi_io_lock);
+    if (context->register_window)
+        context->register_vmas--;
+    mutex_unlock(&nv_rs_rmapi_io_lock);
+}
+
 static const struct vm_operations_struct nv_rs_rmapi_io_vm_operations = {
+    .open = nv_rs_rmapi_io_open,
+    .close = nv_rs_rmapi_io_close,
     .fault = nv_rs_rmapi_io_fault,
 };
 
 /* Lets a later pause find the VMA. The page offsets are far above those of system memory and dynamic BAR1. */
-static void nv_rs_rmapi_io_track(struct nv_rs_rmapi_file *context, struct vm_area_struct *vma, u64 io_bytes)
+static int nv_rs_rmapi_io_track(struct nv_rs_rmapi_file *context, struct vm_area_struct *vma, u64 io_bytes)
 {
     static unsigned long next_pgoff = 1UL << 44;
 
     mutex_lock(&nv_rs_rmapi_io_lock);
+    /* Recheck after remapping, before publishing the first VMA reference. */
+    if (context->register_retired) {
+        mutex_unlock(&nv_rs_rmapi_io_lock);
+        return -ENODEV;
+    }
+    if (context->register_window)
+        context->register_vmas++;
     if (!context->io_pgoff) {
         context->io_pgoff = next_pgoff;
         next_pgoff += io_bytes >> PAGE_SHIFT;
-        list_add_tail(&context->io_link, &nv_rs_rmapi_io_files);
+        if (!context->register_window)
+            list_add_tail(&context->io_link, &nv_rs_rmapi_io_files);
     }
     vma->vm_pgoff = context->io_pgoff;
     vma->vm_ops = &nv_rs_rmapi_io_vm_operations;
     mutex_unlock(&nv_rs_rmapi_io_lock);
+    return 0;
 }
 
 static int nv_rs_rmapi_minor_of(u32 gpu_id)
@@ -16575,7 +16644,7 @@ void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause)
             struct nv_rs_file_map_record mapping;
             bool found;
 
-            if (context->gpu != minor)
+            if (context->gpu != minor || !context->io_pgoff)
                 continue;
             mutex_lock(&nv_rs_rmapi_alloc_lock);
             found = nv_rs_file_map_get(context->owner, &mapping);
@@ -16718,7 +16787,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
                                  size, vma->vm_page_prot);
         }
         if (!rc)
-            nv_rs_rmapi_io_track(context, vma, mapping.io_bytes);
+            rc = nv_rs_rmapi_io_track(context, vma, mapping.io_bytes);
         if (pci)
             nv_rs_pci_put(pci);
         if (pdev)
