@@ -17234,6 +17234,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
                 engines.service_interrupts_for_gpu_outcome(gpu_id, &mut follow_up_faults);
             if let Some(eng) = engines.by_gpu_mut(gpu_id) {
                 let _ = eng.resume_gv100_hub_irq_if_paused();
+                let _ = eng.resume_pascal_mmu_irq_if_paused();
             }
             if deferred_rearm
                 && !irq_quiesced

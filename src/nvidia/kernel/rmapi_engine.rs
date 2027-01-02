@@ -192,6 +192,15 @@ pub enum PgraphClearStatus {
     IoError,
 }
 
+/// Result of [`LiveEngine::queue_pascal_mmu_faults_exclusive`]: the units still pending and
+/// whether a register read or acknowledgement failed, so a paused interrupt needs a delayed
+/// retry even when no slot reservation marked a capacity-gated poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PascalMmuQueueResult {
+    pending: u32,
+    io_failed: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Gv100HubFaultCapture {
     Empty,
@@ -240,6 +249,8 @@ impl FatalFaultBatch {
         }
     }
 
+    /// A source waits for recovery capacity with its interrupt off (the GV100 HUB, or the Pascal
+    /// MMU fault enable): queuing the batch requests the capacity-gated poll that turns it on again.
     pub(crate) fn mark_hub_paused(&mut self) {
         self.hub_paused = true;
     }
@@ -290,6 +301,13 @@ impl FatalFaultBatch {
         for i in 0..count {
             let slot = unsafe { self.faults[i].assume_init_mut() };
             if slot.inst_ptr == inst_ptr && slot.xid_code == xid_code {
+                if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
+                    // Only a known channel shares its first fault address.
+                    if inst_ptr != 0 {
+                        return;
+                    }
+                    continue;
+                }
                 slot.ex_mask |= summary.exception;
                 if Self::is_pbdma_xid(xid_code) {
                     slot.detail |= summary.gpc_detail;
@@ -800,6 +818,16 @@ impl Drop for LiveIrqStateGuard<'_> {
     }
 }
 
+/// Keeps an interrupt-thread service pass visible to `instance_free` until every fault it
+/// captured has been queued for the RC worker.
+struct IrqBatchInFlight<'a>(&'a LiveIrqContext);
+
+impl Drop for IrqBatchInFlight<'_> {
+    fn drop(&mut self) {
+        self.0.batch_in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Checks whether the PCI device backing `pci` has been hot-removed.
 #[inline]
 pub(crate) fn pci_is_removed(pci: *mut c_void) -> bool {
@@ -848,11 +876,19 @@ struct LiveIrqContext {
     active_mask: AtomicU32,
     stuck_mask: AtomicU32,
     total_serviced: AtomicU32,
+    pascal_mmu_records: AtomicBool,
+    /// Interrupt-thread service passes from the first register read until their captured faults
+    /// are queued. `instance_free` waits for it before cancelling faults of a released block.
+    batch_in_flight: AtomicU32,
     pfifo_left: AtomicU32,
     pgraph_fifo_restore_pending: AtomicBool,
     /// SM errors of contexts that the recovery has not stopped yet.
     sm_errors: SmErrors,
     hub_paused_for_capacity: AtomicBool,
+    /// The interrupt pass turned the Pascal MMU fault enable of `NV_PFIFO_INTR_EN_0` off because
+    /// recovery had no room ([`ServiceOutcome::pascal_mmu_paused`]).
+    /// [`LiveEngine::resume_pascal_mmu_irq_if_paused`] turns it on again.
+    pascal_mmu_paused: AtomicBool,
     quarantined_hub_fault: AtomicQuarantinedHubFault,
     // Serialized by state_lock. Only set while nvidia_rs owns the queue-1 notification.
     replayable_armed: AtomicBool,
@@ -873,14 +909,24 @@ impl LiveIrqContext {
             active_mask: AtomicU32::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
+            pascal_mmu_records: AtomicBool::new(false),
+            batch_in_flight: AtomicU32::new(0),
             pfifo_left: AtomicU32::new(0),
             pgraph_fifo_restore_pending: AtomicBool::new(false),
             sm_errors: SmErrors::new(),
             hub_paused_for_capacity: AtomicBool::new(false),
+            pascal_mmu_paused: AtomicBool::new(false),
             quarantined_hub_fault: AtomicQuarantinedHubFault::new(),
             replayable_armed: AtomicBool::new(false),
             thread_servicing: AtomicBool::new(false),
         }
+    }
+
+    /// Marks one interrupt-thread service pass in flight until the guard drops after its batch
+    /// has been queued; `instance_free` waits on it before cancelling faults of an instance block.
+    fn begin_batch(&self) -> IrqBatchInFlight<'_> {
+        self.batch_in_flight.fetch_add(1, Ordering::AcqRel);
+        IrqBatchInFlight(self)
     }
 
     /// Serializes mask/unmask/bottom-half state transitions for this slot.
@@ -1008,6 +1054,8 @@ impl LiveIrqContext {
             .store(servicer.total_serviced, Ordering::Release);
         self.hub_paused_for_capacity
             .store(servicer.hub_paused_for_capacity, Ordering::Release);
+        self.pascal_mmu_records
+            .store(servicer.pascal_mmu_records, Ordering::Release);
         self.pfifo_left.store(servicer.pfifo_left, Ordering::Release);
         self.pgraph_fifo_restore_pending
             .store(servicer.pgraph_fifo_restore_pending, Ordering::Release);
@@ -1049,6 +1097,7 @@ impl LiveIrqContext {
             active_mask: self.active_mask.load(Ordering::Acquire),
             stuck_mask: self.stuck_mask.load(Ordering::Acquire),
             total_serviced: self.total_serviced.load(Ordering::Acquire),
+            pascal_mmu_records: self.pascal_mmu_records.load(Ordering::Acquire),
             pfifo_left: self.pfifo_left.load(Ordering::Acquire),
             pgraph_fifo_restore_pending: self.pgraph_fifo_restore_pending.load(Ordering::Acquire),
             hub_paused_for_capacity: self.hub_paused_for_capacity.load(Ordering::Acquire),
@@ -1159,6 +1208,11 @@ impl LiveIrqContext {
                     }
                 }
             }
+        }
+        if outcome.pascal_mmu_paused {
+            // Any attempt may have turned the enable off before a later one failed.
+            self.pascal_mmu_paused.store(true, Ordering::Release);
+            batch.mark_hub_paused();
         }
         if outcome.should_note_irq_serviced(succeeded) {
             // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
@@ -1963,11 +2017,15 @@ pub(crate) unsafe fn live_irq_top_status(ctx: *mut c_void) -> (u32, Option<u32>)
 }
 
 unsafe extern "C" fn live_irq_thread(ctx: *mut c_void, _vector: u32) {
+    // SAFETY: the IRQ binding keeps a non-null `ctx` valid as a `LiveIrqContext` until
+    // the callback returns. The batch is local to this pass and exclusively borrowed
+    // for scheduling with the GPU ID and runtime generation returned by `thread_service`.
     unsafe {
         if ctx.is_null() {
             return;
         }
         let irq = &*ctx.cast::<LiveIrqContext>();
+        let _in_flight = irq.begin_batch();
         let mut batch = FatalFaultBatch::new(0);
         let (gpu_id, runtime_gen) = irq.thread_service(&mut batch);
         #[cfg(not(nv_rs_edu_guest))]
@@ -3074,6 +3132,9 @@ pub struct LiveEngine {
     pub bound_gr_instances: KernelVec<BoundGrInstance>,
     /// Freed 4 KiB arena blocks (instance blocks, method buffers) to hand out again.
     pub free_blocks: KernelVec<u64>,
+    /// Freed blocks whose Pascal/Maxwell MMU faults or Pascal interrupt batch were not yet
+    /// clear at free time; handed out again by [`Self::take_retained_block`] once they are.
+    pub retained_blocks: KernelVec<u64>,
     /// Backing VRAM physical addresses of the global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) mapped into every GR channel VA space.
     pub bundle_cb_phys: u64,
@@ -3462,6 +3523,7 @@ impl LiveEngine {
             tsg_gr_mappings: KernelVec::new(),
             bound_gr_instances: KernelVec::new(),
             free_blocks: KernelVec::new(),
+            retained_blocks: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
             attrib_cb_phys: 0,
@@ -3655,6 +3717,7 @@ impl LiveEngine {
             self.tracked_tsgs.clear_and_free();
             self.tracked_channels.clear_and_free();
             self.free_blocks.clear_and_free();
+            self.retained_blocks.clear_and_free();
         }
         if clear_method_bufs {
             self.method_bufs.clear_and_free();
@@ -4024,6 +4087,7 @@ impl LiveEngine {
         } else {
             None
         };
+        let pascal_mmu_records = self.arch_mode.is_pascal();
         let mut init_mask = self.live_irq_mask();
         if prev_hub_quarantined || prev_hub_paused {
             // Preserve prior HUB quarantine (so a recovery refresh never recaptures a persistent
@@ -4031,8 +4095,9 @@ impl LiveEngine {
             // `resume_gv100_hub_irq_if_paused()` runs after the RC worker releases slot capacity.
             init_mask &= !PMC_BIT_HUB;
         }
-        let mut servicer =
-            StormGuardedServicer::new(init_mask).leaving_pfifo(self.channel_intr_bit());
+        let mut servicer = StormGuardedServicer::new(init_mask)
+            .leaving_pfifo(self.channel_intr_bit())
+            .with_pascal_mmu_records(pascal_mmu_records);
         if prev_hub_quarantined {
             servicer.stuck_mask |= PMC_BIT_HUB;
         } else if prev_hub_paused {
@@ -4074,8 +4139,9 @@ impl LiveEngine {
         let mut drained = run(self, &mut servicer, outcome, &mut batch);
         if !drained && outcome.error_source_mask == PMC_BIT_PFIFO {
             let fallback_mask = init_mask & !PMC_BIT_PFIFO;
-            let mut pgraph_only =
-                StormGuardedServicer::new(fallback_mask).leaving_pfifo(self.channel_intr_bit());
+            let mut pgraph_only = StormGuardedServicer::new(fallback_mask)
+                .leaving_pfifo(self.channel_intr_bit())
+                .with_pascal_mmu_records(pascal_mmu_records);
             pgraph_only.stuck_mask = PMC_BIT_PFIFO | (servicer.stuck_mask & PMC_BIT_HUB);
             pgraph_only.hub_paused_for_capacity = servicer.hub_paused_for_capacity;
             pgraph_only.quarantined_hub_fault = servicer.quarantined_hub_fault;
@@ -4098,6 +4164,9 @@ impl LiveEngine {
             if let Some(b) = batch.as_deref_mut() {
                 b.mark_hub_paused();
             }
+        }
+        if outcome.pascal_mmu_paused {
+            self.note_pascal_mmu_paused(batch.as_deref_mut());
         }
         if matches!(self.arch_mode, EngineArchMode::VoltaGv100)
             && (servicer.active_mask & PMC_BIT_HUB) == 0
@@ -4673,7 +4742,10 @@ impl LiveEngine {
 
     /// A 4 KiB arena block: a freed one first, else a new one from the arena.
     fn alloc_block(&mut self) -> Option<u64> {
-        self.free_blocks.pop().or_else(|| self.alloc_vram(0x1000, 0x1000))
+        self.free_blocks
+            .pop()
+            .or_else(|| self.take_retained_block())
+            .or_else(|| self.alloc_vram(0x1000, 0x1000))
     }
 
     /// Puts a freed 4 KiB arena block on the reuse list.
@@ -4690,6 +4762,50 @@ impl LiveEngine {
 
     pub(crate) fn pci_ptr(&self) -> *mut c_void {
         self.pci
+    }
+
+    /// Keeps a freed block that is not yet clear of its Pascal MMU faults off the reuse list,
+    /// until [`Self::take_retained_block`] finds it clear.
+    fn retain_block(&mut self, addr: u64) {
+        // ponytail: on a heap failure the block leaks, as before.
+        let _ = self.retained_blocks.push(addr);
+    }
+
+    /// Hands out the first retained block that is now clear: see [`Self::retained_block_clear`].
+    fn take_retained_block(&mut self) -> Option<u64> {
+        let addr = self
+            .retained_blocks
+            .as_slice()
+            .iter()
+            .copied()
+            .find(|&addr| self.retained_block_clear(addr))?;
+        self.retained_blocks.retain(|&block| block != addr);
+        Some(addr)
+    }
+
+    /// Whether a retained block may be reused: its Pascal/Maxwell MMU faults are dropped, no
+    /// Pascal interrupt batch is still in flight for it, and its Volta latch is retired. A
+    /// batch still in flight is not waited for here: the block stays retained for the next alloc.
+    fn retained_block_clear(&self, addr: u64) -> bool {
+        if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell())
+            && !self.drop_pascal_mmu_faults_of(addr)
+        {
+            return false;
+        }
+        if self.arch_mode.is_pascal()
+            && let Some(irq) = self.live_irq_ctx()
+            && irq.batch_in_flight.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        // SAFETY: `nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst` takes the GPU id and the
+        // instance address by value and only removes queued faults that name that address.
+        unsafe {
+            nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(self.gpu_id, addr);
+        }
+        !matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+            || self.retire_gv100_mmu_fault_for_inst(addr)
     }
 
     fn pci_read32_checked(&self, offset: u64) -> Result<u32, NvStatus> {
@@ -9469,6 +9585,7 @@ impl LiveEngine {
         self.vram_floor = vram_floor;
         self.retired_pages.load(gpu_id, retired_pages);
         self.free_blocks.clear_and_free();
+        self.retained_blocks.clear_and_free();
         if !self.disarm_pgraph_irq() {
             self.pt_quiescence_unconfirmed = true;
             self.active = false;
@@ -14162,6 +14279,7 @@ impl LiveEngine {
         // Only the client heap has the list of these chips (stock divergence SD-125).
         self.retired_pages.load(gpu_id, &[]);
         self.free_blocks.clear_and_free();
+        self.retained_blocks.clear_and_free();
         // First, as stock does: a TLB invalidate may already flush system memory.
         if let Err(error) = self.program_maxwell_flush_page() {
             self.roll_back_legacy_start();
@@ -14879,15 +14997,29 @@ impl LiveEngine {
     /// unit the RC ring has no room for stays pending (returned, as all bits when the bitmap cannot
     /// be read; no other Maxwell or Pascal path clears an uncaptured unit); the reservation then
     /// marks a retry poll, so the worker queues it again.
+    ///
+    /// The unit read, record reads and `0x259c` acknowledgement run with the live interrupt pass
+    /// excluded: it services the same units and could clear one after this path read it, making
+    /// this path's write clear a newer fault. When the exclusion cannot be taken nothing is
+    /// queued or cleared and every unit stays pending.
     #[inline(never)]
     fn queue_pascal_mmu_faults(&self) -> u32 {
+        self.with_pascal_mmu_fault_units_exclusive(|| self.queue_pascal_mmu_faults_exclusive())
+            .map_or(u32::MAX, |result| result.pending)
+    }
+
+    /// [`Self::queue_pascal_mmu_faults`] with the live interrupt pass already excluded: reads the
+    /// units, queues each readable fault and acknowledges only the units read and queued here.
+    #[inline(never)]
+    fn queue_pascal_mmu_faults_exclusive(&self) -> PascalMmuQueueResult {
         let Some(units) = self.read_pri_register(0x259c) else {
-            return u32::MAX;
+            return PascalMmuQueueResult { pending: u32::MAX, io_failed: true };
         };
         if units == 0 {
-            return 0;
+            return PascalMmuQueueResult { pending: 0, io_failed: false };
         }
         let mut queued = 0u32;
+        let mut io_failed = false;
         for unit in 0..32u32 {
             if units & (1 << unit) == 0 {
                 continue;
@@ -14901,11 +15033,13 @@ impl LiveEngine {
                 self.read_pci_checked(u64::from(base + 8)),
                 self.read_pci_checked(u64::from(base + 0xc)),
             ) else {
+                io_failed = true;
                 continue;
             };
             let inst_ptr = u64::from(inst & 0x0fff_ffff) << 12;
             #[cfg(not(nv_rs_edu_guest))]
-            if inst_ptr != 0 && self.gpu_id != 0 {
+            if self.gpu_id != 0 && (inst_ptr != 0 || self.arch_mode.is_pascal()) {
+                // SAFETY: the queue takes the GPU ID and retry flag by value.
                 let epoch = unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true) };
                 if epoch == 0 {
                     continue;
@@ -14929,36 +15063,65 @@ impl LiveEngine {
             let _ = (inst_ptr, va_lo, va_hi, info);
             queued |= 1 << unit;
         }
-        if queued != 0 {
-            let _ = self.write_pascal_register(0x259c, queued);
+        if queued != 0 && self.write_pascal_register(0x259c, queued).is_err() {
+            // Not acknowledged: every unit may still be pending. A channel start then goes on to
+            // the drop of its own units, which retries the acknowledgement or refuses the start.
+            return PascalMmuQueueResult { pending: units, io_failed: true };
         }
-        units & !queued
+        PascalMmuQueueResult { pending: units & !queued, io_failed }
     }
 
     /// Drops the Maxwell and Pascal MMU faults that still name `instance`, before its block can be used
     /// again. [`Self::queue_pascal_mmu_faults`] leaves a unit pending while the RC ring is full, and
     /// recovery finds the channel by the instance address: captured after the reuse, the record
     /// would stop the new owner. Stock's service `_nv027958rm` leaves no unit pending [A]. The units of other
-    /// instances stay for the next poll. A record that cannot be read stays too.
-    fn drop_pascal_mmu_faults_of(&self, instance: u64) {
-        let units = self.read_pri_register(0x259c).unwrap_or(0);
-        let own = (0..32u32).filter(|&unit| {
-            units & (1 << unit) != 0
-                && self
-                    .read_pri_register(0x2800 + unit * 0x10)
-                    .is_some_and(|inst| u64::from(inst & 0x0fff_ffff) << 12 == instance)
-        });
-        let own = own.fold(0, |mask, unit| {
+    /// instances stay for the next poll. A record that cannot be read stays too. The unit reads
+    /// and the `0x259c` acknowledgement run with the live interrupt pass excluded, so this write
+    /// cannot acknowledge a fault the pass captured meanwhile.
+    ///
+    /// Returns `true` only when the live interrupt pass was excluded and the drop ran.
+    /// `false` means an old fault may still be pending, so the caller keeps `instance` out
+    /// of `free_blocks` instead of releasing it for reuse.
+    fn drop_pascal_mmu_faults_of(&self, instance: u64) -> bool {
+        self.with_pascal_mmu_fault_units_exclusive(|| {
+            self.drop_pascal_mmu_faults_of_exclusive(instance)
+        })
+        .unwrap_or(false)
+    }
+
+    /// [`Self::drop_pascal_mmu_faults_of`] with the live interrupt pass already excluded:
+    /// acknowledges only the units read here whose record names `instance`. Returns `false`
+    /// when `0x259c`, a unit's instance word or the acknowledgement cannot be read or written,
+    /// since an old fault of `instance` may then still be pending.
+    fn drop_pascal_mmu_faults_of_exclusive(&self, instance: u64) -> bool {
+        let Some(units) = self.read_pri_register(0x259c) else {
+            return false;
+        };
+        let mut complete = true;
+        let mut own = 0u32;
+        for unit in 0..32u32 {
+            if units & (1 << unit) == 0 {
+                continue;
+            }
+            let base = 0x2800 + unit * 0x10;
+            let Some(inst) = self.read_pri_register(base) else {
+                complete = false;
+                continue;
+            };
+            if u64::from(inst & 0x0fff_ffff) << 12 != instance {
+                continue;
+            }
             for word in [8, 4, 0xc] {
-                let value = self.read_pci_checked(u64::from(0x2800 + unit * 0x10 + word));
+                let value = self.read_pci_checked(u64::from(base + word));
                 // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_MMU_FAULT_UNQUEUED, value.unwrap_or(u32::MAX)) };
             }
-            mask | 1 << unit
-        });
-        if own != 0 {
-            let _ = self.write_pascal_register(0x259c, own);
+            own |= 1 << unit;
         }
+        if own != 0 && self.write_pascal_register(0x259c, own).is_err() {
+            complete = false;
+        }
+        complete
     }
 
     /// Returns `true` while the threaded live PCI IRQ handler actively owns GV100
@@ -14969,6 +15132,17 @@ impl LiveEngine {
             && self.live_irq_ctx().is_some_and(|ctx| {
                 ctx.armed.load(Ordering::Acquire)
                     && (ctx.active_mask.load(Ordering::Acquire) & PMC_BIT_HUB) != 0
+            })
+    }
+
+    /// Returns `true` while the threaded live PCI IRQ handler actively owns PFIFO stall
+    /// servicing, including the Maxwell and Pascal MMU fault records of `0x259c`.
+    #[inline]
+    fn pfifo_irq_live(&self) -> bool {
+        self.irq_armed
+            && self.live_irq_ctx().is_some_and(|ctx| {
+                ctx.armed.load(Ordering::Acquire)
+                    && (ctx.active_mask.load(Ordering::Acquire) & PMC_BIT_PFIFO) != 0
             })
     }
 
@@ -15059,6 +15233,80 @@ impl LiveEngine {
             return Gv100HubFaultCapture::QueuedAckFailed(fault);
         }
         Gv100HubFaultCapture::Queued(fault)
+    }
+
+    /// Records that a service on this engine turned the Pascal MMU fault enable off for lack of
+    /// recovery capacity, and requests the capacity-gated poll that turns it on again
+    /// ([`Self::resume_pascal_mmu_irq_if_paused`]).
+    fn note_pascal_mmu_paused(&self, batch: Option<&mut FatalFaultBatch>) {
+        if let Some(irq) = self.live_irq_ctx() {
+            irq.pascal_mmu_paused.store(true, Ordering::Release);
+        }
+        if let Some(batch) = batch {
+            batch.mark_hub_paused();
+        } else {
+            #[cfg(not(nv_rs_edu_guest))]
+            if self.gpu_id != 0 {
+                request_pgraph_rc_poll(self.gpu_id, None);
+            }
+        }
+    }
+
+    /// Turns the Pascal MMU fault enable (`NV_PFIFO_INTR_EN_0` `0x2140` bit 28) on again after an
+    /// interrupt pass turned it off because recovery had no room for a record
+    /// ([`ServiceOutcome::pascal_mmu_paused`]). Runs from the capacity-gated RC poll. The pending
+    /// units are queued first, and the enable goes on only when none is left; a unit that still
+    /// finds no room keeps it off, and its reservation has marked another poll. The queue and the
+    /// enable write run with the live interrupt pass excluded. Returns `true` when the enable
+    /// was turned on again.
+    #[inline(never)]
+    pub fn resume_pascal_mmu_irq_if_paused(&mut self) -> bool {
+        const MMU_FAULT: u32 = nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT;
+        if !self.active || self.pci.is_null() || !self.arch_mode.is_pascal() {
+            return false;
+        }
+        let Some(irq) = self.live_irq_ctx() else {
+            return false;
+        };
+        if !irq.pascal_mmu_paused.load(Ordering::Acquire) {
+            return false;
+        }
+        enum Resume {
+            Done,
+            WaitingForCapacity,
+            Retry,
+        }
+        let resumed = self.with_pascal_mmu_fault_units_exclusive(|| {
+            let queue = self.queue_pascal_mmu_faults_exclusive();
+            if queue.pending != 0 {
+                return if queue.io_failed {
+                    Resume::Retry
+                } else {
+                    Resume::WaitingForCapacity
+                };
+            }
+            let Some(en) = self.read_pri_register(0x2140) else {
+                return Resume::Retry;
+            };
+            if en & MMU_FAULT == 0 && self.write_pascal_register(0x2140, en | MMU_FAULT).is_err() {
+                return Resume::Retry;
+            }
+            irq.pascal_mmu_paused.store(false, Ordering::Release);
+            Resume::Done
+        });
+        match resumed {
+            Some(Resume::Done) => true,
+            Some(Resume::WaitingForCapacity) => false,
+            Some(Resume::Retry) | None => {
+                // A register read or write failed, the units could not be read or acknowledged,
+                // or the pass could not be excluded: try again.
+                #[cfg(not(nv_rs_edu_guest))]
+                if self.gpu_id != 0 {
+                    request_pgraph_rc_poll(self.gpu_id, Some(5));
+                }
+                false
+            }
+        }
     }
 
     /// Resumes GV100 `PMC_BIT_HUB` after a capacity-driven pause (`hub_paused_for_capacity`),
@@ -15253,21 +15501,28 @@ impl LiveEngine {
         }
     }
 
-    /// Runs `f` with exclusive access to the GV100 HUB MMU fault latch (`0x100e4c..0x100e60`)
-    /// and synchronized against any in-flight `live_irq_thread` batch publication.
+    /// Runs `f` with `live_irq_thread` excluded from a register latch that both it and this
+    /// engine service, synchronizing out any in-flight batch publication.
     ///
     /// Whenever a Linux IRQ handle is registered (`!self.irq_handle.is_null()`) and not already
-    /// quiesced by an outer caller, quiesces it before running `f` — even if `PMC_BIT_HUB` (or
-    /// all stall banks) recently left `active_mask`, because `live_irq_thread` publishes
-    /// `active_mask` before queuing its captured `FatalFaultBatch`. Preserves already-quiesced
-    /// callers' state, fails closed (`None`) and schedules a delayed refresh/rearm on quiesce
-    /// failure, and rearms via [`finish_quiesced_irq_rearm`] (which masks all PMC banks and
-    /// schedules a delayed refresh/rearm on failure) only when this call acquired the quiesce.
+    /// quiesced by an outer caller, quiesces it before running `f` — even if the relevant stall
+    /// bank recently left `active_mask`, because `live_irq_thread` publishes `active_mask`
+    /// before queuing its captured `FatalFaultBatch`. `live_without_handle` is that bank's
+    /// liveness when no handle is registered. Preserves already-quiesced callers' state, fails
+    /// closed (`None`) and schedules a delayed refresh/rearm on quiesce failure, and rearms via
+    /// [`finish_quiesced_irq_rearm`] (which masks all PMC banks and schedules a delayed
+    /// refresh/rearm on failure) only when this call acquired the quiesce.
     #[inline]
-    fn with_gv100_hub_latch_exclusive<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+    fn with_live_irq_exclusive<R>(
+        &self,
+        live_without_handle: bool,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
         if self.pci.is_null() {
             return None;
         }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = live_without_handle;
         #[cfg(not(nv_rs_edu_guest))]
         let mut acquired_quiesce_handle: *mut c_void = core::ptr::null_mut();
         #[cfg(not(nv_rs_edu_guest))]
@@ -15275,15 +15530,15 @@ impl LiveEngine {
             if !is_irq_handle_quiesced(self.irq_handle) {
                 // SAFETY: `self.irq_handle` is the registered Linux IRQ adapter owned by this
                 // active engine under `nv_rs_rmapi_lock`; quiescing synchronizes out any
-                // in-flight `live_irq_thread` before touching the shared HUB latch or
-                // cancelling queued RC faults.
+                // in-flight `live_irq_thread` before touching the shared latch or cancelling
+                // queued RC faults.
                 if unsafe { quiesce_irq_handle(self.irq_handle) } != 0 {
                     defer_irq_refresh_retry(self.gpu_id, self.pci);
                     return None;
                 }
                 acquired_quiesce_handle = self.irq_handle;
             }
-        } else if self.hub_irq_live() {
+        } else if live_without_handle {
             return None;
         }
         let result = f();
@@ -15297,6 +15552,21 @@ impl LiveEngine {
             }
         }
         Some(result)
+    }
+
+    /// Runs `f` with exclusive access to the GV100 HUB MMU fault latch (`0x100e4c..0x100e60`)
+    /// and synchronized against any in-flight `live_irq_thread` batch publication.
+    #[inline]
+    fn with_gv100_hub_latch_exclusive<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        self.with_live_irq_exclusive(self.hub_irq_live(), f)
+    }
+
+    /// Runs `f` with exclusive access to the Maxwell/Pascal MMU fault units (`0x259c` and
+    /// the records of `0x2800..`) against the live interrupt pass that captures and clears
+    /// the same units.
+    #[inline]
+    fn with_pascal_mmu_fault_units_exclusive<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        self.with_live_irq_exclusive(self.pfifo_irq_live(), f)
     }
 
     /// Synchronous RC-path counterpart to [`Self::queue_gv100_non_replayable_mmu_fault`]:
@@ -15421,6 +15691,171 @@ impl LiveEngine {
             confirmed
         })
         .unwrap_or(false)
+    }
+
+    /// Passes [`Self::wait_for_irq_batch_queued`] allows before it gives up: about one second of
+    /// `nv_rs_os_busy_us` and `nv_rs_os_sleep_us` waits.
+    const IRQ_BATCH_WAIT_MAX_SPINS: u32 = 2_000;
+
+    /// `instance_free` with a seam for the test of the interrupt-thread capture race: `while_waiting`
+    /// runs on each wait pass while an IRQ batch is in flight.
+    fn instance_free_waiting(
+        &mut self,
+        gpu: u32,
+        instance: Instance,
+        while_waiting: &mut dyn FnMut(),
+    ) {
+        // Scrub any queued or backpressured unread replayable-fault entries referencing this
+        // instance block before it can be recycled to a successor channel; each entry keeps
+        // its `page_va` with `inst_ptr = 0` so the fault is still reported as unattributable.
+        self.fault_ring.invalidate_cancelled_inst(instance.address);
+        self.with_unread_faults(|ring, entries| {
+            ring.invalidate_unread_ring_inst(entries, instance.address);
+        });
+        let pascal_mmu_faults_cleared = if self.arch_mode.is_pascal() || self.arch_mode.is_maxwell() {
+            self.drop_pascal_mmu_faults_of(instance.address)
+        } else {
+            true
+        };
+        if let Some(irq) = self.live_irq_ctx() {
+            irq.sm_errors.forget(instance.address);
+        }
+        if instance.aperture == Aperture::Video {
+            // A Pascal MMU fault is cleared from its unit when the IRQ thread captures it, before
+            // the pass queues its batch. Wait until that batch is queued, then cancel this block's
+            // faults: the unit pending check above cannot see one still in the batch.
+            // When the batch does not queue within the bound, the block stays out of reuse.
+            let mut batch_queued = true;
+            if self.arch_mode.is_pascal()
+                && let Some(irq) = self.live_irq_ctx()
+            {
+                batch_queued = self.wait_for_irq_batch_queued(irq, while_waiting);
+            }
+            // Invalidate any queued or in-flight deferred PGRAPH fault referencing this
+            // instance address before returning the block to the free pool so a late
+            // worker can never attribute an old fault to a recycled channel.
+            #[cfg(not(nv_rs_edu_guest))]
+            // SAFETY: The cancellation routine takes the GPU ID and instance address by value
+            // and holds the RC queue lock while cancelling faults for this block before reuse.
+            unsafe {
+                nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu, instance.address);
+            }
+            #[cfg(nv_rs_edu_guest)]
+            let _ = gpu;
+            let retired = if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+                self.retire_gv100_mmu_fault_for_inst(instance.address)
+            } else {
+                true
+            };
+            if retired && pascal_mmu_faults_cleared && batch_queued {
+                self.release_block(instance.address);
+            } else {
+                // Not clear yet: kept out of reuse until `take_retained_block` finds it clear.
+                self.retain_block(instance.address);
+            }
+        }
+    }
+
+    /// Waits for an interrupt-thread service pass to queue the faults it captured before the
+    /// boundary that needs it: `instance_free` before cancelling a freed block's faults, or a
+    /// channel start before giving the channel its new restart number. The IRQ thread needs
+    /// neither the RM node lock nor a `LiveEngine` borrow, and this holds neither its
+    /// `state_lock` nor the RC queue lock, so it cannot block the pass it waits for. Returns
+    /// `false` when the batch is still in flight after [`IRQ_BATCH_WAIT_MAX_SPINS`] passes, so a
+    /// stuck pass cannot hang the caller, which holds the RM node mutex; the caller then defers.
+    fn wait_for_irq_batch_queued(
+        &self,
+        irq: &LiveIrqContext,
+        while_waiting: &mut dyn FnMut(),
+    ) -> bool {
+        let mut spins = 0u32;
+        while irq.batch_in_flight.load(Ordering::Acquire) != 0 {
+            if spins == Self::IRQ_BATCH_WAIT_MAX_SPINS {
+                return false;
+            }
+            while_waiting();
+            if irq.batch_in_flight.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            // SAFETY: only delays the calling process-context thread, which holds the RM node
+            // mutex; it is never called in atomic context.
+            unsafe {
+                if spins < 1_000 {
+                    nv_rs_os_busy_us(1);
+                } else {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    nv_rs_os_sleep_us(1_000);
+                    #[cfg(nv_rs_edu_guest)]
+                    nv_rs_os_schedule_tick();
+                }
+            }
+            spins = spins.saturating_add(1);
+        }
+        true
+    }
+
+    /// `end_mmu_faults` with a seam for the test of the interrupt-thread capture race:
+    /// `while_waiting` runs on each wait pass while an IRQ batch is in flight. Returns
+    /// `status::BUSY_RETRY` when the live interrupt pass could not be excluded and an old
+    /// fault therefore stays pending, so the caller must not give the channel a new restart
+    /// number or enable it yet.
+    fn end_mmu_faults_waiting(
+        &mut self,
+        _gpu: u32,
+        instance: u64,
+        while_waiting: &mut dyn FnMut(),
+    ) -> NvStatus {
+        self.fault_ring.invalidate_cancelled_inst(instance);
+        let mut dropped = 0;
+        // Stock serves such a packet: stock divergence SD-3462. The packets in a ring that stock has are stock's.
+        if !uvm_owns_fault_intr(self.gpu_id) {
+            let pci = self.pci;
+            self.with_unread_faults(|ring, entries| {
+                dropped = ring.end_unread_ring_inst(entries, instance, |packet| {
+                    for word in [3, 2, 7] {
+                        // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
+                        unsafe { nv_rs_bringup_note(pci, NOTE_MMU_FAULT_UNQUEUED, packet[word]) };
+                    }
+                });
+            });
+            if self.fault_ring.has_ready_cancelled() {
+                wake_cancelled_fault_worker();
+            }
+        }
+        // Queued now, a fault gets a number from before the start. The unit read, queue and
+        // clear run with the live interrupt pass excluded, so a fault the pass captured
+        // cannot be cleared again from a stale units word; when exclusion cannot be taken
+        // every unit stays pending.
+        let mut result = status::OK;
+        if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell()) && !self.pci.is_null() {
+            let settled = self.with_pascal_mmu_fault_units_exclusive(|| {
+                let left = self.queue_pascal_mmu_faults_exclusive();
+                // `u32::MAX`: `0x259c` did not read, so no unit was queued or looked at.
+                // Units left pending after a queue that is full must be dropped for `instance`.
+                left.pending != u32::MAX
+                    && (left.pending == 0 || self.drop_pascal_mmu_faults_of_exclusive(instance))
+            });
+            if settled != Some(true) {
+                result = status::BUSY_RETRY;
+            }
+        }
+        if dropped != 0 {
+            // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_MMU_FAULT_DROPPED, dropped) };
+        }
+        // An interrupt pass that captured a Pascal MMU fault has already cleared its unit
+        // before it queues its batch. Wait until it has queued the batch before the channel
+        // starts, so the record keeps the restart number from before this start and recovery
+        // drops it instead of stopping the restarted channel. Only Pascal passes capture them.
+        // When the batch does not queue within the bound, the start is refused with `BUSY_RETRY`.
+        if result == status::OK
+            && self.arch_mode.is_pascal()
+            && let Some(irq) = self.live_irq_ctx()
+            && !self.wait_for_irq_batch_queued(irq, while_waiting)
+        {
+            result = status::BUSY_RETRY;
+        }
+        result
     }
 
     /// Adopts any pending `NV_PGRAPH_FIFO` (`0x400500`) bit-0 restore debt left by a
@@ -16619,38 +17054,7 @@ impl Engine for LiveEngine {
     fn instance_free(&mut self, gpu: u32, channel: u32, instance: Instance) {
         self.bound_gr_instances
             .retain_unordered(|b| !(b.channel == channel && b.instance_addr == instance.address));
-        // Scrub any queued or backpressured unread replayable-fault entries referencing this
-        // instance block before it can be recycled to a successor channel; each entry keeps
-        // its `page_va` with `inst_ptr = 0` so the fault is still reported as unattributable.
-        self.fault_ring.invalidate_cancelled_inst(instance.address);
-        self.with_unread_faults(|ring, entries| {
-            ring.invalidate_unread_ring_inst(entries, instance.address);
-        });
-        if self.arch_mode.is_pascal() || self.arch_mode.is_maxwell() {
-            self.drop_pascal_mmu_faults_of(instance.address);
-        }
-        if let Some(irq) = self.live_irq_ctx() {
-            irq.sm_errors.forget(instance.address);
-        }
-        if instance.aperture == Aperture::Video {
-            // Invalidate any queued or in-flight deferred PGRAPH fault referencing this
-            // instance address before returning the block to the free pool so a late
-            // worker can never attribute an old fault to a recycled channel.
-            #[cfg(not(nv_rs_edu_guest))]
-            unsafe {
-                nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu, instance.address);
-            }
-            #[cfg(nv_rs_edu_guest)]
-            let _ = gpu;
-            let retired = if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
-                self.retire_gv100_mmu_fault_for_inst(instance.address)
-            } else {
-                true
-            };
-            if retired {
-                self.release_block(instance.address);
-            }
-        }
+        self.instance_free_waiting(gpu, instance, &mut || {});
     }
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
@@ -17225,36 +17629,8 @@ impl Engine for LiveEngine {
         self.live_irq_ctx().map_or(0, |irq| irq.sm_errors.start(instance))
     }
 
-    fn end_mmu_faults(&mut self, _gpu: u32, instance: u64) {
-        self.fault_ring.invalidate_cancelled_inst(instance);
-        let mut dropped = 0;
-        // Stock serves such a packet: stock divergence SD-3462. The packets in a ring that stock has are stock's.
-        if !uvm_owns_fault_intr(self.gpu_id) {
-            let pci = self.pci;
-            self.with_unread_faults(|ring, entries| {
-                dropped = ring.end_unread_ring_inst(entries, instance, |packet| {
-                    for word in [3, 2, 7] {
-                        // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
-                        unsafe { nv_rs_bringup_note(pci, NOTE_MMU_FAULT_UNQUEUED, packet[word]) };
-                    }
-                });
-            });
-            if self.fault_ring.has_ready_cancelled() {
-                wake_cancelled_fault_worker();
-            }
-        }
-        // Queued now, a fault gets a number from before the start.
-        if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell())
-            && !self.pci.is_null()
-            && self.queue_pascal_mmu_faults() != 0
-        {
-            // The queue is full.
-            self.drop_pascal_mmu_faults_of(instance);
-        }
-        if dropped != 0 {
-            // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_MMU_FAULT_DROPPED, dropped) };
-        }
+    fn end_mmu_faults(&mut self, gpu: u32, instance: u64) -> NvStatus {
+        self.end_mmu_faults_waiting(gpu, instance, &mut || {})
     }
 
     fn take_sm_errors(
@@ -20900,10 +21276,9 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu).map_or(0, |e| e.start_sm_errors(gpu, instance))
     }
 
-    fn end_mmu_faults(&mut self, gpu: u32, instance: u64) {
-        if let Some(e) = self.by_gpu_mut(gpu) {
-            e.end_mmu_faults(gpu, instance);
-        }
+    fn end_mmu_faults(&mut self, gpu: u32, instance: u64) -> NvStatus {
+        self.by_gpu_mut(gpu)
+            .map_or(status::OK, |e| e.end_mmu_faults(gpu, instance))
     }
 
     fn take_sm_errors(
@@ -27618,6 +27993,430 @@ mod tests {
         }
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_poll_reports_a_fault_without_an_instance() {
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2830, 0x1000_0000)]);
+        assert_eq!(eng.queue_pascal_mmu_faults(), 0);
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        SCHEDULED_RC.with(|v| {
+            assert_eq!(v.borrow().as_slice(), &[(0, 31, 0, 0xdead_0000, 0x80)]);
+        });
+        eng.clear_and_free();
+    }
+
+    /// A Pascal MMU fault captured by the interrupt thread is already cleared from its unit when
+    /// `instance_free` runs. The free path waits for the pass to queue its batch and then cancels the
+    /// block's fault, so a replacement channel reusing the block is not stopped; a fault of another
+    /// instance in the same batch is still queued.
+    #[test]
+    fn a_captured_pascal_mmu_fault_does_not_outlive_its_instance_block() {
+        const GPU: u32 = 0x100;
+        const OLD: u64 = 0x1234_5000;
+        const OTHER: u64 = 0x2234_5000;
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+        NOTES.take();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        mock.with(|m| {
+            m.plain_regs.extend([
+                (
+                    0x2100,
+                    nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT,
+                ),
+                (0x259c, 1 << 3 | 1 << 7),
+                (0x2870, 0x2_2345),
+                (0x2874, 0x1000),
+                (0x2878, 0),
+                (0x287c, 0),
+            ]);
+            m.read_seq.insert(
+                0x2100,
+                [nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT, 0].into(),
+            );
+        });
+        eng.irq_ctx_slot = 0;
+        let irq = eng.live_irq_ctx().expect("live IRQ context");
+        irq.batch_in_flight.store(0, Ordering::Release);
+        let servicer =
+            StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(true);
+        irq.sync_from_engine(mock.pci(), GPU, 1, servicer);
+        irq.armed.store(true, Ordering::Release);
+        let mut batch = FatalFaultBatch::new(GPU);
+        let (gpu_id, runtime_gen) = irq.thread_service(&mut batch);
+        assert_eq!((gpu_id, batch.len()), (GPU, 2));
+        // The interrupt thread cleared both units before its batch is queued: neither
+        // `drop_pascal_mmu_faults_of` nor the hardware pending units can see the fault now.
+        mock.with(|m| {
+            m.plain_regs.insert(0x2100, 0);
+            m.plain_regs.insert(0x259c, 0);
+        });
+        irq.batch_in_flight.store(1, Ordering::Release);
+        let scheduled = Cell::new(false);
+        eng.instance_free_waiting(
+            GPU,
+            Instance {
+                address: OLD,
+                aperture: Aperture::Video,
+            },
+            &mut || {
+                if !scheduled.replace(true) {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    // SAFETY: the queue of the test mock takes the values by copy.
+                    unsafe {
+                        schedule_pgraph_rc_batch(gpu_id, runtime_gen, &mut batch);
+                    }
+                    irq.batch_in_flight.fetch_sub(1, Ordering::AcqRel);
+                }
+            },
+        );
+        assert!(scheduled.get());
+        let queued: Vec<(u64, u32)> =
+            SCHEDULED_RC.with(|v| v.borrow().iter().map(|f| (f.0, f.1)).collect());
+        assert_eq!(queued, [(OTHER, 31)]);
+        irq.batch_in_flight.store(0, Ordering::Release);
+        irq.armed.store(false, Ordering::Release);
+        irq.pci.store(core::ptr::null_mut(), Ordering::Release);
+        eng.clear_and_free();
+    }
+
+    /// A Pascal channel start whose interrupt batch never queues is refused with `BUSY_RETRY`
+    /// after the bounded wait instead of spinning under the RM node lock, and succeeds once the
+    /// batch has queued.
+    #[test]
+    fn pascal_channel_start_is_refused_when_an_irq_batch_never_queues() {
+        const GPU: u32 = 0x1063;
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        eng.gpu_id = GPU;
+        eng.irq_ctx_slot = 0;
+        let irq = eng.live_irq_ctx().expect("live IRQ context");
+        irq.batch_in_flight.store(1, Ordering::Release);
+        let waits = Cell::new(0u32);
+        assert_eq!(
+            eng.end_mmu_faults_waiting(GPU, 0x1234_5000, &mut || waits.set(waits.get() + 1)),
+            status::BUSY_RETRY
+        );
+        assert_eq!(waits.get(), LiveEngine::IRQ_BATCH_WAIT_MAX_SPINS);
+        irq.batch_in_flight.store(0, Ordering::Release);
+        assert_eq!(
+            eng.end_mmu_faults_waiting(GPU, 0x1234_5000, &mut || {}),
+            status::OK
+        );
+        eng.clear_and_free();
+    }
+
+    /// A Pascal channel start whose `0x259c` does not read is refused with `BUSY_RETRY`: no old
+    /// fault can be queued or dropped, so nothing is acknowledged and the start must not proceed.
+    #[test]
+    fn pascal_channel_start_is_refused_when_mmu_fault_units_do_not_read() {
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        mock.with(|m| {
+            m.plain_regs.insert(0x259c, u32::MAX);
+        });
+        assert_eq!(
+            eng.end_mmu_faults_waiting(0x1063, 0x1234_5000, &mut || {}),
+            status::BUSY_RETRY
+        );
+        assert!(mock_writes_to(0x259c).is_empty());
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        eng.clear_and_free();
+    }
+
+    /// A Pascal channel start whose queue path cannot acknowledge `0x259c` is refused with
+    /// `BUSY_RETRY`: the queued unit may still be latched, and a later capture would give it the
+    /// new restart number. The queue path reports every unit as pending, so the start goes on to
+    /// the drop of its own unit, whose acknowledgement fails too.
+    #[test]
+    fn pascal_channel_start_is_refused_when_the_mmu_fault_ack_fails() {
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        mock.with(|m| m.fail_reg_writes.push(0x259c));
+        assert_eq!(
+            eng.end_mmu_faults_waiting(0x1063, 0x1234_5000, &mut || {}),
+            status::BUSY_RETRY
+        );
+        // Both the queue path and the drop path tried to acknowledge unit 3.
+        assert_eq!(mock_writes_to(0x259c), [1 << 3, 1 << 3]);
+        mock.with(|m| m.fail_reg_writes.clear());
+        assert_eq!(eng.queue_pascal_mmu_faults_exclusive().pending, 0);
+        eng.clear_and_free();
+    }
+
+    /// An interrupt pass that finds no room for a Pascal MMU fault record leaves the unit pending,
+    /// turns its enable off, and has its batch request the capacity-gated poll.
+    #[test]
+    fn a_full_recovery_ring_pauses_the_pascal_mmu_fault_interrupt() {
+        const GPU: u32 = 0x100;
+        const MMU_FAULT: u32 = nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT;
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(true));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2140, 0x7fff_ffff)]);
+        mock.with(|m| {
+            m.plain_regs.insert(0x2100, MMU_FAULT);
+            m.read_seq.insert(0x2100, [MMU_FAULT, 0].into());
+        });
+        eng.irq_ctx_slot = 0;
+        let irq = eng.live_irq_ctx().expect("live IRQ context");
+        irq.batch_in_flight.store(0, Ordering::Release);
+        irq.pascal_mmu_paused.store(false, Ordering::Release);
+        let servicer =
+            StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(true);
+        irq.sync_from_engine(mock.pci(), GPU, 1, servicer);
+        irq.armed.store(true, Ordering::Release);
+        let mut batch = FatalFaultBatch::new(GPU);
+        irq.thread_service(&mut batch);
+        assert_eq!(batch.len(), 0);
+        assert!(batch.has_pending_work());
+        assert!(irq.pascal_mmu_paused.load(Ordering::Acquire));
+        assert_eq!(mock_writes_to(0x2140), [0x7fff_ffff & !MMU_FAULT]);
+        assert!(mock_writes_to(0x259c).is_empty());
+        assert_eq!(irq.stuck_mask.load(Ordering::Acquire) & PMC_BIT_PFIFO, 0);
+        RC_RING_FULL.with(|f| f.set(false));
+        irq.pascal_mmu_paused.store(false, Ordering::Release);
+        irq.armed.store(false, Ordering::Release);
+        irq.pci.store(core::ptr::null_mut(), Ordering::Release);
+        eng.clear_and_free();
+    }
+
+    /// After an interrupt pass turned the Pascal MMU fault enable off because recovery had no
+    /// room, the capacity-gated poll turns it on again only once no unit is left pending.
+    #[test]
+    fn pascal_mmu_fault_enable_is_turned_on_again_once_its_unit_is_queued() {
+        const MMU_FAULT: u32 = nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT;
+        let mock = MockPraminGuard::install();
+        let mut eng =
+            pascal_engine_with_mmu_fault(&mock, &[(0x2140, 0x7fff_ffff & !MMU_FAULT)]);
+        eng.irq_ctx_slot = 0;
+        let irq = eng.live_irq_ctx().expect("live IRQ context");
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        // Nothing paused: the poll leaves the enable alone.
+        irq.pascal_mmu_paused.store(false, Ordering::Release);
+        assert!(!eng.resume_pascal_mmu_irq_if_paused());
+        irq.pascal_mmu_paused.store(true, Ordering::Release);
+        // Still no room: unit 3 stays pending and so does the pause. The slot reservation marks
+        // the capacity-gated poll, so no delayed retry is requested here.
+        RC_RING_FULL.with(|f| f.set(true));
+        assert!(!eng.resume_pascal_mmu_irq_if_paused());
+        assert!(irq.pascal_mmu_paused.load(Ordering::Acquire));
+        assert!(mock_writes_to(0x2140).is_empty());
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        assert!(DELAYED_POLL_CALLS.with(|v| v.borrow().is_empty()));
+        // Room again: the unit is queued and acknowledged, then the enable goes on.
+        RC_RING_FULL.with(|f| f.set(false));
+        assert!(eng.resume_pascal_mmu_irq_if_paused());
+        assert!(!irq.pascal_mmu_paused.load(Ordering::Acquire));
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        assert_eq!(mock_writes_to(0x2140), [0x7fff_ffff]);
+        assert_eq!(SCHEDULED_RC.with(|v| v.borrow().len()), 1);
+        eng.clear_and_free();
+    }
+
+    /// When the paused Pascal MMU fault enable cannot be turned on again because `0x259c` does
+    /// not read, the pause stays and the poll requests a delayed retry.
+    #[test]
+    fn pascal_mmu_fault_enable_requests_a_retry_when_the_units_do_not_read() {
+        const MMU_FAULT: u32 = nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT;
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(
+            &mock,
+            &[(0x2140, 0x7fff_ffff & !MMU_FAULT), (0x259c, u32::MAX)],
+        );
+        eng.irq_ctx_slot = 0;
+        let irq = eng.live_irq_ctx().expect("live IRQ context");
+        irq.pascal_mmu_paused.store(true, Ordering::Release);
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        assert!(!eng.resume_pascal_mmu_irq_if_paused());
+        assert!(irq.pascal_mmu_paused.load(Ordering::Acquire));
+        assert!(mock_writes_to(0x259c).is_empty());
+        assert!(mock_writes_to(0x2140).is_empty());
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        assert_eq!(DELAYED_POLL_CALLS.with(|v| v.borrow().clone()), [(eng.gpu_id, 5)]);
+        irq.pascal_mmu_paused.store(false, Ordering::Release);
+        eng.clear_and_free();
+    }
+
+    /// A Pascal instance block whose old MMU fault cannot be dropped at free time is kept out of
+    /// reuse, and is handed out once a later alloc finds its unit clear.
+    #[test]
+    fn pascal_instance_block_is_retained_until_its_mmu_fault_clears() {
+        const GPU: u32 = 0x5a06;
+        const OLD: u64 = 0x1234_5000;
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        eng.gpu_id = GPU;
+        mock.with(|m| {
+            m.plain_regs.insert(0x259c, u32::MAX);
+        });
+        eng.instance_free(GPU, 0, Instance { address: OLD, aperture: Aperture::Video });
+        assert!(!eng.free_blocks.as_slice().contains(&OLD));
+        assert_eq!(eng.retained_blocks.as_slice(), &[OLD]);
+        mock.with(|m| {
+            m.plain_regs.insert(0x259c, 0);
+        });
+        assert_eq!(eng.alloc_block(), Some(OLD));
+        assert!(eng.retained_blocks.is_empty());
+        eng.clear_and_free();
+    }
+
+    /// Volta's MMU faults do not come through the Pascal records, so a channel start on Volta
+    /// does not wait for an interrupt pass whose batch is in flight.
+    #[test]
+    fn volta_channel_start_does_not_wait_for_an_irq_batch() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x1062;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.irq_ctx_slot = 0;
+        let irq = eng.live_irq_ctx().expect("live IRQ context");
+        irq.batch_in_flight.store(1, Ordering::Release);
+        let waits = Cell::new(0);
+        eng.end_mmu_faults_waiting(0x1062, 0x1234_5000, &mut || {
+            waits.set(waits.get() + 1);
+            irq.batch_in_flight.store(0, Ordering::Release);
+        });
+        assert_eq!(waits.get(), 0);
+        irq.batch_in_flight.store(0, Ordering::Release);
+    }
+
+    /// A Pascal MMU fault record captured by an interrupt pass before a channel starts keeps
+    /// the restart number from before that start: the channel-start path waits for the pass
+    /// to queue its batch, so recovery drops the old fault and leaves the restarted channel
+    /// running. A genuine fault captured after the start keeps the new number and stops it.
+    #[test]
+    fn a_captured_pascal_mmu_fault_before_a_restart_does_not_stop_the_restarted_channel() {
+        const GPU: u32 = 0x0b00;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let mock = MockPraminGuard::install();
+        mock.with(|m| m.fecs_golden_ok = true);
+        let node = crate::rmapi_node::test_rmapi_node();
+        // SAFETY: the test holds the pool lock and owns the node. Each borrow ends with its statement.
+        let pool = || unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+        // SAFETY: as above.
+        let table = || unsafe { &mut (*node.node).classes.channels };
+        let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+        let plan = test_gv100_bar2_plan();
+        assert_eq!(
+            pool().activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table()),
+            Ok(())
+        );
+        rc_channel(pool(), table(), GPU, 0x100);
+        let inst = table().channel(1, 0x101).unwrap().instance.address;
+        let runtime_gen = pool().by_gpu(GPU).unwrap().runtime_gen;
+        let on = |channel: u32| table().channel(1, channel).unwrap().enabled;
+        mock.with(|m| {
+            m.plain_regs.insert(0x2640, 0);
+            m.plain_regs.insert(0x10_0e44, 2);
+        });
+        let recover = |inst: u64, xid: u32, word: u32, restarts: u64| {
+            let (mut chid, mut stale, mut retry) = (u32::MAX, false, false);
+            let none = core::ptr::null_mut::<u32>();
+            // SAFETY: host test fixture; the entry gets writable out pointers.
+            unsafe {
+                crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
+                    GPU, runtime_gen, inst, xid, word, restarts, &mut chid, none, none, &mut stale, &mut retry,
+                );
+            }
+            assert!(!retry);
+            (chid != u32::MAX, stale)
+        };
+
+        // Another error stops the channel, leaving its run's MMU fault to be recovered later.
+        let old = nv_rs_core::rmapi::channel::restarts();
+        assert_eq!(recover(inst, 13, 0xe, old), (true, false));
+        assert!(!on(0x101));
+
+        // The interrupt pass captures the stopped run's Pascal fault and clears its unit
+        // before its batch is queued.
+        let mut pascal = pascal_engine_with_mmu_fault(
+            &mock,
+            &[(0x2830, 0x1000_0000 | (inst >> 12) as u32)],
+        );
+        pascal.gpu_id = GPU;
+        pascal.irq_ctx_slot = 0;
+        let irq = pascal.live_irq_ctx().expect("live IRQ context");
+        irq.batch_in_flight.store(0, Ordering::Release);
+        let servicer = StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(true);
+        irq.sync_from_engine(mock.pci(), GPU, runtime_gen, servicer);
+        irq.armed.store(true, Ordering::Release);
+        mock.with(|m| {
+            m.read_seq.insert(
+                0x2100,
+                [nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT, 0].into(),
+            );
+        });
+        let mut batch = FatalFaultBatch::new(GPU);
+        let (gpu_id, irq_runtime_gen) = irq.thread_service(&mut batch);
+        assert_eq!((gpu_id, batch.len()), (GPU, 1));
+        mock.with(|m| {
+            m.plain_regs.insert(0x2100, 0);
+            m.plain_regs.insert(0x259c, 0);
+        });
+        irq.batch_in_flight.store(1, Ordering::Release);
+        let scheduled = Cell::new(false);
+        pascal.end_mmu_faults_waiting(GPU, inst, &mut || {
+            if !scheduled.replace(true) {
+                #[cfg(not(nv_rs_edu_guest))]
+                // SAFETY: the queue of the test mock takes the values by copy.
+                unsafe {
+                    schedule_pgraph_rc_batch(gpu_id, irq_runtime_gen, &mut batch);
+                }
+                irq.batch_in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+        });
+        assert!(scheduled.get());
+        let old_restarts = SCHEDULED_RESTARTS.get();
+        assert_eq!(old_restarts, old);
+        let queued: Vec<(u64, u32)> =
+            SCHEDULED_RC.take().iter().map(|fault| (fault.0, fault.1)).collect();
+        assert_eq!(queued, [(inst, 31)]);
+
+        // The channel starts again and the old fault is recovered: it is of the ended run
+        // and does not stop the restarted channel.
+        assert_eq!(table().schedule(pool(), &RcResolver, 1, 0x100, &[1, 0, 0]), status::OK);
+        let new = nv_rs_core::rmapi::channel::restarts();
+        assert!(new > old && on(0x101));
+        assert_eq!(recover(inst, 31, 0x80, old_restarts), (false, true));
+        assert!(on(0x101));
+
+        // A genuine new fault after the start is captured by a new pass, takes the new
+        // restart number, and stops the restarted channel.
+        mock.with(|m| {
+            m.plain_regs.insert(0x2100, nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT);
+            m.plain_regs.insert(0x259c, 1 << 3);
+            m.read_seq.insert(
+                0x2100,
+                [nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT, 0].into(),
+            );
+        });
+        let mut new_batch = FatalFaultBatch::new(GPU);
+        let (gpu_id, irq_runtime_gen) = irq.thread_service(&mut new_batch);
+        assert_eq!((gpu_id, new_batch.len()), (GPU, 1));
+        #[cfg(not(nv_rs_edu_guest))]
+        // SAFETY: the queue of the test mock takes the values by copy.
+        unsafe {
+            schedule_pgraph_rc_batch(gpu_id, irq_runtime_gen, &mut new_batch);
+        }
+        assert_eq!(SCHEDULED_RESTARTS.get(), new);
+        assert_eq!(recover(inst, 31, 0x80, SCHEDULED_RESTARTS.get()), (true, false));
+        assert!(!on(0x101));
+
+        irq.batch_in_flight.store(0, Ordering::Release);
+        irq.armed.store(false, Ordering::Release);
+        irq.pci.store(core::ptr::null_mut(), Ordering::Release);
+        pascal.clear_and_free();
+        pool().clear_test_engine();
+    }
+
     /// The fault VA is data: a VA_LO of 0xbad00000 is not taken for a PRI error, so the fault is
     /// still queued.
     #[test]
@@ -27644,6 +28443,205 @@ mod tests {
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
         assert!(mock_writes_to(0x259c).is_empty());
         assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0));
+        eng.clear_and_free();
+    }
+
+    /// Channel start reads, queues and clears Pascal MMU fault units with the live IRQ handle
+    /// quiesced, so the interrupt pass cannot clear a unit behind it and leave this path's write
+    /// acknowledging a newer fault. Only the units read and queued here are acknowledged.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_channel_start_reads_and_clears_mmu_units_with_the_live_irq_quiesced() {
+        const GPU: u32 = 0x5a01;
+        unsafe extern "C" {
+            fn nv_rs_test_irq_ctl_arm(armed: bool, quiesce_rc: i32, arm_rc: i32);
+            fn nv_rs_test_irq_quiesce_calls() -> u32;
+            fn nv_rs_test_irq_arm_calls() -> u32;
+        }
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        eng.gpu_id = GPU;
+        let fake_irq_handle = 0x5a01usize as *mut c_void;
+        eng.irq_handle = fake_irq_handle;
+        register_live_irq_handle(GPU, fake_irq_handle);
+        // SAFETY: host-test-only IRQ control hook in `tests/kernel-unit/ffi.c`.
+        unsafe { nv_rs_test_irq_ctl_arm(true, 0, 0) };
+        assert_eq!(
+            eng.end_mmu_faults_waiting(GPU, 0x1234_5000, &mut || {}),
+            status::OK
+        );
+        // SAFETY: reads host-test-only counters armed above.
+        unsafe {
+            assert_eq!(nv_rs_test_irq_quiesce_calls(), 1);
+            assert_eq!(nv_rs_test_irq_arm_calls(), 1);
+        }
+        assert!(!is_irq_handle_quiesced(fake_irq_handle));
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        assert_eq!(
+            SCHEDULED_RC.with(|v| v.borrow().clone()),
+            vec![(
+                0x1234_5000,
+                nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT,
+                0,
+                0xdead_0000,
+                0x80,
+            )]
+        );
+        // SAFETY: resets host-test IRQ hook before teardown.
+        unsafe { nv_rs_test_irq_ctl_arm(false, 0, 0) };
+        register_live_irq_handle(GPU, core::ptr::null_mut());
+        eng.irq_handle = core::ptr::null_mut();
+        eng.clear_and_free();
+    }
+
+    /// Instance free drops the units naming the freed block with the live IRQ handle quiesced;
+    /// another instance's pending unit is left for the next poll.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_instance_free_reads_and_clears_mmu_units_with_the_live_irq_quiesced() {
+        const GPU: u32 = 0x5a02;
+        const OLD: u64 = 0x1234_5000;
+        unsafe extern "C" {
+            fn nv_rs_test_irq_ctl_arm(armed: bool, quiesce_rc: i32, arm_rc: i32);
+            fn nv_rs_test_irq_quiesce_calls() -> u32;
+            fn nv_rs_test_irq_arm_calls() -> u32;
+        }
+        let regs = [
+            (0x259c, (1 << 3) | (1 << 7)),
+            (0x2870, 0x1002_2345),
+            (0x2874, 0x1000),
+            (0x2878, 0),
+            (0x287c, 0),
+        ];
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &regs);
+        eng.gpu_id = GPU;
+        eng.vram_cursor = 0x1000_0000;
+        let fake_irq_handle = 0x5a02usize as *mut c_void;
+        eng.irq_handle = fake_irq_handle;
+        register_live_irq_handle(GPU, fake_irq_handle);
+        // SAFETY: host-test-only IRQ control hook in `tests/kernel-unit/ffi.c`.
+        unsafe { nv_rs_test_irq_ctl_arm(true, 0, 0) };
+        eng.instance_free(GPU, 0, Instance { address: OLD, aperture: Aperture::Video });
+        // SAFETY: reads host-test-only counters armed above.
+        unsafe {
+            assert_eq!(nv_rs_test_irq_quiesce_calls(), 1);
+            assert_eq!(nv_rs_test_irq_arm_calls(), 1);
+        }
+        assert!(!is_irq_handle_quiesced(fake_irq_handle));
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        assert!(
+            eng.free_blocks.as_slice().contains(&OLD),
+            "cleanup succeeded, so the block is released for reuse"
+        );
+        // SAFETY: resets host-test IRQ hook before teardown.
+        unsafe { nv_rs_test_irq_ctl_arm(false, 0, 0) };
+        register_live_irq_handle(GPU, core::ptr::null_mut());
+        eng.irq_handle = core::ptr::null_mut();
+        eng.clear_and_free();
+    }
+
+    /// A live IRQ handle that cannot be quiesced stops both Pascal paths before they read or
+    /// clear the units: nothing is queued, `0x259c` is untouched and every unit stays pending.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_mmu_fault_paths_leave_units_pending_when_the_live_irq_cannot_be_quiesced() {
+        unsafe extern "C" {
+            fn nv_rs_test_irq_ctl_arm(armed: bool, quiesce_rc: i32, arm_rc: i32);
+            fn nv_rs_test_irq_quiesce_calls() -> u32;
+            fn nv_rs_test_irq_arm_calls() -> u32;
+        }
+        for (gpu, free) in [(0x5a03u32, false), (0x5a04u32, true)] {
+            let mock = MockPraminGuard::install();
+            RC_RING_FULL.with(|f| f.set(false));
+            DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+            clear_gr_reset_deferred(gpu);
+            let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+            eng.gpu_id = gpu;
+            eng.vram_cursor = 0x1000_0000;
+            let fake_irq_handle = (gpu as usize) as *mut c_void;
+            eng.irq_handle = fake_irq_handle;
+            register_live_irq_handle(gpu, fake_irq_handle);
+            // SAFETY: host-test-only IRQ control hook returning -EIO on quiesce.
+            unsafe { nv_rs_test_irq_ctl_arm(true, -5, 0) };
+            if free {
+                eng.instance_free(
+                    gpu,
+                    0,
+                    Instance { address: 0x1234_5000, aperture: Aperture::Video },
+                );
+            } else {
+                assert_eq!(
+                    eng.end_mmu_faults_waiting(gpu, 0x1234_5000, &mut || {}),
+                    status::BUSY_RETRY,
+                    "the channel start must be deferred"
+                );
+            }
+            // SAFETY: reads host-test-only counters armed above.
+            unsafe {
+                assert_eq!(nv_rs_test_irq_quiesce_calls(), 1, "free={free}");
+                assert_eq!(nv_rs_test_irq_arm_calls(), 0, "free={free}");
+            }
+            assert!(mock_writes_to(0x259c).is_empty(), "free={free}");
+            assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()), "free={free}");
+            assert!(
+                !eng.free_blocks.as_slice().contains(&0x1234_5000),
+                "free={free}: the block must stay out of reuse"
+            );
+            assert!(take_irq_rearm_after_gr_reset(gpu), "free={free}");
+            DELAYED_POLL_CALLS.with(|v| {
+                assert_eq!(
+                    v.borrow().as_slice(),
+                    &[(gpu, IRQ_REFRESH_RETRY_DELAY_MS)],
+                    "free={free}"
+                );
+                v.borrow_mut().clear();
+            });
+            clear_gr_reset_deferred(gpu);
+            // SAFETY: resets host-test IRQ hook before teardown.
+            unsafe { nv_rs_test_irq_ctl_arm(false, 0, 0) };
+            register_live_irq_handle(gpu, core::ptr::null_mut());
+            eng.irq_handle = core::ptr::null_mut();
+            eng.clear_and_free();
+        }
+    }
+
+    /// The polled service already quiesced the live IRQ handle: the Pascal unit read and clear
+    /// reuse that quiesce and do not rearm it.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_mmu_fault_units_preserve_an_outer_irq_quiesce() {
+        const GPU: u32 = 0x5a05;
+        unsafe extern "C" {
+            fn nv_rs_test_irq_ctl_arm(armed: bool, quiesce_rc: i32, arm_rc: i32);
+            fn nv_rs_test_irq_quiesce_calls() -> u32;
+            fn nv_rs_test_irq_arm_calls() -> u32;
+        }
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        eng.gpu_id = GPU;
+        let fake_irq_handle = 0x5a05usize as *mut c_void;
+        eng.irq_handle = fake_irq_handle;
+        register_live_irq_handle(GPU, fake_irq_handle);
+        set_irq_handle_quiesced(fake_irq_handle, true);
+        // SAFETY: host-test-only IRQ control hook in `tests/kernel-unit/ffi.c`.
+        unsafe { nv_rs_test_irq_ctl_arm(true, 0, 0) };
+        assert_eq!(eng.queue_pascal_mmu_faults(), 0);
+        // SAFETY: reads host-test-only counters armed above.
+        unsafe {
+            assert_eq!(nv_rs_test_irq_quiesce_calls(), 0);
+            assert_eq!(nv_rs_test_irq_arm_calls(), 0);
+        }
+        assert!(is_irq_handle_quiesced(fake_irq_handle));
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        assert_eq!(SCHEDULED_RC.with(|v| v.borrow().len()), 1);
+        // SAFETY: resets host-test IRQ hook before teardown.
+        unsafe { nv_rs_test_irq_ctl_arm(false, 0, 0) };
+        register_live_irq_handle(GPU, core::ptr::null_mut());
+        eng.irq_handle = core::ptr::null_mut();
         eng.clear_and_free();
     }
 
@@ -48457,6 +49455,96 @@ mod tests {
             let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
             pool.clear_test_engine();
         }
+    }
+
+    /// Only Pascal paths read the per-unit MMU fault records; GP100 is one of them, Volta is not,
+    /// and the flag follows the servicer through `LiveIrqContext`.
+    #[test]
+    fn pascal_mmu_records_follow_the_live_servicer_on_pascal_including_gp100() {
+        let mock = MockPraminGuard::install();
+        for (arch, expected) in [
+            (EngineArchMode::Pascal(ChipId::Gp100), true),
+            (EngineArchMode::Pascal(ChipId::Gp106), true),
+            (EngineArchMode::Maxwell(ChipId::Gm107), false),
+            (EngineArchMode::VoltaGv100, false),
+        ] {
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 0x1062;
+            eng.pci = mock.pci();
+            eng.arch_mode = arch;
+            eng.irq_ctx_slot = 0;
+            mock.with(|m| {
+                m.plain_regs.clear();
+                m.plain_regs.extend([
+                    (0x0, 0x1360_00a1),
+                    (0x2004, 3),
+                    (0x259c, 0),
+                    (u64::from(PMC_INTR_0), 0),
+                    (u64::from(PMC_INTR_EN_0), 0),
+                    (0x2100, 0),
+                    (0x40_0100, 0),
+                ]);
+                m.reg_writes.clear();
+            });
+            let mut outcome = ServiceOutcome::default();
+            let (servicer, drained) = eng.probe_pgraph_only_servicer(None, false, &mut outcome);
+            assert!(drained, "{arch:?}");
+            assert_eq!(servicer.pascal_mmu_records, expected, "{arch:?}");
+            let ctx = eng.live_irq_ctx().expect("live IRQ context");
+            ctx.sync_from_engine(mock.pci(), eng.gpu_id, 1, servicer);
+            assert_eq!(ctx.load_servicer().pascal_mmu_records, expected, "{arch:?}");
+            ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
+        }
+    }
+
+    /// Two MMU fault records of one channel in one batch keep the first fault's address and
+    /// information word; a record of another channel is a second slot.
+    #[test]
+    fn fatal_fault_batch_keeps_first_mmu_fault_address_of_a_channel() {
+        const XID: u32 = nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
+        let mut batch = FatalFaultBatch::new(1);
+        batch.record(
+            PgraphExceptionSummary {
+                exception: 0,
+                gpc_detail: 0xbad0_0000,
+                warp_esr: 0x8000_0102,
+                current_ctx: 0x8000_0100,
+                ..PgraphExceptionSummary::default()
+            },
+            XID,
+        );
+        batch.record(
+            PgraphExceptionSummary {
+                exception: 1,
+                gpc_detail: 0x0000_2000,
+                warp_esr: 0x0000_1f03,
+                current_ctx: 0x8000_0100,
+                ..PgraphExceptionSummary::default()
+            },
+            XID,
+        );
+        batch.record(
+            PgraphExceptionSummary {
+                exception: 2,
+                gpc_detail: 0x0000_4000,
+                warp_esr: 0x0000_1f04,
+                current_ctx: 0x8000_0200,
+                ..PgraphExceptionSummary::default()
+            },
+            XID,
+        );
+        assert_eq!(batch.len(), 2);
+        let first = batch.get(0).expect("first slot");
+        assert_eq!(
+            (first.ex_mask, first.detail, first.warp_esr),
+            (0, 0xbad0_0000, 0x8000_0102)
+        );
+        let second = batch.get(1).expect("second slot");
+        assert_eq!(
+            (second.ex_mask, second.detail, second.warp_esr),
+            (2, 0x0000_4000, 0x0000_1f04)
+        );
     }
 
     #[test]
