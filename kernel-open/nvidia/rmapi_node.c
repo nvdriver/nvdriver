@@ -3086,9 +3086,13 @@ static inline void nv_rs_pool_claim_release_locked(enum nv_rs_pool_kind kind, u6
 /* The Dual MIT/GPL EDU guest checks WC in the linear map, vmap and user mappings (SD-5243). */
 static inline bool nv_rs_pat_wc_supported(void)
 {
-#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL) && \
-    (!defined(KBUILD_MODNAME) || defined(NV_RS_PCI_TEST_EDU))
+#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL)
+#ifdef KBUILD_MODNAME
+    /* pat_enabled() is EXPORT_SYMBOL_GPL. Without PAT the kernel encodes WC as UC-. */
+    return cachemode2protval(_PAGE_CACHE_MODE_WC) != cachemode2protval(_PAGE_CACHE_MODE_UC_MINUS);
+#else
     return pat_enabled();
+#endif
 #else
     return false;
 #endif
@@ -4384,7 +4388,7 @@ bool nv_rs_rmapi_os_pages_uc(struct page **pages, u64 count)
 }
 bool nv_rs_rmapi_os_pages_wc(struct page **pages, u64 count)
 {
-#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL) && defined(NV_RS_PCI_TEST_EDU)
+#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL)
     return nv_rs_pat_wc_supported() && count <= INT_MAX && set_pages_array_wc(pages, (int)count) == 0;
 #else
     (void)pages;
@@ -7576,13 +7580,13 @@ void nv_rs_rmapi_os_release_retained(u64 token)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
 }
 
-/* Write-combined protection for `prot`. Production x86 uses pgprot_noncached() because pgprot_writecombine() is
- * EXPORT_SYMBOL_GPL there; other architectures keep true write-combining (on arm64 pgprot_noncached()
- * selects Device-nGnRnE, which disables write merging and requires strict alignment). */
+/* Write-combined protection for `prot`. On x86 pgprot_writecombine() is EXPORT_SYMBOL_GPL, so a module build
+ * makes the same value from cachemode2protval(), as nvidia-drm does (SD-5246). Uncached is no substitute: the
+ * CPU fills the copy buffers of libcuda through these mappings. */
 static pgprot_t nv_rs_rmapi_wc_prot(pgprot_t prot)
 {
-#if defined(CONFIG_X86) && !defined(NV_RS_PCI_TEST_EDU)
-    return pgprot_noncached(prot);
+#if defined(CONFIG_X86) && defined(KBUILD_MODNAME)
+    return __pgprot((pgprot_val(prot) & ~_PAGE_CACHE_MASK) | cachemode2protval(_PAGE_CACHE_MODE_WC));
 #else
     return pgprot_writecombine(prot);
 #endif
@@ -14229,9 +14233,19 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
              * expected on non-ECC / VBIOS-subset SKUs, so suppress their routine dmesg chatter. */
             /* cmd=0x20809037 (6,024 B) with size=1 -> 0x1f is skipped for any caller: nvidia-powerd
              * 580.178.04 has a sampler that sends it about once a second. */
-            if (st == 0x56u &&
-                ((request.command == 0x2b && (id == 0xc639u || id == 0xc640u)) ||
-                 (request.command == 0x2a && (id == 0x2080a61du || id == 0x2080852fu)))) {
+            /* Per-second monitoring polls query controls that not every SKU implements:
+             * 0x20802096 (PERF20), 0x20801344 (FB), 0x20809038 (CLK_GET_FLAG_7F6),
+             * 0x20810110/0x20810111 (SUBBIN) and 0xc0e10105 (class C0E1) answer 0x56 on
+             * GV100 as well (REA-verified), and 0x90e70113 (INFOROM_BBX_GET_FLUSH_INFO)
+             * is 0x55 (NOT_READY) where the InfoROM black box is absent. NVML renders
+             * these as "N/A", so sample them like the #2354 pairs. */
+            if ((st == 0x56u &&
+                 ((request.command == 0x2b && (id == 0xc639u || id == 0xc640u)) ||
+                  (request.command == 0x2a && (id == 0x2080a61du || id == 0x2080852fu ||
+                                               id == 0x20802096u || id == 0x20801344u ||
+                                               id == 0x20809038u || id == 0x20810110u ||
+                                               id == 0x20810111u || id == 0xc0e10105u)))) ||
+                (request.command == 0x2a && id == 0x90e70113u && st == 0x55u)) {
                 /* #2354: sample the noisy pairs without consuming the normal failure budget.
                  * The rm_op trace retains individual failures, including non-poll callers. */
                 static DEFINE_RATELIMIT_STATE(noisy_unsupported, 60 * HZ, 1);
