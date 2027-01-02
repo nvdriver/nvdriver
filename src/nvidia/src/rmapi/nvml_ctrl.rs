@@ -22593,10 +22593,17 @@ pub(crate) mod tests {
                 [get(&params, 0x00), get(&params, 0x04), get(&params, 0x08)],
                 [requested, 2, 3]
             );
-            for (p, expected) in [[1, 2, 3, 4], [5, 7, 6, 8], [0, 0, 42, 0]].into_iter().enumerate() {
+            for (p, expected) in [[1, 2, 3, 4], [5, 7, 6, 8], [0, 0, 42, 0]]
+                .into_iter()
+                .enumerate()
+            {
                 let base = 0x10 + p * 0x40;
                 for (slot, count) in expected.into_iter().enumerate() {
-                    let want = if slot / 2 < requested as usize { count } else { 0 };
+                    let want = if slot / 2 < requested as usize {
+                        count
+                    } else {
+                        0
+                    };
                     assert_eq!(crate::le::idx::u64(&params, base + slot * 8), want);
                 }
             }
