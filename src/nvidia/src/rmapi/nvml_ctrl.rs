@@ -9761,11 +9761,8 @@ fn gm107_steps(
 ) -> Result<(), VbiosError> {
     let (range_count, step_count) = (table.ranges.count, table.steps.count);
     let ranges = out.ranges.get_mut(..usize::from(range_count));
-    for (range, at) in ranges
-        .ok_or(VbiosError::Bounds)?
-        .iter_mut()
-        .zip(table.ranges.entries())
-    {
+    let ranges = ranges.ok_or(VbiosError::Bounds)?;
+    for (range, at) in ranges.iter_mut().zip(table.ranges.entries()) {
         let key = image.u16(at)?;
         let [first, last] = image.bytes(at + 2)?;
         *range = match (key & 0x1f, (key >> 5 & 0x1f) as u8) {
@@ -9786,6 +9783,7 @@ fn gm107_steps(
             _ => return Err(VbiosError::Version),
         };
     }
+    sort_ranges(ranges);
     let steps = out.steps.get_mut(..usize::from(step_count));
     for (step, at) in steps
         .ok_or(VbiosError::Bounds)?
@@ -9801,6 +9799,25 @@ fn gm107_steps(
     }
     (out.range_count, out.step_count) = (range_count, step_count);
     Ok(())
+}
+
+/// The order of stock's ranges (`_nv015102rm`): by P-state, unused ones last. Stock changes places with the row that it
+/// finds and does not move the rows between, so P8, P5, P0 becomes P0, P8, P5.
+fn sort_ranges(ranges: &mut [StepRange]) {
+    // The VBIOS counts from P15, and 0 is an unused row.
+    let key = |range: &StepRange| match range.pstate {
+        0 => u8::MAX,
+        byte => 15 - (byte & 15),
+    };
+    for i in 1..ranges.len() {
+        let new = key(&ranges[i]);
+        let larger = ranges[..i]
+            .iter()
+            .rev()
+            .take_while(|&range| key(range) > new);
+        let to = i - larger.count();
+        ranges.swap(i, to);
+    }
 }
 
 /// Minimum and maximum of GPC2CLK and SYS2CLK in one P-state, twice the clocks that NVML shows.
