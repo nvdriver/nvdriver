@@ -307,7 +307,7 @@ fn caps_follow_version_and_bridge() {
     assert_eq!(word(version::V6_0, true, 0, 48), (0x119f, 1));
 }
 
-/// For later (S5): four trained links of an NV4 bridge to another GA102, as the core library would record them.
+/// Four trained links of an NV4 bridge to another GA102, as the core library records them.
 /// Per link P2P and atomics, bridge-sensable and bridged, L0, VALID (0x11ca); the far end's PCI location; no loop.
 #[test]
 fn status_of_four_active_links_to_a_peer() {
@@ -332,7 +332,13 @@ fn status_of_four_active_links_to_a_peer() {
         layout: Layout::R620,
         reply: &reply,
     };
-    encode_status(&state, GPU_ID, Some(lc), peer, &mut out).unwrap();
+    let core = |i: usize| {
+        Some(CoreLink {
+            remote: peer(i),
+            ..CoreLink::default()
+        })
+    };
+    encode_status(&state, GPU_ID, Some(lc), core, &mut out).unwrap();
     let mut want = stock_no_bridge(&U620, 27_704);
     for i in 0..4usize {
         let o = U620.links_at + U620.stride * i;
@@ -363,9 +369,12 @@ fn status_of_four_active_links_to_a_peer() {
     // a loopback-capable far end on the same link number is a loopback
     let mut out = vec![0u8; 13_344];
     let loopback = |i: usize| {
-        peer(i).map(|r| RemoteEnd {
-            loopback_supported: true,
-            ..r
+        Some(CoreLink {
+            remote: peer(i).map(|r| RemoteEnd {
+                loopback_supported: true,
+                ..r
+            }),
+            ..CoreLink::default()
         })
     };
     let reply = clock_reply(Layout::R580, state.enabled, true);
@@ -375,6 +384,38 @@ fn status_of_four_active_links_to_a_peer() {
     };
     encode_status(&state, GPU_ID, Some(lc), loopback, &mut out).unwrap();
     assert_eq!(out[0x20 + 0x39], 1);
+}
+
+/// The core library's receiver-detect lanes and local SID of a link reach its record (A :523, :956-958), also for
+/// a link that is not connected; without the library the lanes are 0 and the caller's SID is kept.
+#[test]
+fn status_reports_the_core_librarys_lanes_and_local_sid() {
+    let state = ga102(Layout::R580);
+    let reply = clock_reply(Layout::R580, state.enabled, true);
+    let lc = LinkAndClock {
+        layout: Layout::R580,
+        reply: &reply,
+    };
+    let at = |i: usize| 0x20 + 0xd0 * i;
+    let mut out = vec![0u8; 13_344];
+    for i in 0..4 {
+        put(&mut out, at(i) + 0x48, &0x77u64.to_le_bytes());
+    }
+    let core = |i: usize| {
+        (i != 3).then_some(CoreLink {
+            lane_rxdet_status_mask: 0xf,
+            local_sid: Some(0xabc0 + i as u64),
+            remote: None,
+        })
+    };
+    encode_status(&state, GPU_ID, Some(lc), core, &mut out).unwrap();
+    for i in 0..3 {
+        assert_eq!(le::u32(&out, at(i) + 0x50), 0xf);
+        assert_eq!(le::u64(&out, at(i) + 0x48), 0xabc0 + i as u64);
+        assert_eq!(out[at(i) + 0x38], 0);
+    }
+    assert_eq!(le::u32(&out, at(3) + 0x50), 0);
+    assert_eq!(le::u64(&out, at(3) + 0x48), 0x77);
 }
 
 // ---- discovery ----

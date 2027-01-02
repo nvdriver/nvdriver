@@ -190,18 +190,26 @@ impl Layout {
     /// four controls must all be a known layout's; a release with other sizes (615.71.09: 1072, 32, 88, 3880) has no
     /// verified layout and gets `None`.
     pub fn for_firmware(gmc: bool) -> Option<Layout> {
+        Self::for_firmware_of(gmc, &PROBE_COMMANDS, Layout::param_bytes)
+    }
+
+    /// The layout whose size of each of `cmds` (`size`) is the booted GSP-RM firmware's: the export table of 580
+    /// (`gmc == false`) or of the active GMCAPI profile. `None` when no known layout has them all.
+    pub fn for_firmware_of(
+        gmc: bool,
+        cmds: &[u32],
+        size: fn(Layout, u32) -> usize,
+    ) -> Option<Layout> {
         let abi = if gmc {
             crate::rmapi::abi::Abi::Gmc
         } else {
             crate::rmapi::abi::Abi::R580
         };
-        let size =
+        let table =
             |cmd| crate::rmapi::server::control_info_in(abi, cmd).map(|m| m.param_size as usize);
-        [Layout::R580, Layout::R620].into_iter().find(|l| {
-            PROBE_COMMANDS
-                .iter()
-                .all(|&c| size(c) == Some(l.param_bytes(c)))
-        })
+        [Layout::R580, Layout::R620]
+            .into_iter()
+            .find(|&l| cmds.iter().all(|&c| table(c) == Some(size(l, c))))
     }
 
     /// 0 for A, 1 for B, as the probe logs it.
@@ -555,10 +563,17 @@ pub enum Mode {
     /// Discovery once after GSP-RM is up, kept, and `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS` answered on the kernel side
     /// from it (`nvlink_gsp_ctrl`).
     Status,
+    /// What `status` does, then stock's StatePreInit and StateLoad controls for this GPU (`nvlink_stateload`), every
+    /// answer logged; no link is initialised or trained.
+    StateLoad,
+    /// What `stateload` does, then the NVLink core library's discovery for this GPU alone (`nvlink_core`): stock's
+    /// `knvlinkCoreGetRemoteDeviceInfo`, which brings the links from OFF to SWCFG over `CORE_CALLBACK` and pairs them.
+    Train,
 }
 
 impl Mode {
-    /// The module parameter's value: `off` (or empty, or `0`), `probe` and `status`; anything else is `None`.
+    /// The module parameter's value: `off` (or empty, or `0`), `probe`, `status`, `stateload` and `train`; anything
+    /// else is `None`.
     pub fn parse(value: &[u8]) -> Option<Mode> {
         let v = value.trim_ascii();
         if v.is_empty() || le::idx::eq(v, b"off") || le::idx::eq(v, b"0") {
@@ -567,6 +582,10 @@ impl Mode {
             Some(Mode::Probe)
         } else if le::idx::eq(v, b"status") {
             Some(Mode::Status)
+        } else if le::idx::eq(v, b"stateload") {
+            Some(Mode::StateLoad)
+        } else if le::idx::eq(v, b"train") {
+            Some(Mode::Train)
         } else {
             None
         }
