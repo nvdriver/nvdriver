@@ -1803,6 +1803,35 @@ class KbuildMTests(unittest.TestCase):
         for name in artifacts:
             self.assertFalse((real / name).exists(), f"{name} survived unsync")
 
+    def test_recreated_mirror_excludes_replacements_kept_by_unsync(self):
+        real = self.make_repo(self.tmp, "space repo") / "kernel-open"
+        names = ("Module.symvers", "uvm_bridge/Module.symvers")
+        result = self.run_script("mirror", str(real), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        for name in names:
+            (mirror / name).write_text("build\n")
+        done = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for name in names:
+            (real / name).write_text("replacement\n")
+        done = self.run_script("unsync", str(mirror), str(real))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shutil.rmtree(mirror.parent)
+
+        result = self.run_script("mirror", str(real), "uvm_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        self.assertFalse((mirror / ".kbuild-sync-manifest").exists())
+        for name in names:
+            self.assertFalse((mirror / name).is_symlink(), name)
+            (mirror / name).write_text("rebuild\n")
+        done = self.run_script("sync", str(mirror), str(real))
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("collide", done.stderr)
+        for name in names:
+            self.assertEqual((real / name).read_text(), "replacement\n")
+
     def test_moved_checkout_build_and_clean(self):
         repo = self.make_repo(self.tmp, "repo  moved")
         real = repo / "kernel-open"

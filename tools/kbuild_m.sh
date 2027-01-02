@@ -230,6 +230,16 @@ mirror)
 		printf '%s\t%s\n' "${sum%% *}" "$2" >>"$dst/$manifest"
 	}
 
+	# Cleanup removes the manifest but retains user replacements in the
+	# keep ledger. Never link them or claim them as legacy outputs.
+	excluded_output() {
+		is_recorded "$src" "$1" && return 0
+		[ -f "$src/.kbuild-unsync-keep" ] || return 1
+		grep -Fx -- "$1" "$src/.kbuild-unsync-keep" >/dev/null && return 0
+		[ "$?" = 1 ] || exit 1
+		return 1
+	}
+
 	# Both loops leave out paths the manifest records: those are copies an
 	# earlier sync published, not sources. A recreated mirror that linked
 	# them would let kbuild write through the link into the real file, whose
@@ -261,7 +271,7 @@ mirror)
 				# Keep whatever is already there: healthy source
 				# symlinks and artifacts of earlier builds alike.
 				# Replace broken leftover links.
-				if [ -e "$dst/$name/$sname" ] || is_recorded "$src" "$name/$sname"; then
+				if [ -e "$dst/$name/$sname" ] || excluded_output "$name/$sname"; then
 					continue
 				fi
 				remember_output "$sub" "$name/$sname"
@@ -272,7 +282,7 @@ mirror)
 
 		# -e follows the symlink: an existing valid entry (including a
 		# healthy link) is kept; a broken leftover link is replaced.
-		if [ -e "$dst/$name" ] || is_recorded "$src" "$name"; then
+		if [ -e "$dst/$name" ] || excluded_output "$name"; then
 			continue
 		fi
 		[ "$name" != "$manifest" ] && [ "$name" != .kbuild-unsync-keep ] || continue
