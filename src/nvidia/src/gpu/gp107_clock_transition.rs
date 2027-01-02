@@ -17,10 +17,10 @@ pub const REQUEST_BYTES: usize = 0xd8;
 pub const GPC2CLK: u32 = 0x1000;
 pub const XBAR2CLK: u32 = 0x4000;
 pub const SYS2CLK: u32 = 0x8000;
-const GPC_DOMAIN: u8 = 0;
-const XBAR_DOMAIN: u8 = 1;
+pub(crate) const GPC_DOMAIN: u8 = 0;
+pub(crate) const XBAR_DOMAIN: u8 = 1;
 const MEMORY_DOMAIN: u8 = 2;
-const SYS_DOMAIN: u8 = 3;
+pub(crate) const SYS_DOMAIN: u8 = 3;
 const VIDEO_DOMAIN: u8 = 7;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
