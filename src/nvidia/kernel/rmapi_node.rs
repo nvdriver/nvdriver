@@ -17252,7 +17252,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             eng_runtime_gen,
             &mut follow_up_faults,
         );
-        crate::rmapi_engine::poll_for_outcome(gpu_id, poll_outcome);
+        // When IRQ refresh failed, `defer_irq_refresh_retry` owns the bounded delayed retry
+        // schedule (`10 ms` -> `1000 ms`, pausing during GR reset and stopping on removal).
+        // Skip scheduling a competing `RetryableIoError` poll (`5 ms`) that would override its
+        // slower deadline via `time_before` in `nv_rs_rmapi_pgraph_rc_request_poll_delayed`.
+        if refresh_ok || poll_outcome != crate::rmapi_engine::PfifoPollOutcome::RetryableIoError {
+            crate::rmapi_engine::poll_for_outcome(gpu_id, poll_outcome);
+        }
         if !refresh_ok {
             if irq_quiesced {
                 // `live_irq_mask` only masks managed PFIFO/PGRAPH bits; when refresh fails

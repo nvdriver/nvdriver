@@ -1381,6 +1381,17 @@ const MAX_IRQ_REFRESH_RETRIES: u32 = 8;
 const IRQ_REFRESH_RETRY_DELAY_MS: u32 = 10;
 #[cfg(not(nv_rs_edu_guest))]
 const IRQ_REFRESH_SLOW_RETRY_DELAY_MS: u32 = 1000;
+#[cfg(not(nv_rs_edu_guest))]
+const IO_ERROR_POLL_RETRY_DELAY_MS: u32 = 5;
+#[cfg(not(nv_rs_edu_guest))]
+const MAX_IO_ERROR_POLL_FAST_RETRIES: u32 = MAX_IRQ_REFRESH_RETRIES;
+#[cfg(not(nv_rs_edu_guest))]
+const IO_ERROR_POLL_SLOW_RETRY_DELAY_MS: u32 = IRQ_REFRESH_SLOW_RETRY_DELAY_MS;
+/// Packed `(gpu_id << 32) | consecutive_retries` table bounding repeated
+/// `PfifoPollOutcome::RetryableIoError` delayed polls per GPU (`0` = empty slot).
+#[cfg(not(nv_rs_edu_guest))]
+static IO_ERROR_POLL_SLOTS: [AtomicU64; MAX_LIVE_GPUS] =
+    [const { AtomicU64::new(0) }; MAX_LIVE_GPUS];
 
 pub(crate) fn is_gr_reset_in_flight(pci: *mut c_void) -> bool {
     if pci.is_null() {
@@ -1507,10 +1518,70 @@ pub(crate) fn defer_irq_refresh_retry(gpu_id: u32, pci: *mut c_void) {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn increment_io_error_poll_retry(gpu_id: u32) -> Option<u32> {
+    if gpu_id == 0 {
+        return None;
+    }
+    let cap = MAX_IO_ERROR_POLL_FAST_RETRIES.saturating_add(1);
+    'outer: for _ in 0..MAX_LIVE_GPUS {
+        let mut empty_slot = None;
+        for i in 0..MAX_LIVE_GPUS {
+            let cur = IO_ERROR_POLL_SLOTS[i].load(Ordering::Acquire);
+            if cur == 0 {
+                if empty_slot.is_none() {
+                    empty_slot = Some(i);
+                }
+                continue;
+            }
+            if (cur >> 32) as u32 == gpu_id {
+                let next = (cur as u32).saturating_add(1).min(cap);
+                let desired = (u64::from(gpu_id) << 32) | u64::from(next);
+                if IO_ERROR_POLL_SLOTS[i]
+                    .compare_exchange(cur, desired, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Some(next);
+                }
+                continue 'outer;
+            }
+        }
+        let Some(slot) = empty_slot else {
+            return None;
+        };
+        let desired = (u64::from(gpu_id) << 32) | 1;
+        if IO_ERROR_POLL_SLOTS[slot]
+            .compare_exchange(0, desired, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Some(1);
+        }
+    }
+    None
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn reset_io_error_poll_retries(gpu_id: u32) {
+    if gpu_id == 0 {
+        return;
+    }
+    for slot in &IO_ERROR_POLL_SLOTS {
+        let mut cur = slot.load(Ordering::Acquire);
+        while (cur >> 32) as u32 == gpu_id {
+            match slot.compare_exchange_weak(cur, 0, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(seen) => cur = seen,
+            }
+        }
+    }
+}
+
 fn clear_gr_reset_deferred(gpu_id: u32) {
     if gpu_id == 0 {
         return;
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    reset_io_error_poll_retries(gpu_id);
     for i in 0..MAX_LIVE_GPUS {
         if GR_RESET_DEFER_GPU[i].load(Ordering::Acquire) == gpu_id {
             GR_RESET_DEFER_FLAGS[i].store(0, Ordering::Release);
@@ -3254,18 +3325,42 @@ pub(crate) fn request_pgraph_rc_poll(gpu_id: u32, delay_ms: Option<u32>) {
 }
 
 /// Asks the RC worker for the poll that `outcome` needs.
+///
+/// Consecutive [`PfifoPollOutcome::RetryableIoError`] polls use fast `5 ms` retries for the first
+/// `MAX_IO_ERROR_POLL_FAST_RETRIES` attempts, then step down to `1000 ms` slow backoff so a
+/// persistent PRI fault (e.g. an unstarted GR0/FECS returning `0xbadf1201`) cannot spin the RC
+/// worker at 200 Hz. Any non-error outcome resets the counter back to fast retries.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn poll_for_outcome(gpu_id: u32, outcome: PfifoPollOutcome) {
+    if gpu_id == 0 {
+        return;
+    }
     match outcome {
         // Yield via a 1 ms delayed poll so a continuously reasserting PGRAPH source
         // with `live_pci_irq=0` cannot spin the RC worker unboundedly.
-        PfifoPollOutcome::BudgetExhausted => request_pgraph_rc_poll(gpu_id, Some(1)),
+        PfifoPollOutcome::BudgetExhausted => {
+            reset_io_error_poll_retries(gpu_id);
+            request_pgraph_rc_poll(gpu_id, Some(1));
+        }
         // Capacity-aware follow-up: `nv_rs_pgraph_rc_work_fn` only polls when
         // `(count + reserved) < RING_CAP`, so a full RC ring waits until capacity
         // frees while a full local 8-entry batch resumes cleanly after flushing.
-        PfifoPollOutcome::Deferred => request_pgraph_rc_poll(gpu_id, None),
-        PfifoPollOutcome::RetryableIoError => request_pgraph_rc_poll(gpu_id, Some(5)),
-        PfifoPollOutcome::Complete => {}
+        PfifoPollOutcome::Deferred => {
+            reset_io_error_poll_retries(gpu_id);
+            request_pgraph_rc_poll(gpu_id, None);
+        }
+        PfifoPollOutcome::RetryableIoError => {
+            let delay_ms = match increment_io_error_poll_retry(gpu_id) {
+                Some(attempt) if attempt <= MAX_IO_ERROR_POLL_FAST_RETRIES => {
+                    IO_ERROR_POLL_RETRY_DELAY_MS
+                }
+                _ => IO_ERROR_POLL_SLOW_RETRY_DELAY_MS,
+            };
+            request_pgraph_rc_poll(gpu_id, Some(delay_ms));
+        }
+        PfifoPollOutcome::Complete => {
+            reset_io_error_poll_retries(gpu_id);
+        }
     }
 }
 
@@ -48042,5 +48137,98 @@ mod tests {
             nv_rs_test_gr_reset_set_in_flight(false);
             nv_rs_test_gr_reset_arm(false, 0);
         }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn poll_for_outcome_backs_off_repeated_io_errors_and_resets_on_progress() {
+        let gpu_id = 0x7791u32;
+        clear_gr_reset_deferred(gpu_id);
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+
+        for attempt in 1..=(MAX_IO_ERROR_POLL_FAST_RETRIES + 2) {
+            poll_for_outcome(gpu_id, PfifoPollOutcome::RetryableIoError);
+            let expected = if attempt <= MAX_IO_ERROR_POLL_FAST_RETRIES {
+                IO_ERROR_POLL_RETRY_DELAY_MS
+            } else {
+                IO_ERROR_POLL_SLOW_RETRY_DELAY_MS
+            };
+            DELAYED_POLL_CALLS.with(|v| {
+                assert_eq!(v.borrow().len(), attempt as usize);
+                assert_eq!(v.borrow().last().copied(), Some((gpu_id, expected)));
+            });
+        }
+
+        // Any non-I/O-error outcome resets backoff back to fast 5 ms retries.
+        poll_for_outcome(gpu_id, PfifoPollOutcome::Complete);
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        poll_for_outcome(gpu_id, PfifoPollOutcome::RetryableIoError);
+        DELAYED_POLL_CALLS.with(|v| {
+            assert_eq!(
+                v.borrow().as_slice(),
+                &[(gpu_id, IO_ERROR_POLL_RETRY_DELAY_MS)]
+            );
+        });
+        clear_gr_reset_deferred(gpu_id);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn service_interrupts_preserves_irq_refresh_backoff_when_pgraph_pri_faults() {
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+        let mock = MockPraminGuard::install();
+        let _live_irq = LivePciIrqGuard::enable();
+        let _guard = crate::rmapi_node::lock_test_engine_pool();
+        // SAFETY: `lock_test_engine_pool` makes this test the sole user of `LIVE_ENGINES`.
+        let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+        pool.clear_test_engine();
+        let gpu_id = 0x7792u32;
+        let slot = &mut pool.engines[0];
+        slot.gpu_id = gpu_id;
+        slot.active = true;
+        slot.pci = mock.pci();
+        slot.arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
+        register_live_irq_handle(gpu_id, core::ptr::null_mut());
+        clear_gr_reset_deferred(gpu_id);
+
+        // Simulate an unstarted Pascal GR0/FECS returning PRI fault `0xbadf_1201` on
+        // `PGRAPH_INTR` (`0x40_0100`): both `service_interrupts_for_gpu_outcome` (returns
+        // `RetryableIoError`) and `arm_pgraph_irq_capturing` (returns `false`) fail.
+        // `nv_rs_rmapi_service_interrupts_for_gpu` must let `defer_irq_refresh_retry` own
+        // the retry schedule (`10 ms` x `MAX_IRQ_REFRESH_RETRIES`, then `1000 ms`) without
+        // emitting a competing `5 ms` `RetryableIoError` poll that defeats the 1000 ms backoff.
+        mock.with(|m| {
+            m.plain_regs.insert(0x140, 0);
+            m.plain_regs.insert(0x144, 0);
+            m.plain_regs.insert(0x2100, 0);
+            m.plain_regs.insert(0x40_0100, 0xbadf_1201);
+        });
+        mark_irq_rearm_after_gr_reset(gpu_id, mock.pci());
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+
+        for attempt in 1..=(MAX_IRQ_REFRESH_RETRIES + 2) {
+            // SAFETY: serialized under `lock_test_engine_pool`.
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id) };
+            let expected = if attempt <= MAX_IRQ_REFRESH_RETRIES {
+                IRQ_REFRESH_RETRY_DELAY_MS
+            } else {
+                IRQ_REFRESH_SLOW_RETRY_DELAY_MS
+            };
+            DELAYED_POLL_CALLS.with(|v| {
+                assert_eq!(
+                    v.borrow().len(),
+                    attempt as usize,
+                    "attempt {attempt}: must emit only defer_irq_refresh_retry's delayed poll (no competing 5 ms poll)"
+                );
+                assert_eq!(v.borrow().last().copied(), Some((gpu_id, expected)));
+            });
+        }
+        assert!(take_irq_rearm_after_gr_reset(gpu_id));
+
+        // Cleanup shared static test state.
+        clear_gr_reset_deferred(gpu_id);
+        register_live_irq_handle(gpu_id, core::ptr::null_mut());
+        pool.clear_test_engine();
     }
 }
