@@ -203,14 +203,26 @@ class TestHbm2Comparison(unittest.TestCase):
 
     def test_nonfinite_json_cli(self):
         record = json.dumps(comparison_record(mock_row("sample", 41)))
-        for reason, tokens in (("non-standard JSON constant", ("NaN", "Infinity", "-Infinity")),
-                               ("non-finite JSON number", ("1e400", "-1e400"))):
-            for token in tokens:
-                with self.subTest(token=token):
-                    raw = record[:-1] + ',"metadata":' + token + "}"
-                    result = run_compare_cli(raw)
-                    self.assert_invalid_input(result)
-                    self.assertIn(reason, result.stderr)
+        for token in ("NaN", "Infinity", "-Infinity", "1e400", "-1e400"):
+            with self.subTest(token=token):
+                raw = record[:-1] + ',"metadata":' + token + "}"
+                result = run_compare_cli(raw)
+                self.assert_invalid_input(result)
+                self.assertIn("nonfinite evidence JSON number", result.stderr)
+
+    def test_duplicate_json_key_cli(self):
+        # The last value alone would match, hiding the contradictory first one.
+        record = json.dumps(comparison_record(mock_row("sample", 41)))
+        archive = json.dumps(paired_capture(matched_archive_sample()))
+        for raw, field, first, options in ((record, '"value": 41000', '"value": 35000', ()),
+                                           (archive, '"temp3_input": 37000', '"temp3_input": 35000',
+                                            ("--paired-capture",))):
+            with self.subTest(options=options):
+                self.assertEqual(run_compare_cli(raw, *options).returncode, 0)
+                self.assertEqual(raw.count(field), 1)
+                result = run_compare_cli(raw.replace(field, f"{first}, {field}"), *options)
+                self.assert_invalid_input(result)
+                self.assertIn("duplicate evidence JSON key", result.stderr)
 
     def test_normalized_unsupported_errno_is_preserved(self):
         row = mock_row("unsupported", None)

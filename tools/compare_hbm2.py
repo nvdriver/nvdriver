@@ -8,6 +8,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
+import evidence_json
 from nvdriver_status import BDF, ERRNO_NAMES, errno_state
 
 RM = "rm/0x2080853b/28"
@@ -21,16 +22,6 @@ DEVICE_IDS = ("binding_id", "runtime_id", "gpu_id")
 def check(condition, reason):
     if not condition:
         raise ValueError(reason)
-
-
-def reject_json_constant(_token):
-    raise ValueError("non-standard JSON constant")
-
-
-def parse_json_float(token):
-    value = float(token)
-    check(math.isfinite(value), "non-finite JSON number")
-    return value
 
 
 def timestamp(value):
@@ -277,7 +268,7 @@ def main():
     args = parser.parse_args()
     try:
         raw = args.record.read_bytes()
-        data = json.loads(raw, parse_constant=reject_json_constant, parse_float=parse_json_float)
+        data = evidence_json.loads(raw)
         record = import_paired_capture(data) if args.paired_capture else data
         report = compare_record(record)
         report["input_sha256"] = hashlib.sha256(raw).hexdigest()
