@@ -3079,6 +3079,9 @@ pub struct LiveEngine {
     pub bundle_cb_phys: u64,
     pub pagepool_phys: u64,
     pub attrib_cb_phys: u64,
+    /// Page-rounded `BUNDLE_CB`, `PAGEPOOL` and `ATTRIBUTE_CB` sizes of a GM107 golden context
+    /// ([`Self::create_gm107_golden`]); zero otherwise.
+    pub gm107_global_cb_bytes: [u64; 3],
     /// Tracking state for clean preemption/unbind on `deactivate()` (unbounded TSG/ChIDs).
     pub used_runlists: u32,
     pub tracked_tsgs: KernelVec<TsgTrack>,
@@ -3465,6 +3468,7 @@ impl LiveEngine {
             bundle_cb_phys: 0,
             pagepool_phys: 0,
             attrib_cb_phys: 0,
+            gm107_global_cb_bytes: [0; 3],
             used_runlists: 0,
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
@@ -12266,6 +12270,15 @@ impl LiveEngine {
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
     pub fn global_ctx_buffers_phys(&self) -> [(u64, u64, u64); 3] {
+        if self.arch_mode.is_maxwell() {
+            // GM107's sizes from its golden context; all zero until one was saved.
+            let [bundle, pagepool, attrib] = self.gm107_global_cb_bytes;
+            return [
+                (GOLDEN_BUNDLE_CB_VA, self.bundle_cb_phys, bundle),
+                (GOLDEN_PAGEPOOL_VA, self.pagepool_phys, pagepool),
+                (GOLDEN_ATTRIB_CB_VA, self.attrib_cb_phys, attrib),
+            ];
+        }
         let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
         [
             (
@@ -12276,6 +12289,196 @@ impl LiveEngine {
             (GOLDEN_PAGEPOOL_VA, self.pagepool_phys, GOLDEN_PAGEPOOL_SIZE),
             (GOLDEN_ATTRIB_CB_VA, self.attrib_cb_phys, attrib_bytes),
         ]
+    }
+
+    /// Saves the GM107 golden GR context on the legacy runtime so that per-TSG GR contexts can be
+    /// made from it (`gr_context_buffer_for_group`). FECS and GPCCS already run from the netlist
+    /// (`boot_gm107_netlist_fecs`), and activation reserved `gr_ctx_vram`.
+    ///
+    /// As on GV100 (`setup_golden_instance_block`), a scratch instance block maps the context at
+    /// `GOLDEN_CTX_VA` and the three global buffers at their global VAs, here in a Maxwell MMU v1
+    /// directory (`uvm::mmu_v1` entries, `legacy_hal::mmu_v1::encode_inst_pdb`), with stock's
+    /// GM10x buffer sizes (`gm107_golden`). The save itself is `create_golden_diag_gm107`. On
+    /// success the buffers stay for the channels; on failure nothing is published and the runtime
+    /// runs without GR contexts, as before (stock divergence SD-5666).
+    #[inline(never)]
+    pub fn create_gm107_golden(&mut self, netlist: &[u8]) -> NvStatus {
+        use nv_rs_core::gpu::gm107_golden::{self, BufferSizes};
+
+        if !self.active
+            || self.pci.is_null()
+            || self.gr_golden_ready
+            || !matches!(self.arch_mode, EngineArchMode::Maxwell(ChipId::Gm107))
+            || self.gr_ctx_vram == 0
+            || self.gr_ctx_sizes[0].size == 0
+        {
+            return status::INVALID_STATE;
+        }
+        let ctx_vram = self.gr_ctx_vram;
+        let ctx_bytes = self.gr_ctx_sizes[0].size.div_ceil(0x1000) * 0x1000;
+        let regions = match gm107_golden::regions(self, netlist) {
+            Ok(regions) => regions,
+            Err(st) => return st,
+        };
+        let Some(sizes) = BufferSizes::gm10x() else {
+            return status::INVALID_ARGUMENT;
+        };
+        let saved_cursor = self.vram_cursor;
+        let (inst, [bundle, pagepool, attrib]) = match self.gm107_golden_space(ctx_vram, ctx_bytes, &sizes) {
+            Ok(space) => space,
+            Err(st) => return st,
+        };
+        let cbs = sizes.at(GOLDEN_BUNDLE_CB_VA, GOLDEN_PAGEPOOL_VA, GOLDEN_ATTRIB_CB_VA);
+        let out = nv_rs_core::gpu::gr_golden::create_golden_diag_gm107(self, inst, &regions, &cbs);
+        // SAFETY: `self.pci` is non-null and live while the engine is active; the note helper
+        // copies plain words.
+        unsafe {
+            nv_rs_bringup_note(self.pci, NOTE_GOLDEN, out.status.0);
+            nv_rs_bringup_note(self.pci, NOTE_GOLDEN_STEP, out.step);
+            nv_rs_bringup_note(self.pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
+            nv_rs_bringup_note(self.pci, NOTE_GOLDEN_STAT, out.gr_status);
+        }
+        // After a clean unload the scratch channel's context pointer is not needed. If the unload
+        // failed, FECS may still hold the context: the pointer stays, as `evict_ctx_checked` keeps
+        // it, and the scratch blocks stay allocated.
+        if !out.unload_failed {
+            self.pramin_write64(inst + 0x210, 0);
+            self.flush_bus();
+        }
+        if out.status != NvStatus::OK
+            && out.step < nv_rs_core::gpu::gr_golden::GM107_GOLDEN_STEP_FECS_BIND
+        {
+            // FECS was never bound to the scratch space: give its VRAM back.
+            self.vram_cursor = saved_cursor;
+        }
+        if out.status != NvStatus::OK || out.unload_failed {
+            return if out.status == NvStatus::OK {
+                status::INVALID_STATE
+            } else {
+                out.status
+            };
+        }
+        self.bundle_cb_phys = bundle;
+        self.pagepool_phys = pagepool;
+        self.attrib_cb_phys = attrib;
+        self.gm107_global_cb_bytes = [sizes.bundle, sizes.pagepool, sizes.attrib];
+        self.gr_golden_ready = true;
+        status::OK
+    }
+
+    /// The scratch address space of [`Self::create_gm107_golden`]: the three global buffers, an MMU v1
+    /// directory mapping them and the context (`ctx_vram`) at the golden VAs, and an instance block
+    /// with that directory and the context's WFI pointer. Returns the instance block and the
+    /// buffers. Nothing but the scratch directory refers to these blocks until FECS is bound to the
+    /// instance block, so on an error the VRAM cursor goes back to where it was.
+    fn gm107_golden_space(
+        &mut self,
+        ctx_vram: u64,
+        ctx_bytes: u64,
+        sizes: &nv_rs_core::gpu::gm107_golden::BufferSizes,
+    ) -> Result<(u64, [u64; 3]), NvStatus> {
+        let saved_cursor = self.vram_cursor;
+        let space = self.build_gm107_golden_space(ctx_vram, ctx_bytes, sizes);
+        if space.is_err() {
+            self.vram_cursor = saved_cursor;
+        }
+        space
+    }
+
+    #[inline(never)]
+    fn build_gm107_golden_space(
+        &mut self,
+        ctx_vram: u64,
+        ctx_bytes: u64,
+        sizes: &nv_rs_core::gpu::gm107_golden::BufferSizes,
+    ) -> Result<(u64, [u64; 3]), NvStatus> {
+        use nv_rs_core::uvm::mmu_v1 as uvm_v1;
+        use nv_rs_core::uvm::va_space::Protection;
+
+        // GM107 is a first-generation Maxwell: 128 KiB big pages (`uvm_gpu_uses_mmu_v1_big_128k`).
+        let big_128k = true;
+        let pdb_bytes = u64::from(uvm_v1::pdb_bytes(big_128k));
+        let pt_bytes = u64::from(uvm_v1::small_pt_bytes(big_128k));
+        let (Some(bundle), Some(pagepool), Some(attrib), Some(pdb), Some(inst)) = (
+            self.alloc_vram(sizes.bundle, 0x1000),
+            self.alloc_vram(sizes.pagepool, 0x1000),
+            self.alloc_vram(sizes.attrib, 0x1000),
+            self.alloc_vram(pdb_bytes, 0x1000),
+            self.alloc_vram(0x1000, 0x1000),
+        ) else {
+            return Err(status::NO_MEMORY);
+        };
+        for (phys, bytes) in [
+            (bundle, sizes.bundle),
+            (pagepool, sizes.pagepool),
+            (attrib, sizes.attrib),
+            (pdb, pdb_bytes),
+            (inst, 0x1000),
+        ] {
+            self.pramin_zero(phys, bytes);
+        }
+        // Every golden VA falls in one or two directory entries; each gets a small page table.
+        let mut tables = [(u16::MAX, 0u64); 2];
+        for (va, phys, bytes) in [
+            (GOLDEN_CTX_VA, ctx_vram, ctx_bytes),
+            (GOLDEN_BUNDLE_CB_VA, bundle, sizes.bundle),
+            (GOLDEN_PAGEPOOL_VA, pagepool, sizes.pagepool),
+            (GOLDEN_ATTRIB_CB_VA, attrib, sizes.attrib),
+        ] {
+            for page in 0..bytes / 0x1000 {
+                let Some((dir, index)) = uvm_v1::va_indices_4k(va + page * 0x1000, big_128k) else {
+                    return Err(status::INVALID_ARGUMENT);
+                };
+                let pt = match tables.iter().find(|t| t.0 == dir) {
+                    Some(&(_, pt)) => pt,
+                    None => {
+                        let Some(slot) = tables.iter_mut().find(|t| t.0 == u16::MAX) else {
+                            return Err(status::INVALID_ARGUMENT);
+                        };
+                        let Some(pt) = self.alloc_vram(pt_bytes, 0x1000) else {
+                            return Err(status::NO_MEMORY);
+                        };
+                        let Some(pde) = uvm_v1::try_make_pde(None, Some((pt, true))) else {
+                            return Err(status::INVALID_ARGUMENT);
+                        };
+                        self.pramin_zero(pt, pt_bytes);
+                        self.pramin_write64(pdb + u64::from(dir) * 8, pde);
+                        *slot = (dir, pt);
+                        pt
+                    }
+                };
+                let Some(pte) = uvm_v1::try_make_pte_kind(
+                    uvm_v1::Aperture::Video,
+                    phys + page * 0x1000,
+                    Protection::ReadWriteAtomic,
+                    true,
+                    uvm_v1::PTE_KIND_PITCH,
+                ) else {
+                    return Err(status::INVALID_ARGUMENT);
+                };
+                self.pramin_write64(pt + u64::from(index) * 8, pte | uvm_v1::PTE_PRIVILEGE_TRUE);
+            }
+        }
+        let words = mmu_v1::encode_inst_pdb(
+            ChipId::Gm107,
+            pdb,
+            mmu_v1::PdeAperture::VideoMemory,
+            false,
+            false,
+            0,
+            (1 << uvm_v1::NUM_VA_BITS) - 1,
+        );
+        self.pramin_write32(inst + 0x200, words.word_200);
+        self.pramin_write32(inst + 0x204, words.word_204);
+        self.pramin_write64(inst + 0x208, words.va_limit_208);
+        // `NV_RAMIN_ENGINE_WFI_PTR`: the context at its VA (`MODE_VIRTUAL`, bit 2).
+        self.pramin_write32(inst + 0x210, ((GOLDEN_CTX_VA as u32) & !0xfff) | 0x4);
+        self.pramin_write32(inst + 0x214, ((GOLDEN_CTX_VA >> 32) as u32) & 0xff);
+        // `_nv033210rm`: golden header word at +0x1c = 1 before the save.
+        self.pramin_write32(ctx_vram + 0x1c, 1);
+        self.flush_bus_checked()
+            .and_then(|()| self.flush_tlb_checked(pdb))?;
+        Ok((inst, [bundle, pagepool, attrib]))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13259,6 +13462,7 @@ impl LiveEngine {
             self.bundle_cb_phys = 0;
             self.pagepool_phys = 0;
             self.attrib_cb_phys = 0;
+            self.gm107_global_cb_bytes = [0; 3];
         }
         if gv100_bar1_clean {
             self.bar1_identity_base = 0;
@@ -14300,6 +14504,7 @@ impl LiveEngine {
         self.bundle_cb_phys = 0;
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
+        self.gm107_global_cb_bytes = [0; 3];
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
@@ -18756,6 +18961,7 @@ impl LiveEnginePool {
         engine.bundle_cb_phys = 0;
         engine.pagepool_phys = 0;
         engine.attrib_cb_phys = 0;
+        engine.gm107_global_cb_bytes = [0; 3];
         engine.bar1_ext_pdb = 0;
         engine.bar1_ext_pde1 = 0;
         engine.bar1_ext_dir_end = 0;
@@ -28792,6 +28998,99 @@ mod tests {
         assert_eq!(mock.with(|m| m.read64(last_pte)), 0xa0d);
         assert_eq!(eng.uvm_unmap_range(pde3, pde0, last, 0x1000, 0), status::OK);
         assert_eq!(mock.with(|m| (m.read64(first_pte), m.read64(last_pte))), (0x80d, 0));
+    }
+
+    #[test]
+    fn gm107_golden_is_refused_before_any_allocation() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+        eng.gr_ctx_vram = 0x1100_0000;
+        eng.gr_ctx_sizes[0] = ContextBuffer {
+            size: 0x4_0000,
+            alignment: 0x1000,
+        };
+        // Only a GM107 saves one here.
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
+        assert_eq!(eng.create_gm107_golden(&[]), status::INVALID_STATE);
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        // A netlist without the init lists.
+        assert_eq!(eng.create_gm107_golden(&[0; 16]), status::INVALID_ARGUMENT);
+        // Without a context reservation, or once saved, nothing runs.
+        eng.gr_ctx_vram = 0;
+        assert_eq!(eng.create_gm107_golden(&[]), status::INVALID_STATE);
+        eng.gr_ctx_vram = 0x1100_0000;
+        eng.gr_golden_ready = true;
+        assert_eq!(eng.create_gm107_golden(&[]), status::INVALID_STATE);
+        assert_eq!(eng.vram_cursor, 0x1200_0000);
+    }
+
+    #[test]
+    fn gm107_golden_space_gives_vram_back_when_it_cannot_be_built() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        let sizes = nv_rs_core::gpu::gm107_golden::BufferSizes::gm10x().unwrap();
+        let buffers = sizes.bundle + sizes.pagepool + sizes.attrib;
+        // Room for the buffers only: the directory, instance block or page table cannot be
+        // allocated, and the cursor is back where it was.
+        for room in [0x1000, buffers, buffers + 0x2_0000] {
+            eng.vram_cursor = 0x1200_0000;
+            eng.vram_floor = 0x1200_0000 - room;
+            assert_eq!(
+                eng.gm107_golden_space(0x1100_0000, 0x4_0000, &sizes),
+                Err(status::NO_MEMORY),
+                "{room:#x}"
+            );
+            assert_eq!(eng.vram_cursor, 0x1200_0000, "{room:#x}");
+        }
+    }
+
+    #[test]
+    fn maxwell_global_buffers_have_gm107_sizes_only_once_saved() {
+        let mut eng = LiveEngine::new();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        assert!(eng
+            .global_ctx_buffers_phys()
+            .iter()
+            .all(|&(_, phys, size)| phys == 0 && size == 0));
+        eng.bundle_cb_phys = 0x1_0000;
+        eng.pagepool_phys = 0x2_0000;
+        eng.attrib_cb_phys = 0x3_0000;
+        eng.gm107_global_cb_bytes = [0x3000, 0x8000, 0x19_0000];
+        assert_eq!(
+            eng.global_ctx_buffers_phys(),
+            [
+                (GOLDEN_BUNDLE_CB_VA, 0x1_0000, 0x3000),
+                (GOLDEN_PAGEPOOL_VA, 0x2_0000, 0x8000),
+                (GOLDEN_ATTRIB_CB_VA, 0x3_0000, 0x19_0000),
+            ]
+        );
+    }
+
+    #[test]
+    fn maxwell_saved_golden_is_refused_on_a_stock_uvm_root() {
+        // Stock nvidia-uvm.ko hands a root to `uvm_bind_channel_resources`; the global buffers
+        // are mapped into it only for MMU v2. On a GM107 with a saved golden context the bind is
+        // refused before anything is written (stock divergence SD-5666).
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+        eng.bundle_cb_phys = 0x1100_0000;
+        eng.pagepool_phys = 0x1101_0000;
+        eng.attrib_cb_phys = 0x1102_0000;
+        eng.gm107_global_cb_bytes = [0x3000, 0x8000, 0x19_0000];
+        assert_eq!(eng.uvm_map_global_ctx_in_pde3(0x11ff_c000), Err(status::NOT_SUPPORTED));
+        assert_eq!(eng.vram_cursor, 0x1200_0000);
     }
 
     #[test]

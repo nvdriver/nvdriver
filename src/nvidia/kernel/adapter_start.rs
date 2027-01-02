@@ -13,7 +13,7 @@ use crate::{
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     bringup::ExecutedStatus,
-    bus_stage, mc_load, mc_reset,
+    bus_stage, gm107_gr_init, gp104_gr_boot, gr_netlist, mc_load, mc_reset,
     stage::{self, Nv033863Record, Sanity},
     thread_timeout::Node,
     timer::init as timer_init,
@@ -2785,6 +2785,15 @@ const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 /// known to have stopped (`-EBUSY`).
 const NOTE_LEGACY_GR_UNLOAD_FAIL: u32 = 0x4c47_000b;
 const NOTE_LEGACY_PCIE_GEN: u32 = 0x4c47_0009;
+/// GM107 PGRAPH setup done before the netlist Falcons start; the value is what it programmed
+/// ([`gm107_gr_init::Setup::note`]).
+const NOTE_GM107_GR_SETUP: u32 = 0x4c47_000c;
+/// The GM107 PGRAPH setup did not run to the end: its status, or `u32::MAX` when the netlist has
+/// no `sw_nonctx` region. The Falcons are then not started from the netlist.
+const NOTE_GM107_GR_SETUP_FAIL: u32 = 0x4c47_000e;
+/// The status of the GM107 golden GR context save after activation
+/// ([`crate::rmapi_node::create_legacy_gm107_golden`]); 0 when it was saved.
+const NOTE_GM107_GOLDEN: u32 = 0x4c47_000d;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 /// The start of the power counter of a GM107: 0, or the status that explains why it does not run. After the
 /// end of the runtime: the status with which its registers could not be put back.
@@ -4186,13 +4195,38 @@ fn boot_gm107_netlist_fecs(
     let Ok(images) = pre_gsp_boot::extract_gm107_fecs_images(netlist.bytes()) else {
         return Ok(None);
     };
-    let result = pre_gsp_boot::boot_gm107_fecs_gpccs(
+    // Region 6 (`sw_nonctx`). Without it the setup cannot run, and the Falcons are not started on
+    // a PGRAPH that was only reset: the boot fails and the legacy discovery path runs instead.
+    let sw_nonctx = gr_netlist::Netlist::parse(netlist.bytes(), pre_gsp_boot::GM107_GR_NETLIST_LIMITS)
+        .ok()
+        .and_then(|parsed| parsed.get(gp104_gr_boot::REGION_SW_NONCTX))
+        .map(|region| region.bytes);
+    let result = pre_gsp_boot::boot_gm107_fecs_gpccs_with_gr_init(
         ChipId::Gm107,
         &images,
         &mut McRegisters(guard),
         &mut |us| {
             // SAFETY: `nv_rs_os_busy_us` is a pure busy-delay helper safe in register-lock context.
             unsafe { nv_rs_os_busy_us(us) }
+        },
+        |registers| {
+            // SAFETY: the caller's lease keeps `pci` live.
+            let note = |id, value| unsafe { nv_rs_bringup_note(pci, id, value) };
+            let Some(list) = sw_nonctx else {
+                note(NOTE_GM107_GR_SETUP_FAIL, u32::MAX);
+                return Err(nv_rs_core::rmapi::status::INVALID_DATA);
+            };
+            // Only the steps compute needs (stock divergence SD-5665).
+            let mut io = crate::pmu_bringup::GrIo::new(registers);
+            let result = match gm107_gr_init::init(&mut io, list) {
+                _ if io.failed() => Err(nv_rs_core::rmapi::status::RESOURCE_LOST),
+                result => result,
+            };
+            match result {
+                Ok(setup) => note(NOTE_GM107_GR_SETUP, setup.note()),
+                Err(status) => note(NOTE_GM107_GR_SETUP_FAIL, status.0),
+            }
+            result.map(drop)
         },
     );
     let errno = |err| match err {
@@ -4885,6 +4919,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     failure.retirement.is_ok(),
                 );
                 return Err(failure.error);
+            }
+            // GM107 saves its golden GR context now that the runtime owns VRAM; without it the
+            // runtime runs, but no channel gets a GR context.
+            #[cfg(not(nv_rs_edu_guest))]
+            if gm107_netlist_booted && let Some(netlist) = gm107_netlist.as_ref() {
+                let st = crate::rmapi_node::create_legacy_gm107_golden(pci, netlist.bytes());
+                nv_rs_bringup_note(pci, NOTE_GM107_GOLDEN, st.0);
             }
             let (mut legacy_ina3221, power_topology) = crate::rmapi_node::legacy_power_tables(pci);
             let mut pmu_i2c_err: Option<i32> = None;

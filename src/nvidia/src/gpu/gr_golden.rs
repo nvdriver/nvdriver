@@ -589,35 +589,37 @@ pub fn program_global_ctx_buffers_gm107<I: Io>(
     io.write32(0x41_9848, 0x1000_0000 | attrib_base);
     io.write32(0x41_9c2c, 0x1000_0000 | attrib_base);
 
-    // `_nv031684rm`: Attrib/Alpha CB sizes + per-PPC layout (GM107 has 1 PPC per GPC).
+    // `_nv031684rm`: Attrib/Alpha CB sizes + per-PPC layout.
     io.write32(0x40_5830, (ATTRIB_DEFAULT << 16) | ALPHA_DEFAULT);
     io.write32(0x40_64c4, (ALPHA_DEFAULT << 14) | 0xffff);
 
+    // `_nv031684rm` walks each GPC's active PPCs (`_nv032998rm`, GRinfo+0x570 entry +0x8) with
+    // the TPC count of each (`_nv032999rm`, entry +0x20). Graphics+15c0 is clear on GM107, so
+    // the beta size uses that count too. The `0x41_8ea0` slot is `gpc * id_1c + ppc`.
     let gpc_count = usize::from(regions.gpc_count).min(32);
     let total_tpcs = u32::from(regions.tpc_count);
     let mut beta_off = 0u32;
     let mut alpha_off = total_tpcs.saturating_mul(ATTRIB_MAX);
-    let mut ppc_global = 0u32;
     for (gpc, &tpc_cnt_u8) in regions.gpc_tpc_counts.iter().enumerate().take(gpc_count) {
-        let tpc_cnt = u32::from(tpc_cnt_u8);
-        if tpc_cnt == 0 {
-            continue;
-        }
         let gpc_base = GPC_UNICAST_BASE + (gpc as u32) * GPC_STRIDE;
-        let ppc_base = gpc_base + PPC_IN_GPC_BASE;
-        let beta_size = ATTRIB_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
-        let alpha_size = ALPHA_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
-        io.write32(ppc_base + 0xc0, beta_size);
-        io.write32(ppc_base + 0xf4, beta_off & 0x3f_ffff);
-        io.write32(ppc_base + 0xe4, alpha_size);
-        io.write32(ppc_base + 0xf8, alpha_off & 0x3f_ffff);
-        io.write32(
-            0x41_8ea0 + ppc_global * 4,
-            ((beta_size / 3) << 16) | beta_size,
-        );
-        beta_off = beta_off.saturating_add(ATTRIB_MAX.saturating_mul(tpc_cnt));
-        alpha_off = alpha_off.saturating_add(ALPHA_MAX.saturating_mul(tpc_cnt));
-        ppc_global += 1;
+        let (ppcs, ppc_tpcs) = match gm107_ppc_tpcs(io, gpc_base, u32::from(tpc_cnt_u8)) {
+            Ok(layout) => layout,
+            Err(st) => return st,
+        };
+        for (ppc, &tpc_cnt) in ppc_tpcs.iter().enumerate().take(ppcs) {
+            let ppc = ppc as u32;
+            let ppc_base = gpc_base + PPC_IN_GPC_BASE + ppc * PPC_STRIDE;
+            let beta_size = ATTRIB_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
+            let alpha_size = ALPHA_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
+            io.write32(ppc_base + 0xc0, beta_size);
+            io.write32(ppc_base + 0xf4, beta_off & 0x3f_ffff);
+            io.write32(ppc_base + 0xe4, alpha_size);
+            io.write32(ppc_base + 0xf8, alpha_off & 0x3f_ffff);
+            let slot = (gpc as u32) * GM107_PPCS_PER_GPC + ppc;
+            io.write32(0x41_8ea0 + slot * 4, ((beta_size / 3) << 16) | beta_size);
+            beta_off = beta_off.saturating_add(ATTRIB_MAX.saturating_mul(tpc_cnt));
+            alpha_off = alpha_off.saturating_add(ALPHA_MAX.saturating_mul(tpc_cnt));
+        }
     }
 
     // `_nv031687rm` (GM107 OBJGR slot `+0xd48`, called by `_nv033275rm`): enable global
@@ -1778,6 +1780,42 @@ pub fn ctxsw_reset_gm107<I: Io>(io: &mut I) -> NvStatus {
     TIMEOUT
 }
 
+/// PPCs per GM107/GM108 GPC: GPU+420 id 0x1c (`gr_global_buffers::GM10X`), which InitLocked
+/// stores at GRinfo+0x5e8.
+const GM107_PPCS_PER_GPC: u32 = 2;
+
+/// One GM107 GPC's PPC layout as InitLocked `_nv033193rm` records it: the number of active PPCs
+/// and the TPC count of each. The mask of PPC `p` is the low byte (`_nv032945rm`) of
+/// `GPC + 0xc30 + 4 * p` (`_nv033441rm`). A PPC counts as active when its mask is not empty and
+/// the TPCs of the PPCs before it are fewer than the GPC's. A PRI error refuses the save.
+fn gm107_ppc_tpcs<I: Io>(
+    io: &mut I,
+    gpc_base: u32,
+    gpc_tpcs: u32,
+) -> Result<(usize, [u32; GM107_PPCS_PER_GPC as usize]), NvStatus> {
+    let mut tpcs = [0u32; GM107_PPCS_PER_GPC as usize];
+    let mut active = 0usize;
+    let mut seen = 0u32;
+    for (ppc, count) in tpcs.iter_mut().enumerate() {
+        let mask = io.read32(gpc_base + 0xc30 + 4 * ppc as u32);
+        if is_pri_error(mask) {
+            return Err(TIMEOUT);
+        }
+        *count = (mask & 0xff).count_ones();
+        if *count != 0 {
+            if seen < gpc_tpcs {
+                active += 1;
+            }
+            seen += *count;
+        }
+    }
+    Ok((active, tpcs))
+}
+
+/// The step of [`create_golden_diag_gm107`] that binds FECS to the instance block. A failure at
+/// an earlier step leaves FECS unaware of the instance block and the buffers it maps.
+pub const GM107_GOLDEN_STEP_FECS_BIND: u32 = 3;
+
 /// Complete GM107 golden context creation sequence with per-step diagnostics.
 pub fn create_golden_diag_gm107<I: Io>(
     io: &mut I,
@@ -1814,7 +1852,7 @@ pub fn create_golden_diag_gm107<I: Io>(
     if st != NvStatus::OK {
         // Bind may have already been accepted by FECS before polling failed; reset ctxsw
         // and flag `unload_failed` so the caller quiesces GR before releasing scratch state.
-        let diag = finish(io, st, 3, true);
+        let diag = finish(io, st, GM107_GOLDEN_STEP_FECS_BIND, true);
         let _ = ctxsw_reset_gm107(io);
         return diag;
     }
@@ -1963,6 +2001,8 @@ mod tests {
         writes: Vec<(u32, u32)>,
         last_fecs_method: u32,
         fail_save: bool,
+        /// GPC 0's PPC TPC masks (`0x50_0c30`, `0x50_0c34`).
+        ppc_masks: [u32; 2],
     }
 
     impl FakeGr {
@@ -1971,6 +2011,7 @@ mod tests {
                 writes: Vec::new(),
                 last_fecs_method: 0,
                 fail_save: false,
+                ppc_masks: [0x0f, 0],
             }
         }
     }
@@ -1985,6 +2026,8 @@ mod tests {
                 FE_CTXSW_USER_STATE => 0,
                 FE_CTXSW_HALT_REG => 0x1800,
                 GR_CLK_GATE_CTRL => 0xfe07_bfe7,
+                0x50_0c30 => self.ppc_masks[0],
+                0x50_0c34 => self.ppc_masks[1],
                 FECS_MAILBOX0 => match self.last_fecs_method {
                     FECS_METHOD_BIND => 0x10,
                     FECS_METHOD_GOLDEN_SAVE | FECS_METHOD_SAVE => {
@@ -2006,6 +2049,106 @@ mod tests {
             }
         }
         fn delay_us(&mut self, _microseconds: u32) {}
+    }
+
+    fn gm107_golden_regions_one_gpc<'a>(tpcs: u8) -> GoldenRegions<'a> {
+        let mut gpc_tpc_counts = [0u8; 32];
+        gpc_tpc_counts[0] = tpcs;
+        // One record per list: a bundle, a context-load word and a class method.
+        const BUNDLE: [u8; 8] = [0x04, 0, 0x01, 0, 0x22, 0x22, 0x11, 0x11];
+        const CTX_LOAD: [u8; 12] = [0, 0x50, 0x40, 0, 0, 0, 0, 0, 0xef, 0xbe, 0xad, 0xde];
+        const METHODS: [u8; 8] = [0xc0, 0xb0, 0x01, 0, 0x66, 0x66, 0x55, 0x55];
+        GoldenRegions {
+            sw_bundle_init: &BUNDLE,
+            sw_ctx_load: &CTX_LOAD,
+            sw_method_init: &METHODS,
+            sw_veid_bundle_init: &[],
+            gpc_tpc_counts,
+            gpc_count: 1,
+            tpc_count: tpcs,
+        }
+    }
+
+    const GM107_TEST_CBS: GlobalCtxBuffers = GlobalCtxBuffers {
+        bundle_cb_va: 0x1_0000_6000,
+        bundle_cb_size: 0x3000,
+        pagepool_va: 0x1_0020_0000,
+        attrib_cb_va: 0x1_0100_0000,
+        attrib_cb_size: 0x19_0000,
+    };
+
+    #[test]
+    fn gm107_golden_programs_each_active_ppc_with_its_own_tpcs() {
+        // Five TPCs as 3 + 2 (masks 0x07, 0x18). The sizes and offsets follow `_nv031684rm`; they
+        // are also the per-PPC words of the GTX 750 Ti trace cited in `gr_global_buffers`.
+        let mut gr = FakeGr::new();
+        gr.ppc_masks = [0x07, 0x18];
+        let out = create_golden_diag_gm107(
+            &mut gr,
+            0x3f80_0000,
+            &gm107_golden_regions_one_gpc(5),
+            &GM107_TEST_CBS,
+        );
+        assert_eq!(out.status, NvStatus::OK);
+        for (reg, value) in [
+            (0x50_30c0, 0x1fe0),
+            (0x50_30f4, 0),
+            (0x50_30e4, 0x3000),
+            (0x50_30f8, 0x4fb0),
+            (0x41_8ea0, (0xaa0 << 16) | 0x1fe0),
+            (0x50_32c0, 0x1540),
+            (0x50_32f4, 0x2fd0),
+            (0x50_32e4, 0x2000),
+            (0x50_32f8, 0x97b0),
+            (0x41_8ea4, (0x715 << 16) | 0x1540),
+        ] {
+            assert!(gr.writes.contains(&(reg, value)), "{reg:#x} = {value:#x}");
+        }
+    }
+
+    #[test]
+    fn gm107_golden_skips_empty_and_surplus_ppcs() {
+        // PPC 1 empty: only PPC 0 is programmed.
+        let mut gr = FakeGr::new();
+        gr.ppc_masks = [0x0f, 0];
+        let out = create_golden_diag_gm107(
+            &mut gr,
+            0x3f80_0000,
+            &gm107_golden_regions_one_gpc(4),
+            &GM107_TEST_CBS,
+        );
+        assert_eq!(out.status, NvStatus::OK);
+        assert!(gr.writes.contains(&(0x50_30c0, 0xaa0 * 4)));
+        assert!(!gr
+            .writes
+            .iter()
+            .any(|&(r, _)| r == 0x50_32c0 || r == 0x41_8ea4));
+
+        // The GPC's TPCs are all in PPC 0, so PPC 1 is not active (`_nv033193rm`).
+        let mut gr = FakeGr::new();
+        gr.ppc_masks = [0x07, 0x18];
+        let out = create_golden_diag_gm107(
+            &mut gr,
+            0x3f80_0000,
+            &gm107_golden_regions_one_gpc(3),
+            &GM107_TEST_CBS,
+        );
+        assert_eq!(out.status, NvStatus::OK);
+        assert!(!gr.writes.iter().any(|&(r, _)| r == 0x50_32c0));
+    }
+
+    #[test]
+    fn gm107_golden_refuses_a_pri_error_in_a_ppc_mask() {
+        let mut gr = FakeGr::new();
+        gr.ppc_masks = [0xbadf_1100, 0];
+        let out = create_golden_diag_gm107(
+            &mut gr,
+            0x3f80_0000,
+            &gm107_golden_regions_one_gpc(4),
+            &GM107_TEST_CBS,
+        );
+        assert_eq!(out.status, TIMEOUT);
+        assert!(!gr.writes.iter().any(|&(r, _)| r == 0x50_30c0));
     }
 
     #[test]
