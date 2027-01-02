@@ -1062,14 +1062,12 @@ pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x214 `NV0000_CTRL_CMD_GPU_GET_PROBED_IDS` (384 bytes in R580; 256 bytes in R470):
-/// `gpuIds[32]`, `excludedGpuIds[32]`, and (when `params.len() >= 384`) a third array at
-/// `0x100` written only for the listed GPUs.
+/// 0x214 `NV0000_CTRL_CMD_GPU_GET_PROBED_IDS` (384 bytes): `gpuIds[32]`, `excludedGpuIds[32]`
+/// and a third array at 0x100 that is written only for the listed GPUs.
 pub fn probed_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
-    if !super::r470_compat::is_probed_ids_len(params.len()) {
+    if params.len() < 384 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let has_extra = params.len() >= 384;
     let (mut listed, mut excluded) = (0, 0);
     for index in 0..MAX_GPUS {
         let Some(gpu) = system.probed(index) else {
@@ -1080,9 +1078,7 @@ pub fn probed_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
             excluded += 1;
         } else {
             put(params, 4 * listed, gpu.gpu_id);
-            if has_extra {
-                put(params, 0x100 + 4 * listed, gpu.extra);
-            }
+            put(params, 0x100 + 4 * listed, gpu.extra);
             listed += 1;
         }
     }
@@ -3015,6 +3011,11 @@ pub(crate) mod tests {
         assert_eq!(features(&ONE, &mut short), status::INVALID_PARAM_STRUCT);
         assert_eq!(
             probed_ids(&ONE, &mut [0u8; 383]),
+            status::INVALID_PARAM_STRUCT
+        );
+        // R470's 256-byte layout is not admitted on the R580 interface (stock 580 refuses it)
+        assert_eq!(
+            probed_ids(&ONE, &mut [0u8; 256]),
             status::INVALID_PARAM_STRUCT
         );
         assert_eq!(
