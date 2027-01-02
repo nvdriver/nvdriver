@@ -39770,7 +39770,7 @@ mod tests {
         let mut eng = LiveEngine::new();
         let window = nv_rs_core::mmu::vram::legacy_vram_window(gp104.id, 0x2_0000_0000);
         assert_eq!(
-            eng.activate_legacy(104, mock.pci(), gp104, 0x1000, window, true),
+            eng.activate_legacy(104, mock.pci(), gp104, 0x1000, window, true, None),
             Err(-5)
         );
         assert!(!eng.active);
