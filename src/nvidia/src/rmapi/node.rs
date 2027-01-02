@@ -326,6 +326,7 @@ impl<A: RmAlloc> ExportFdTable<A> {
 #[derive(Clone, Copy)]
 struct NegotiatedVersion {
     owner: u64,
+    start_time: u64,
     pid: u32,
     len: u8,
     hinted: bool,
@@ -376,6 +377,7 @@ pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc
     exports: ExportFdTable<A>,
     /// Per-file (`owner`) negotiated driver version from `NV_ESC_CHECK_VERSION_STR` (`0xd2`).
     negotiated_versions: Slab<NegotiatedVersion, 0, A>,
+    caller_start_time: u64,
     /// Optional isolated policy store for unit tests.
     #[cfg(test)]
     test_version_store: Option<client::VersionStore>,
@@ -528,6 +530,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             memblock_size: 0,
             exports: ExportFdTable::new(),
             negotiated_versions: Slab::new(),
+            caller_start_time: 0,
             #[cfg(test)]
             test_version_store: None,
             gpu_nice: GpuNiceTable::new(),
@@ -819,6 +822,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         0
     }
 
+    /// Set the process start time for the current request under the node lock.
+    pub fn set_caller_start_time(&mut self, start_time: u64) {
+        self.caller_start_time = start_time;
+    }
+
     /// Use the process's delivered build-version reply if its open control files have no
     /// explicit negotiation or caller hint. Explicit `0xd2` records take precedence over
     /// inferred hints; conflicting explicit records leave the ABI ambiguous.
@@ -832,7 +840,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut hinted: Option<u32> = None;
         let mut hinted_conflict = false;
         for entry in self.negotiated_versions.iter().flatten() {
-            if entry.pid == pid {
+            if entry.pid == pid && entry.start_time == self.caller_start_time {
                 let len = usize::from(entry.len).min(63);
                 let Some(major) = parse_version_major(&entry.version[..len]) else {
                     continue;
@@ -866,6 +874,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         slots: &mut Slab<NegotiatedVersion, 0, A>,
         owner: u64,
         pid: u32,
+        start_time: u64,
         version: &[u8],
         hinted: bool,
     ) -> bool {
@@ -877,6 +886,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             if entry.owner == owner {
                 if pid != 0 {
                     entry.pid = pid;
+                    entry.start_time = start_time;
                 }
                 entry.len = len as u8;
                 entry.hinted = hinted;
@@ -892,6 +902,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(slot) = slots.ensure_slot() {
             let mut entry = NegotiatedVersion {
                 owner,
+                start_time,
                 pid,
                 len: len as u8,
                 hinted,
@@ -1048,9 +1059,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .unwrap_or_else(|| client::global_version_store());
         #[cfg(not(test))]
         let store = client::global_version_store();
+        let start_time = self.caller_start_time;
         let slots = &mut self.negotiated_versions;
         store.perform_version_check(bytes, cur_slice, |negotiated| {
-            Self::set_negotiated_version_in(slots, owner, pid, negotiated, false)
+            Self::set_negotiated_version_in(slots, owner, pid, start_time, negotiated, false)
         })
     }
 
@@ -1092,6 +1104,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             &mut self.negotiated_versions,
             file_owner,
             pid,
+            self.caller_start_time,
             version,
             true,
         ) {
@@ -2782,7 +2795,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INVALID_ARGUMENT;
             }
         }
-        if let Err(st) = memory::dma_map_read_only(&mem.backing, flags) {
+        if let Err(st) = memory::dma_map_read_only(&mem.backing, mem.device_read_only, flags) {
             return st;
         }
         let req_map = if let Some(range) = virt_range {

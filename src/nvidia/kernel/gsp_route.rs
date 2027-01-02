@@ -8208,7 +8208,7 @@ fn prepare_ga10x_dma_map(
     // Read-only pinned user pages never get writable PTEs (both 0x57 post and the 0x00fe MAP op).
     // The per-backing `resolve_mapping_pte_attrs` below gives the same ACCESS decision; this call
     // refuses a writable map of DEVICE_READ_ONLY pages before any PTE is written.
-    let access_ro = nv_rs_core::rmapi::memory::dma_map_read_only(&mem.backing, flags)
+    let access_ro = nv_rs_core::rmapi::memory::dma_map_read_only(&mem.backing, mem.device_read_only, flags)
         .map_err(|st| (st.0, None))?;
     let page_off = mem_offset & 0xfff;
     let aligned_off = mem_offset & !0xfff;
@@ -8842,7 +8842,11 @@ pub(crate) fn rewrite_dma_maps(node: &Node, gpu: u32, client: u32, handle: u32) 
         if !objs::has_vas_root_for_space(g, rec.space_pdb, rec.space_id) {
             return false;
         }
-        let Ok(access_ro) = nv_rs_core::rmapi::memory::dma_map_read_only(&mem.backing, made.flags) else {
+        let Ok(access_ro) = nv_rs_core::rmapi::memory::dma_map_read_only(
+            &mem.backing,
+            mem.device_read_only,
+            made.flags,
+        ) else {
             return false;
         };
         // Alive as long as the mapping: a free of the virtual object unmaps it.
