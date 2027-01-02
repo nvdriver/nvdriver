@@ -9945,7 +9945,8 @@ fn max_clocks_gp10x(
             break;
         }
     }
-    if gp102 && (percent, sys_end) == (90, 3417) && gp102_low_sys_board(image)? {
+    if gp102 && (percent, sys_end) == (90, 3417) && bit_board_listed(image, &GP102_LOW_SYS_BOARDS)?
+    {
         (percent, sys_end) = (85, 3240);
     }
 
@@ -9984,21 +9985,16 @@ fn clock_programs(
     Ok((table.whole()?, curves))
 }
 
-/// Whether stock lowers the SYS2CLK program of this GP102 board from 3417 to 3240 MHz and its ratio
-/// from 90 to 85 percent (`_nv019999rm`, list at `0xfb8980`): project, board SKU and chip SKU in BIT
-/// `'i'`, and a VBIOS build number below the one listed. Among them is the GTX 1080 Ti.
-fn gp102_low_sys_board(
-    image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
-) -> Result<bool, VbiosError> {
-    const BOARDS: [(&[u8], u32); 5] = [
-        (b"G6110000400", 0x015d_87df),
-        (b"G6110030450", 0x015d_87df),
-        (b"G6110050350", 0x015d_87df),
-        (b"G6110031450", 0x015d_adb3),
-        (b"G6110032450", 0x015d_adb3),
-    ];
-    bit_board_listed(image, &BOARDS)
-}
+/// The GP102 boards whose SYS2CLK program stock lowers from 3417 to 3240 MHz and its ratio from 90 to
+/// 85 percent (`_nv019999rm`, list at `0xfb8980`): project, board SKU and chip SKU in BIT `'i'`, and a
+/// VBIOS build number below the one listed. Among them is the GTX 1080 Ti.
+pub(crate) const GP102_LOW_SYS_BOARDS: [(&[u8], u32); 5] = [
+    (b"G6110000400", 0x015d_87df),
+    (b"G6110030450", 0x015d_87df),
+    (b"G6110050350", 0x015d_87df),
+    (b"G6110031450", 0x015d_adb3),
+    (b"G6110032450", 0x015d_adb3),
+];
 
 /// [`prom_board_listed`] over a shared image. An image without an `'i'` token is an error.
 pub(crate) fn bit_board_listed(

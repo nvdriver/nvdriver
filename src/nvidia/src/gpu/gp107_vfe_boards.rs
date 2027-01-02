@@ -101,6 +101,37 @@ const GP107_NOTEBOOK: [Change; 4] = [
 const ADDED: u8 = 0x94;
 const ADDED_TO: [u8; 2] = [0x7a, 0x92];
 
+/// The board name and the build number of a VBIOS, for the board lists of stock (`_nv060129rm`).
+pub(super) struct BoardInfo<'a>(Option<&'a [u8]>);
+
+impl<'a> BoardInfo<'a> {
+    /// The last 'i' token counts. Stock clears the names of one that is not version 2 or has 0x40 bytes or less
+    /// (`_nv037435rm`), so such a board is on no list.
+    pub(super) fn of(rom: &'a [u8]) -> Self {
+        let read = &mut |at: usize| rom.get(at).copied();
+        let token = rom_bit::locate(rom, 0)
+            .ok()
+            .filter(|bit| bit.status == NvStatus::OK)
+            .and_then(|bit| BitDirHeader::read_dimensions(read, bit.offset as usize))
+            .and_then(|bit| {
+                bit.find_token_of(read, rom.len(), (BitTokenId::InternalUse, 0..=2), 0)
+            });
+        Self(match token {
+            Some((2, at, size @ 0x41..)) => Some(&rom[at..at + size]),
+            _ => None,
+        })
+    }
+
+    /// Each board of a list is its project, SKU and chip SKU (`?` is any), and the first VBIOS build number that is not
+    /// on the list.
+    pub(super) fn is_on(&self, boards: &[(&[u8], u32)]) -> bool {
+        self.0.is_some_and(|info| {
+            let read = |at| info.get(at as usize).copied();
+            board_listed_fields(0, le::idx::u32(info, 7), boards, read) == Some(true)
+        })
+    }
+}
+
 /// The change that stock makes for a board.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BoardEquations {
@@ -153,24 +184,8 @@ impl BoardEquations {
             (b"G4180502975", 0x014b_e4b2),
             (b"G4180532985", 0x014b_e4b2),
         ];
-        // The last 'i' token counts. Stock clears the names of one that is not version 2 or has 0x40 bytes or less
-        // (`_nv037435rm`), so such a board is on no list.
-        let read = &mut |at: usize| rom.get(at).copied();
-        let token = rom_bit::locate(rom, 0)
-            .ok()
-            .filter(|bit| bit.status == NvStatus::OK)
-            .and_then(|bit| BitDirHeader::read_dimensions(read, bit.offset as usize))
-            .and_then(|bit| {
-                bit.find_token_of(read, rom.len(), (BitTokenId::InternalUse, 0..=2), 0)
-            });
-        let Some((2, at, size @ 0x41..)) = token else {
-            return Self::Vbios;
-        };
-        let info = &rom[at..at + size];
-        let build = le::idx::u32(info, 7);
-        let on = |boards| {
-            board_listed_fields(0, build, boards, |at| info.get(at as usize).copied()) == Some(true)
-        };
+        let board = BoardInfo::of(rom);
+        let on = |boards| board.is_on(boards);
         if on(&GP107_DESKTOP) {
             Self::Gp107Desktop
         } else if on(&GP107_NOTEBOOK) {
