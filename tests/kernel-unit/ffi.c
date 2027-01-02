@@ -2125,6 +2125,13 @@ void fixture_gsp_read_fails_nth(u64 offset, unsigned skip, int rc)
     gsp_read_fail_skip = skip;
     gsp_read_fail_rc = rc;
 }
+static u64 gsp_write_fail_offset;
+static int gsp_write_fail_rc;
+void fixture_gsp_write_fails_once(u64 offset, int rc)
+{
+    gsp_write_fail_offset = offset;
+    gsp_write_fail_rc = rc;
+}
 void fixture_gsp_read_fails_once(u64 offset, int rc)
 {
     fixture_gsp_read_fails_nth(offset, 0, rc);
@@ -2260,8 +2267,18 @@ int nv_rs_pci_bar1_wc_read_block(void *pci, u64 rel_off, u64 *vals, u32 count)
     log_access('B', rel_off, count);
     return 0;
 }
+static int bar1_write64_fail_rc;
+void fixture_bar1_write64_fails_once(int rc)
+{
+    bar1_write64_fail_rc = rc;
+}
 int nv_rs_pci_bar1_wc_write64(void *pci, u64 rel_off, u64 value)
 {
+    if (bar1_write64_fail_rc) {
+        int rc = bar1_write64_fail_rc;
+        bar1_write64_fail_rc = 0;
+        return rc;
+    }
     bar1_check("nv_rs_pci_bar1_wc_write64", pci, rel_off, 8);
     bar1_put(rel_off, &value, 8);
     log_access('Q', rel_off, (u32)value);
@@ -2485,6 +2502,11 @@ int nv_rs_pci_write32_irq_after(void *pci, u64 offset, u32 value,
     if (gsp_regs_removed(pci))
         return -ENODEV;
     if (gsp_regs_on) {
+        if (gsp_write_fail_rc && offset == gsp_write_fail_offset) {
+            int rc = gsp_write_fail_rc;
+            gsp_write_fail_rc = 0;
+            return rc;
+        }
         if (before_write)
             before_write(ctx);
         log_access('w', offset, value);
