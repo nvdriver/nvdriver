@@ -688,9 +688,12 @@ Existing entries keep their original numbers.
   every request of this driver back to the VBIOS's words at once, as `stop()` does, and returns the error. The core
   clock goes first: if it cannot be read, holds somebody else's word or does not take its VBIOS word, the other requests
   are not written and can stay raised until a later call puts the core clock back. Once the core clock is back, a
-  follower that is refused or cannot be read does not hold the others up. While the card is hot, a restore that broke
-  off is retried request by request, also while a follower is refused. No voltage regulator is written. A card whose
-  four requests are not the known words of the VBIOS is left alone. No runtime path calls it yet.
+  follower that is refused or cannot be read does not hold the others up on that call, and while the card is hot a
+  restore that broke off is retried request by request, also while a follower is refused. A call of `settle()` on a card
+  that is not hot first checks every request and writes nothing while one holds somebody else's word, so a foreign
+  follower then also keeps the other followers raised, even with the core clock at its VBIOS word; `stop()`, or a hot
+  call, retries the restore. No voltage regulator is written. A card whose four requests are not the known words of the
+  VBIOS is left alone. No runtime path calls it yet.
 - **Why:** no clock request to this card's PMU firmware is known to be safe, and at the VBIOS's 405 MHz a P100 is about
   three times slower than it can be. The limit is a clock at which stock needs no more voltage than the VBIOS sets: in 97
   points that the stock driver asked of the PMU of two P100s (#2277) the voltage leaves its lowest value only above
