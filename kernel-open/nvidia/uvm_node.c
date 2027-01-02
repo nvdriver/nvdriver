@@ -5015,6 +5015,10 @@ static u32 nv_rs_uvm_module_config(void)
 {
     u32 bits = 0;
 
+    /* Default non-GPL KBUILD builds never grab or publish handle->mm (stock divergence SD-5225);
+     * match stock's proprietary build where UVM_CAN_USE_MMU_NOTIFIERS() / UVM_IS_CONFIG_HMM()
+     * are 0 so UVM_MM_INITIALIZE returns NV_WARN_NOTHING_TO_DO instead of NV_ERR_PAGE_TABLE_NOT_AVAIL (#5536). */
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_MM_REF)
     /* UVM_CAN_USE_MMU_NOTIFIERS() (uvm_linux.h:121-125) */
     if (IS_ENABLED(CONFIG_MMU_NOTIFIER))
         bits |= NV_RS_UVM_CFG_MMU_NOTIFIERS;
@@ -5024,6 +5028,7 @@ static u32 nv_rs_uvm_module_config(void)
      * PTE): on a kernel with bigger pages it does not advertise HMM at all */
     if (PAGE_SIZE == 4096)
         bits |= NV_RS_UVM_CFG_CONFIG_HMM;
+#endif
 #endif
     if (uvm_enable_va_space_mm)
         bits |= NV_RS_UVM_CFG_ENABLE_VA_SPACE_MM;

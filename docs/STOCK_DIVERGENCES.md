@@ -3525,34 +3525,36 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_ctrl_train`, `kms_dp_ornament_cmd`).
 - **Status:** open.
 
-### SD-22: a failed sink-cap read installs fake DPCD immediately
-- **Stock:** `DPCDHALImpl::notifyHPD(true)` (`dp_configcaps.cpp:1150-1169`, 620.73.04) calls
-  `parseAndReadCaps` and, while `dpcdOffline`, tries again up to 3 times. `notifyHPD(false)` reads `NV_DPCD_REV`
-  (16 AUX retries) and calls `populateFakeDpcd` only when that read fails.
-- **nvdriver:** probe and hotplug try the cap read once. A failed read of DPCD `0x000e` or of the 16-byte receiver
-  capability block stores fake DPCD (revision 1.1, HBR3 x4, the `populateFakeDpcd` ceiling) and drops the previous
-  slot, except while `dp_link_down_mask` is set (DPMS D3 sleep) with an unchanged per-display unplug sequence
-  (`dp_unplug_seq[bit]`, bumped from the hotplug callback's `unplug_mask`): in D3, a
-  failed primary read preserves the previously live slot intact, and failed optional reads (`0x02211` wake timeout,
+### SD-22: disconnected DP probes store fake DPCD without reading `NV_DPCD_REV`
+- **Stock:** `DPCDHALImpl::notifyHPD(true)` (`dp_configcaps.cpp:1014-1054` in 580.105.08, `:1150-1169` in 620.73.04)
+  calls `parseAndReadCaps` and, while `dpcdOffline`, tries again up to 3 times (4 attempts total).
+  `notifyHPD(false)` reads `NV_DPCD_REV` (16 AUX retries) and calls `populateFakeDpcd` only when that read fails.
+- **nvdriver:** probe and hotplug now run 1 initial attempt plus up to 3 retries (4 total attempts, matching stock
+  `faultyRetries = 3`) on the primary DPCD reads (`0x000e` and the 16-byte capability block at `0x2200` or `0x0000`)
+  before installing fake DPCD (revision 1.1, HBR3 x4, the `populateFakeDpcd` ceiling) and dropping the previous slot.
+  While `dp_link_down_mask` is set (DPMS D3 sleep) with an unchanged per-display unplug sequence (`dp_unplug_seq[bit]`,
+  bumped from the hotplug callback's `unplug_mask`), a failed primary read still returns immediately and preserves the
+  previously live slot intact without burning extra AUX retries, and failed optional reads (`0x02211` wake timeout,
   DSC/FEC, UHBR, EDID-WAR) keep their previously live values only when the sink identity (16-byte primary DPCD block
   plus readable EDID bytes `8..15`) matches, so sleeping-sink probes preserve caps without merging stale capabilities
   into a replacement monitor or disturbing unrelated sleeping displays. Outside D3, a failed DSC, FEC, UHBR or
   LTTPR read keeps the real rate and lanes; without the DSC and FEC bytes the sink counts as having no DSC. A
-  disconnected DP display is stored as fake without an AUX read. Validation and training
-  use these stored capabilities and do not read them again. Other AUX traffic remains: DPCD `0x600` (sink power)
-  on DPMS and the switch away from the firmware's SST mode, DPCD `0x119` (extended wake-timeout grant) on DPMS OFF,
-  DPCD `0x202`..`0x204` (lane status) on DPMS ON lost-link checks, and the DSC and FEC enables.
-- **Why:** the live failure is an AUX read that already succeeded at probe and then returns 0x25 during
-  atomic_check. Re-reading there is what admitted the GPU maximum. A second or third read on the hotplug path
-  can be added if the single attempt proves too eager.
-- **Stock's likely reason:** some eDP and LG panels answer AUX only after HPD has settled.
-- **Suspect it when:** a sink that stock trains at its real rate is trained at the fake HBR3 ceiling (or
-  rejected) after one AUX failure at probe or hotplug. The caps line ends in `fake`. If a mode that
-  needs DSC is rejected and the caps line says `live`, the DSC or FEC read may have failed.
+  disconnected DP display (`connected == false`) is still stored as fake without probing `NV_DPCD_REV`. Validation
+  and training use these stored capabilities and do not read them again. Other AUX traffic remains: DPCD `0x600` (sink
+  power) on DPMS and the switch away from the firmware's SST mode, DPCD `0x119` (extended wake-timeout grant) on DPMS
+  OFF, DPCD `0x202`..`0x204` (lane status) on DPMS ON lost-link checks, and the DSC and FEC enables.
+- **Why:** the connected-sink retry gap is now closed to match stock's `faultyRetries = 3` for slow-settling eDP/LG
+  panels (not yet re-verified on physical hardware); disconnected displays intentionally skip the 16-retry `REV` probe
+  to avoid unnecessary AUX timeouts on empty ports.
+- **Stock's likely reason:** `dp_configcaps.cpp:1018-1028` states that `notifyHPD(false)` checks whether DPCD is still
+  alive and otherwise populates fake DPCD for EDID-locked fake devices (no real DPCD); for `notifyHPD(true)`,
+  `:1038-1044` cites slow-settling eDP and LG panels needing up to 3 retries.
+- **Suspect it when:** a disconnected port with a live AUX responder is marked fake without checking `NV_DPCD_REV`, or
+  a mode that needs DSC is rejected with `live` caps because an optional DSC/FEC read failed.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_locked`,
   `kms_dp_load_asleep_live_sink`, `kms_dp_edid_identity_matches_locked`, `kms_dp_refresh_sink_caps_gsp`,
   comment `stock divergence SD-22`), `kernel-open/nvidia-modeset/dp_sink_caps.h`.
-- **Status:** open.
+- **Status:** partially closed (connected `notifyHPD(true)` 3-retry loop implemented; disconnected `REV` probe still open).
 
 ### SD-4854: DisplayPort/eDP DPMS propagates errors, guards shared SORs, honors full u16 wake timeout in one retry layer, skips DP 1.0 ON reads, and omits post-wake Adaptive-Sync
 
@@ -7121,6 +7123,16 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/gp10x_boost3_governor.rs`.
 - **Status:** open (standalone core module; runtime wiring follows `#3845`).
 
+### SD-5596: Host-side fail-closed GP102 Boost 3.0 VBIOS admission gate
+
+- **Stock:** In the GP102 (`10de:1b06`, 580.178.04) mmiotrace (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt`, L753760-L761790 `PMGR_2A`/`PMGR_27`/`PMGR_28`, L808915-L809692 `VFE_EQU_MONITOR_SET`/`GET`, and `CLK_01` `dom[0]+0x24 = 0x000251c0`; summarized in `SD-3973`), stock RM serializes board-level sensor/power/clock descriptors into PMU BOARDOBJGRP RPCs and delegates power/thermal capping to the PMU falcon rather than enforcing a host-side admission gate with `Boost3Refusal` codes.
+- **nvdriver:** `gp10x_boost3_vbios` parses and structurally validates the GP102 BIT `P` v2 (`+0x28`, `+0x2c`, `+0x50`, `+0x68`, `+0x98`) and DCB 4.1 (`I2C`/`EXTDEV`) tables on the host before enabling the host-side `SD-3973` governor (`gp10x_boost3_governor`), failing closed with `Boost3Refusal` on any truncated extent, bad DCB signature/stride, duplicate/conflicting power-policy or INA3221 records, out-of-range sensor reference, fractional UFXP8.8 shunt (integer whole mOhm `<= 20` matching `Ina3221Config` and GP102 5.0 mOhm shunts), or out-of-bounds limit, and applying an `84 C` default target only when a passive Tesla P40 VBIOS explicitly omits a thermal policy target.
+- **Why:** Host-side power/thermal cap regulation (`SD-3973`) needs verified board power limits, thermal targets, factory OC offset, `rel_vfe` index, and INA3221 I2C coordinates up front so malformed or unrecognized boards stay safely at rated P0 clocks without programming unverified PMGR or clock parameters.
+- **Stock's likely reason:** Guess: Stock RM offloads policy enforcement to signed PMU firmware and does not run a host-side admission gate.
+- **Suspect it when:** A GP102 board declines Boost 3.0 with a `Boost3Refusal` diagnostic code, or a passive Tesla P40 uses the `84 C` default thermal target when its VBIOS reports `GPU Target Temperature: N/A`.
+- **Code:** `src/nvidia/src/gpu/gp10x_boost3_vbios.rs` (`Boost3VbiosConfig::from_rom`, `Boost3Refusal`).
+- **Status:** open (standalone core parser paired with `SD-3973`; runtime wiring follows).
+
 
 ### SD-2373: GV100 compute preemption mode is opt-in and GFXP is refused
 
@@ -7637,6 +7649,20 @@ Existing entries keep their original numbers.
 
 ---
 
+## GK104 offline IRQ servicer
+
+### SD-5549: `gk104_irq_service::clear_pgraph_exception_leaves` clears summary latches without per-GPC/TPC/ROP unit status registers
+
+- **Stock:** `nouveau` `v7.0` `drivers/gpu/drm/nouveau/nvkm/engine/gr/gf100.c` (`gf100_gr_trap`) reads and clears per-GPC, per-TPC, and per-ROP/BE HWW status registers alongside the `PGRAPH_EXCEPTION1` (`0x400118`) and `PGRAPH_EXCEPTION2` (`0x40011c`) summary latches so sub-unit traps do not stay latched.
+- **nvdriver:** `Gk104IrqServicer::clear_pgraph_exception_leaves` clears hub HWW registers and the `0x400118`/`0x40011c`/`0x400108` summary latches only; per-GPC/TPC/ROP sub-unit registers are not yet read or cleared.
+- **Why:** The servicer is currently an offline helper with no runtime callers; topology-aware GPC/TPC/ROP decoding is deferred to a follow-up Phase B slice.
+- **Stock's likely reason:** Guess: hardware keeps `PGRAPH_EXCEPTION1`/`2` asserted until every underlying sub-unit trap status bit is cleared.
+- **Suspect it when:** Once `gk104_irq_service` is wired at runtime, a shader or GPC/TPC/ROP trap keeps `PGRAPH` asserted across `MAX_SERVICE_PASSES` (8 passes) and `thread_service` masks `PGRAPH` in `NV_PMC_INTR_MSK_0`, silencing later GR and FECS interrupts.
+- **Code:** `src/nvidia/src/gpu/gk104_irq_service.rs` (`clear_pgraph_exception_leaves`, comment `stock divergence SD-5549`).
+- **Status:** open. Before wiring a runtime caller, clear the unit status registers or disable unhandled GPC/TPC/ROP exception sources.
+
+---
+
 ## Non-GPL kernel-open adapters (#5214)
 
 ### SD-5223: Non-GPL fallbacks for pre-6.9 primary-GPU detection, bus notifiers, IOMMU domain checks, and Tegra platform driver
@@ -7772,12 +7798,38 @@ Existing entries keep their original numbers.
   `Stock divergence SD-5581`).
 - **Status:** open.
 
-### SD-5596: Host-side fail-closed GP102 Boost 3.0 VBIOS admission gate
-
-- **Stock:** In the GP102 (`10de:1b06`, 580.178.04) mmiotrace (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt`, L753760-L761790 `PMGR_2A`/`PMGR_27`/`PMGR_28`, L808915-L809692 `VFE_EQU_MONITOR_SET`/`GET`, and `CLK_01` `dom[0]+0x24 = 0x000251c0`; summarized in `SD-3973`), stock RM serializes board-level sensor/power/clock descriptors into PMU BOARDOBJGRP RPCs and delegates power/thermal capping to the PMU falcon rather than enforcing a host-side admission gate with `Boost3Refusal` codes.
-- **nvdriver:** `gp10x_boost3_vbios` parses and structurally validates the GP102 BIT `P` v2 (`+0x28`, `+0x2c`, `+0x50`, `+0x68`, `+0x98`) and DCB 4.1 (`I2C`/`EXTDEV`) tables on the host before enabling the host-side `SD-3973` governor (`gp10x_boost3_governor`), failing closed with `Boost3Refusal` on any truncated extent, bad DCB signature/stride, duplicate/conflicting power-policy or INA3221 records, out-of-range sensor reference, fractional UFXP8.8 shunt (integer whole mOhm `<= 20` matching `Ina3221Config` and GP102 5.0 mOhm shunts), or out-of-bounds limit, and applying an `84 C` default target only when a passive Tesla P40 VBIOS explicitly omits a thermal policy target.
-- **Why:** Host-side power/thermal cap regulation (`SD-3973`) needs verified board power limits, thermal targets, factory OC offset, `rel_vfe` index, and INA3221 I2C coordinates up front so malformed or unrecognized boards stay safely at rated P0 clocks without programming unverified PMGR or clock parameters.
-- **Stock's likely reason:** Stock RM offloads policy enforcement to signed PMU firmware and does not run a host-side admission gate.
-- **Suspect it when:** A GP102 board declines Boost 3.0 with a `Boost3Refusal` diagnostic code, or a passive Tesla P40 uses the `84 C` default thermal target when its VBIOS reports `GPU Target Temperature: N/A`.
-- **Code:** `src/nvidia/src/gpu/gp10x_boost3_vbios.rs` (`Boost3VbiosConfig::from_rom`, `Boost3Refusal`).
-- **Status:** open (standalone core parser paired with `SD-3973`; runtime wiring follows).
+## WPR segment table preflight
+### SD-3844: GP107/GP102 NVDEC WPR composition rejects 32-bit segment-sum wrap-around and out-of-image offsets
+- **Stock:** 580.178.04 `_nv043182rm` accumulates NVDEC segment table (`Falcon +0x3d8`) ucode and data sizes using wrapping
+  32-bit addition (`lsf_entry::Segments::parse`) without rejecting wrapping sums or out-of-image segment offsets at the
+  segment-table parser boundary.
+- **nvdriver:** `gp107_wpr::compose_pmu_clients` validates NVDEC segment tables through `lsf_entry::Segments::parse_checked`
+  during preflight, rejecting any 32-bit sum overflow or `(offset, size)` range extending past the supplied image length
+  (including zero-sized ranges whose offset exceeds the image, nonzero `bootloader_code_offset`, overlapping non-empty segments, application counts above `MAX_CHECKED_APPLICATIONS` (32) to bound overlap checking to O(1), and empty descriptors with zero `bootloader_code_size`) before clearing the output WPR buffer. `Segments::parse`
+  remains unchanged for callers that require stock wrapping parity.
+- **Why:** security hardening — a crafted or corrupted NVDEC segment descriptor whose sums wrap 32-bit arithmetic or point
+  `bootloader_data_offset` past `image_bytes` would otherwise pass aggregate bounds checks and emit an invalid LSB header
+  or overlapping WPR placement.
+- **Stock's likely reason:** Guess: stock trusts signed local firmware bundles and performs raw C `NvU32` addition.
+- **Suspect it when:** a valid NVIDIA NVDEC firmware image fails GP107/GP102 WPR composition with `Error::Firmware` due to
+  an out-of-range offset or wrapping segment sum.
+- **Code:** `src/nvidia/src/gpu/lsf_entry.rs` (`Segments::parse_checked`), `src/nvidia/src/gpu/gp107_wpr.rs` (`nvdec_entry`,
+  comments `stock divergence SD-3844`).
+- **Status:** intentional hardening.
+### SD-3844b: GP107/GP102 3-client GR-only WPR layout (`compose`) uses eager SEC2 and FECS-first ordering
+- **Stock:** 580.178.04 `_nv043236rm` / `_nv043182rm` builds full PMU-managed Pascal WPR images in `[GPCCS(3), FECS(2), PMU(0), SEC2(7)]` (or `[NVDEC(4), GPCCS(3), FECS(2), PMU(0), SEC2(7)]`, plus `DPU(1)` when a display engine is present), with `bootstrap_owner = 7`, `PMU` eager (`lazy_bootstrap = 0`), and `SEC2` lazy (`lazy_bootstrap = 1`) without a fixed EMEM boot argument.
+- **nvdriver:** `gp107_wpr::compose` retains a minimal 3-client GR-only layout (`[FECS(2), GPCCS(3), SEC2(7)]`) that omits PMU/NVDEC/DPU, boots SEC2 eagerly (`lazy: false`) with fixed EMEM argument `0x0100_0000`, and emits FECS before GPCCS. Full PMU-managed bring-up uses `gp107_wpr::compose_with_pmu` and `gp107_wpr::compose_pmu_clients`, which match stock `_nv043236rm` ordering and lazy/eager flags.
+- **Why:** minimal graphics-only bring-up harnesses without a PMU falcon require SEC2 to boot eagerly via EMEM to bootstrap FECS and GPCCS directly.
+- **Stock's likely reason:** Guess: stock always loads PMU as part of full RM bring-up and relies on PMU-coordinated lazy SEC2 loading.
+- **Suspect it when:** a caller invokes `compose()` expecting stock PMU-managed WPR table ordering (`[3, 2, 0, 7]`) or lazy SEC2 flags instead of calling `compose_with_pmu` / `compose_pmu_clients`.
+- **Code:** `src/nvidia/src/gpu/gp107_wpr.rs` (`compose`, comments `SD-3844b`).
+- **Status:** intentional minimal-mode layout.
+### SD-3844c: GP107/GP102 WPR composition (`gp107_wpr`) enforces a common signing mode without a caller-supplied GPU debug flag
+- **Stock:** 580.178.04 `_nv043197rm` checks only the 32-byte signature slot matching the GPU's live production or debug fuse mode (`wpr_blob::signed(sig, debug_mode)`) before admitting each Falcon to WPR.
+- **nvdriver:** `gp107_wpr::{compose, compose_with_pmu, compose_pmu_clients}` take no `debug_mode` parameter and instead require that every selected client carry a non-zero signature in at least one shared mode (all production-signed or all debug-signed, rejecting mutually exclusive mixed prod/debug sets in preflight). Hardware ACR remains the cryptographic verifier for the board's actual fuse mode, while `wpr_blob.rs` retains the mode-parameterized path.
+- **Why:** keeps the standalone `gp107_wpr` shadow-image composer API mode-agnostic for offline and pre-fuse-probe callers while still failing closed on inconsistent client sets that neither GPU mode can authenticate.
+- **Stock's likely reason:** Guess: stock `OBJLSFM` already holds the live `OBJGPU` debug-mode flag from fuse state before building WPR.
+- **Suspect it when:** a production-fused GPU is fed exclusively debug-signed firmware records and fails later at ACR authentication rather than during `gp107_wpr` shadow-image composition.
+- **Code:** `src/nvidia/src/gpu/gp107_wpr.rs` (`SignatureModes`, `signed_for`, comments `SD-3844c`).
+- **Status:** intentional caller-mode-agnostic preflight.
+||||||| 4351ca48f

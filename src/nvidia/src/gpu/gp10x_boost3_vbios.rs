@@ -389,7 +389,8 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
 
     let mut found: Option<Ina3221Config> = None;
     for entry in ps_entries.chunks_exact(ps_esz) {
-        if entry[0] != 1 {
+        // ICCSENSE v2.0 stores the power-device class in the low nibble (`nvml_ctrl.rs:14534`).
+        if (entry[0] & 0x0f) != 1 {
             continue;
         }
         let ext_id = usize::from(entry[1]);
@@ -708,6 +709,36 @@ mod tests {
         assert_eq!(
             Boost3VbiosConfig::from_rom(&bad_rail, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::VoltRailTable)
+        );
+        // ICCSENSE class low nibble `1` with upper flags set (`0x11`) is accepted per stock reader.
+        let mut flagged_icc = rom.clone();
+        flagged_icc[0x0408] = 0x11;
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&flagged_icc, GP102_BOOT0, PCI_ID_GTX_1080_TI)
+                .unwrap()
+                .ina3221
+                .shunt_mohm,
+            [5, 5, 5]
+        );
+        // Missing BIT signature, unsupported Perf token version, and truncated Perf payload
+        // all return `BitOrPerfToken`.
+        let mut no_bit = rom.clone();
+        no_bit[0x100..0x106].fill(0);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&no_bit, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::BitOrPerfToken)
+        );
+        let mut bad_perf_ver = rom.clone();
+        bad_perf_ver[0x10d] = 1; // BIT 'P' v1 instead of v2
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&bad_perf_ver, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::BitOrPerfToken)
+        );
+        let mut trunc_perf = rom.clone();
+        trunc_perf.truncate(0x220); // Perf token at 0x200 declares 0x9c bytes past EOF
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&trunc_perf, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::BitOrPerfToken)
         );
     }
 
@@ -1406,8 +1437,9 @@ mod tests {
         };
         let expect = std::env::var("NVDRIVER_TEST_GP102_EXPECT").ok();
         let pci_id = match expect.as_deref() {
+            None | Some("1080ti-msi") => PCI_ID_GTX_1080_TI,
             Some("p40") => PCI_ID_TESLA_P40,
-            _ => PCI_ID_GTX_1080_TI,
+            Some(other) => panic!("unrecognized NVDRIVER_TEST_GP102_EXPECT value: {other}"),
         };
         let cfg = Boost3VbiosConfig::from_rom(assembled, GP102_BOOT0, pci_id)
             .expect("parse real GP102 ROM");
@@ -1439,7 +1471,8 @@ mod tests {
                 assert_eq!(parse_thermal_target_c(assembled, perf), Ok(None));
                 assert_eq!(cfg.thermal_target_c, DEFAULT_THERMAL_TARGET_C);
             }
-            _ => {}
+            None => {}
+            Some(other) => panic!("unrecognized NVDRIVER_TEST_GP102_EXPECT value: {other}"),
         }
     }
 }
