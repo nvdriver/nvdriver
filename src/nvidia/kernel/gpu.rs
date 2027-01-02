@@ -918,6 +918,22 @@ impl GpuLease {
         }
         unsafe { Ok((*self.raw.as_ptr()).boot) }
     }
+    pub(crate) fn require_gm206_identity(&self) -> Result<(), i32> {
+        // SAFETY: the pinned lease keeps the GPU alive and its probe identity immutable.
+        let gpu = unsafe { &*self.raw.as_ptr() };
+        if gpu.pci_identity.is_none() {
+            return Err(-11);
+        }
+        if normalize_dsn(gpu.pci_dsn.load(Ordering::Acquire)) == 0 {
+            let dsn = normalize_dsn(gpu.read_pci_dsn());
+            if dsn == 0 {
+                return Err(-11);
+            }
+            gpu.pci_dsn.store(dsn, Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// Resolves any unverified GM206 pending-WPR1 obligation by re-reading live PCI DSN before
     /// preparing a new WPR1. Fails closed (`Err(-11)`) while DSN stays unreadable (`0`) or a
     /// non-zero-DSN record exists without a matching live DSN. When the live DSN is readable
@@ -3214,7 +3230,7 @@ fn load_retained_gm206_pending_wpr(
     let slots = unsafe { &*RETAINED_GM206_WPRS.0.get() };
     if let Some(slot) = slots
         .iter()
-        .find(|s| (s.bdf_key, s.dsn, s.boot0) == (key, dsn, boot0) && s.primary != 0)
+        .find(|s| (s.bdf_key, s.dsn, s.boot0) == (key, dsn, boot0) && dsn != 0 && s.primary != 0)
     {
         return RetainedGm206WprLoad::Verified(slot.primary);
     }
@@ -8071,7 +8087,7 @@ mod pm_tests {
         );
         assert_eq!(
             load_retained_gm206_pending_wpr(id, 0, boot0),
-            RetainedGm206WprLoad::Verified(primary + 0x10_0000)
+            RetainedGm206WprLoad::IdentityUnverified
         );
         assert_eq!(
             load_retained_gm206_pending_wpr(id, dsn + 1, boot0),
@@ -8304,6 +8320,7 @@ mod pm_tests {
             );
             {
                 let lease1 = GpuLease::acquire_pinned(raw1).unwrap();
+                assert_eq!(lease1.require_gm206_identity(), Err(-11));
                 lease1.set_gm206_pending_wpr(primary);
             }
             // Simulate close_resources handoff directly so we can also test a retried close.
@@ -8312,7 +8329,7 @@ mod pm_tests {
             assert_eq!(fixture_module_pins(), pins_before + 1);
             assert_eq!(
                 load_retained_gm206_pending_wpr(id, 0, boot0),
-                RetainedGm206WprLoad::Verified(primary)
+                RetainedGm206WprLoad::IdentityUnverified
             );
             // If a successor clears the retained record, retrying close_resources must NOT recreate it.
             clear_retained_gm206_pending_wpr(id, 0, boot0);

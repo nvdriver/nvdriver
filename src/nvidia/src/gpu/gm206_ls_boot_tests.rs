@@ -46,6 +46,7 @@ struct MockGpu {
     halt_mb0: u32,
     pmu_resets: u32,
     boundary_reads: u32,
+    graphics_dma: u32,
     pmu_dmactl: u32,
     transfers: [u32; 5],
 }
@@ -76,6 +77,7 @@ impl MockGpu {
             halt_mb0: 0xbad1,
             pmu_resets: 0,
             boundary_reads: 0,
+            graphics_dma: 0,
             pmu_dmactl: 0,
             transfers: TRANSFERS,
         };
@@ -167,7 +169,7 @@ impl RegisterIo for MockGpu {
             ITFEN => 1,
             NV_PMC_ENABLE => self.pmc_enable,
             DMACTL => self.pmu_dmactl,
-            FECS_DMACTL | GPCCS_DMACTL => 0,
+            FECS_DMACTL | GPCCS_DMACTL => self.graphics_dma,
             BOOT0 => 0x1260_00a1,
             MSGQ_HEAD => self.msgq_head,
             MSGQ_TAIL => self.msgq_tail,
@@ -345,6 +347,29 @@ fn rejects_non_ls_handover_without_starting_pmu() {
         .expect_err("must reject NS handover");
     assert_eq!(err.stage, Stage::Handover);
     assert_eq!(gpu.pmu_resets, 0);
+}
+
+#[test]
+fn graphics_scrub_rejects_busy_and_fault_words() {
+    for word in [FALCON_DMACTL_SCRUBBING, 0xbadf_1100] {
+        let mut gpu = MockGpu::new();
+        gpu.graphics_dma = word;
+        let mut waited = 0;
+        assert!(wait_graphics_scrub(&mut gpu, true, &mut |us| waited += us).is_err());
+        assert_eq!(waited, SCRUB_ITERS);
+    }
+}
+
+#[test]
+fn reset_failure_overrides_bootstrap_failure() {
+    let mut gpu = MockGpu::new();
+    gpu.halt_on_start = true;
+    gpu.pmu_dmactl = FALCON_DMACTL_SCRUBBING;
+    let err = bootstrap_fecs_gpccs(&mut gpu, TEST_INST, 0x5e00, &mut new_state(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(err.stage, Stage::ResetPmu);
+    assert!(err.is_wait_timeout());
+    assert_eq!(gpu.pmu_resets, 1);
 }
 
 #[test]

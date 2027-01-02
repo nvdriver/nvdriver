@@ -2972,12 +2972,37 @@ fn read_wpr1_bounds(guard: &mut LockedGpuRegisters) -> Result<(u32, u32), i32> {
     Ok((start12 >> 4, limit12 >> 4))
 }
 
+// PRAMIN bases fit in 40 bits. A tagged restore uses the same pinned identity
+// record as WPR1 because preparation precedes acquisition and the two cannot overlap.
+const GM206_PRAMIN_RESTORE: u64 = 1 << 63;
+
+struct GuardIo<'a>(&'a mut LockedGpuRegisters);
+impl nv_rs_core::mmu::pramin::Registers for GuardIo<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.0.read(offset).map_err(|_| NvStatus(0xffff))
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.0.write(offset, value).map_err(|_| NvStatus(0xffff))
+    }
+}
+
+fn recover_gm206_window(
+    window: &mut nv_rs_core::mmu::pramin::Window,
+    io: &mut impl nv_rs_core::mmu::pramin::Registers,
+) -> Result<(), u64> {
+    if let Some(base) = window.pending_restore() {
+        window.recover(io).map_err(|_| base)?;
+    }
+    Ok(())
+}
+
 /// Composes the 3-client GM206 WPR image (`GPCCS` + `FECS` lazy, `PMU` bootstrap owner),
 /// writes it through PRAMIN to both `shadow` and `primary` near the top of VRAM, checks
 /// first/last word readback, and writes a minimal Maxwell MMU v1 PMU instance block + page
 /// tables right above `primary`.
 #[inline(never)]
 fn prepare_gm206_wpr(
+    lease: &GpuLease,
     pci: *mut core::ffi::c_void,
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
@@ -2987,16 +3012,6 @@ fn prepare_gm206_wpr(
     use nv_rs_core::le::idx;
     use nv_rs_core::mmu::pramin;
 
-    struct GuardIo<'a>(&'a mut LockedGpuRegisters);
-    impl pramin::Registers for GuardIo<'_> {
-        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-            self.0.read(offset).map_err(|_| NvStatus(0xffff))
-        }
-        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-            self.0.write(offset, value).map_err(|_| NvStatus(0xffff))
-        }
-    }
-
     match read_wpr1_bounds(guard) {
         Ok((start12, limit12)) if start12 > limit12 => {}
         _ => {
@@ -3004,28 +3019,20 @@ fn prepare_gm206_wpr(
             return None;
         }
     }
-    if let Ok(pmc) = guard.read(0x0000_0200) {
-        const PGRAPH_BIT: u32 = 1 << 12;
-        const PMU_BIT: u32 = 1 << 13;
-        if pmc != u32::MAX && (pmc >> 20) != 0xbad {
-            let need = PGRAPH_BIT | PMU_BIT;
-            if (pmc & need) != need {
-                if guard.write(0x0000_0200, pmc | need).is_err() {
-                    return None;
-                }
-                let _ = guard.read(0x0000_0200);
-                for _ in 0..10_000 {
-                    let fecs_dma = guard.read(0x0040_910c).unwrap_or(0x6);
-                    let gpccs_dma = guard.read(0x0041_a10c).unwrap_or(0x6);
-                    let pmu_dma = guard.read(0x0010_a10c).unwrap_or(0x6);
-                    if ((fecs_dma | gpccs_dma | pmu_dma) & 0x6) == 0 {
-                        break;
-                    }
-                    busy_us(1);
-                }
-            }
-        }
+    let pmc = guard.read(0x0000_0200).ok()?;
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(pmc) {
+        return None;
     }
+    let need = (1 << 12) | (1 << 13);
+    if pmc & need != need {
+        guard.write(0x0000_0200, pmc | need).ok()?;
+        guard.read(0x0000_0200).ok()?;
+    }
+    nv_rs_core::gpu::gm206_ls_boot::wait_graphics_scrub(
+        &mut McRegisters(guard),
+        true,
+        &mut busy_us,
+    ).ok()?;
 
     let pmu_hwcfg = match guard.read(0x0010_a108) {
         Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => v,
@@ -3111,121 +3118,129 @@ fn prepare_gm206_wpr(
     let payload_len = payload.len();
     let mut window = pramin::Window::new();
     let mut io = GuardIo(guard);
-    for addr in [region.shadow, region.primary] {
-        if window.write(&mut io, addr, payload).is_err() {
-            gm206_note(pci, NOTE_LEGACY_WPR_ERR, 6);
-            return None;
+    let staged = (|| {
+        for addr in [region.shadow, region.primary] {
+            if window.write(&mut io, addr, payload).is_err() {
+                gm206_note(pci, NOTE_LEGACY_WPR_ERR, 6);
+                return None;
+            }
+            let mut head = [0u8; 4];
+            let mut tail = [0u8; 4];
+            let last_off = (payload_len - 4) as u64;
+            if window.read(&mut io, addr, &mut head).is_err()
+                || window.read(&mut io, addr + last_off, &mut tail).is_err()
+                || !idx::eq(&head, &payload[..4])
+                || !idx::eq(&tail, &payload[payload_len - 4..])
+            {
+                gm206_note(pci, NOTE_LEGACY_WPR_ERR, 7);
+                return None;
+            }
         }
-        let mut head = [0u8; 4];
-        let mut tail = [0u8; 4];
-        let last_off = (payload_len - 4) as u64;
-        if window.read(&mut io, addr, &mut head).is_err()
-            || window.read(&mut io, addr + last_off, &mut tail).is_err()
-            || head != payload[..4]
-            || tail != payload[payload_len - 4..]
-        {
-            gm206_note(pci, NOTE_LEGACY_WPR_ERR, 7);
-            return None;
-        }
-    }
 
-    // Build and write a minimal 24 KiB Maxwell MMU v1 PMU instance block + page tables right
-    // above WPR1 primary (`inst` 4 KiB, `pde` 4 KiB, `pte_small` 16 KiB `PdeSize::Eighth`,
-    // `surface` 512 KiB mapped / `0x7_a000` zeroed at `SURFACE_VA = 0x400_0000`).
-    let Some(pmu_boot_vector) =
-        nv_rs_core::gpu::gp100_secure_boot::firmware::boot_vector(payload)
-    else {
-        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 14);
-        return None;
-    };
-    let inst = region.primary + u64::from(GM206_WPR_REGION_BYTES);
-    let pde = inst + 0x1000;
-    let pte_small = pde + 0x1000;
-    let surface = pte_small + 0x4000;
-    let Ok(mut tbl_buf) = ClockStoreBuf::alloc(0x6000) else {
-        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 10);
-        return None;
-    };
-    let tbl = tbl_buf.as_mut_slice();
-    let pdb = mmu_v1::encode_inst_pdb(
-        nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm206,
-        pde,
-        mmu_v1::PdeAperture::VideoMemory,
-        false,
-        true,
-        0,
-        (1u64 << 40) - 1,
-    );
-    idx::put_u32(tbl, 0x200, pdb.word_200);
-    idx::put_u32(tbl, 0x204, pdb.word_204);
-    idx::put_u64(tbl, 0x208, pdb.va_limit_208);
-    let pde_entry = mmu_v1::encode_pde_multi(mmu_v1::PdeMultiParams {
-        aperture_big: mmu_v1::PdeAperture::Invalid,
-        size: mmu_v1::PdeSize::Eighth,
-        addr_big: 0,
-        vol_big: false,
-        aperture_small: mmu_v1::PdeAperture::VideoMemory,
-        vol_small: false,
-        addr_small: pte_small,
-    });
-    // `SURFACE_VA = 0x400_0000` (64 MiB) maps to PDE index 1 with 64 KiB big-page shift.
-    idx::put_u64(tbl, 0x1000 + 8, pde_entry);
-    for i in 0u64..nv_rs_core::gpu::gm206_ls_boot::GM206_SURFACE_MAPPED_PAGES {
-        let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
-            valid: true,
-            privilege: false,
-            read_only: false,
-            encrypted: false,
-            phys_addr: surface + i * 0x1000,
-            peer_id: 0,
-            volatile: false,
-            aperture: mmu_v1::PteAperture::VideoMemory,
-            lock: false,
-            kind: 0,
-            comptagline: 0,
-            read_disable: false,
-            write_disable: false,
+        // Build and write a minimal 24 KiB Maxwell MMU v1 PMU instance block + page tables right
+        // above WPR1 primary (`inst` 4 KiB, `pde` 4 KiB, `pte_small` 16 KiB `PdeSize::Eighth`,
+        // `surface` 512 KiB mapped / `0x7_a000` zeroed at `SURFACE_VA = 0x400_0000`).
+        let Some(pmu_boot_vector) =
+            nv_rs_core::gpu::gp100_secure_boot::firmware::boot_vector(payload)
+        else {
+            gm206_note(pci, NOTE_LEGACY_WPR_ERR, 14);
+            return None;
+        };
+        let inst = region.primary + u64::from(GM206_WPR_REGION_BYTES);
+        let pde = inst + 0x1000;
+        let pte_small = pde + 0x1000;
+        let surface = pte_small + 0x4000;
+        let Ok(mut tbl_buf) = ClockStoreBuf::alloc(0x6000) else {
+            gm206_note(pci, NOTE_LEGACY_WPR_ERR, 10);
+            return None;
+        };
+        let tbl = tbl_buf.as_mut_slice();
+        let pdb = mmu_v1::encode_inst_pdb(
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm206,
+            pde,
+            mmu_v1::PdeAperture::VideoMemory,
+            false,
+            true,
+            0,
+            (1u64 << 40) - 1,
+        );
+        idx::put_u32(tbl, 0x200, pdb.word_200);
+        idx::put_u32(tbl, 0x204, pdb.word_204);
+        idx::put_u64(tbl, 0x208, pdb.va_limit_208);
+        let pde_entry = mmu_v1::encode_pde_multi(mmu_v1::PdeMultiParams {
+            aperture_big: mmu_v1::PdeAperture::Invalid,
+            size: mmu_v1::PdeSize::Eighth,
+            addr_big: 0,
+            vol_big: false,
+            aperture_small: mmu_v1::PdeAperture::VideoMemory,
+            vol_small: false,
+            addr_small: pte_small,
         });
-        idx::put_u64(tbl, 0x2000 + (i as usize) * 8, pte);
-    }
-    if window.write(&mut io, inst, tbl).is_err() {
-        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 11);
-        return None;
-    }
-    let mut pdb_rb = [0u8; 4];
-    if window.read(&mut io, inst + 0x200, &mut pdb_rb).is_err()
-        || pdb_rb != pdb.word_200.to_le_bytes()
-    {
-        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 12);
-        return None;
-    }
-    // Zero the full 4 KiB-aligned GM206 super-surface and write its physical VRAM address at
-    // `SURFACE_ADDRESS_OFFSET` (`0x1_0600`, stock `_nv052584rm`).
-    let Ok(mut zero_buf) = ClockStoreBuf::alloc(0x1000) else {
-        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 15);
-        return None;
-    };
-    let zeros = zero_buf.as_mut_slice();
-    let mut off = 0u64;
-    while off < nv_rs_core::gpu::gm206_ls_boot::GM206_SURFACE_ZERO_BYTES {
-        if window.write(&mut io, surface + off, zeros).is_err() {
-            gm206_note(pci, NOTE_LEGACY_WPR_ERR, 16);
+        // `SURFACE_VA = 0x400_0000` (64 MiB) maps to PDE index 1 with 64 KiB big-page shift.
+        idx::put_u64(tbl, 0x1000 + 8, pde_entry);
+        for i in 0u64..nv_rs_core::gpu::gm206_ls_boot::GM206_SURFACE_MAPPED_PAGES {
+            let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                valid: true,
+                privilege: false,
+                read_only: false,
+                encrypted: false,
+                phys_addr: surface + i * 0x1000,
+                peer_id: 0,
+                volatile: false,
+                aperture: mmu_v1::PteAperture::VideoMemory,
+                lock: false,
+                kind: 0,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: false,
+            });
+            idx::put_u64(tbl, 0x2000 + (i as usize) * 8, pte);
+        }
+        if window.write(&mut io, inst, tbl).is_err() {
+            gm206_note(pci, NOTE_LEGACY_WPR_ERR, 11);
             return None;
         }
-        off += 0x1000;
-    }
-    let self_addr = surface.to_le_bytes();
-    if window
-        .write(
-            &mut io,
-            surface + nv_rs_core::gpu::pmu_ls_start::SURFACE_ADDRESS_OFFSET,
-            &self_addr,
-        )
-        .is_err()
-    {
-        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 17);
+        let mut pdb_rb = [0u8; 4];
+        if window.read(&mut io, inst + 0x200, &mut pdb_rb).is_err()
+            || idx::u32(&pdb_rb, 0) != pdb.word_200
+        {
+            gm206_note(pci, NOTE_LEGACY_WPR_ERR, 12);
+            return None;
+        }
+        // Zero the full 4 KiB-aligned GM206 super-surface and write its physical VRAM address at
+        // `SURFACE_ADDRESS_OFFSET` (`0x1_0600`, stock `_nv052584rm`).
+        let Ok(mut zero_buf) = ClockStoreBuf::alloc(0x1000) else {
+            gm206_note(pci, NOTE_LEGACY_WPR_ERR, 15);
+            return None;
+        };
+        let zeros = zero_buf.as_mut_slice();
+        let mut off = 0u64;
+        while off < nv_rs_core::gpu::gm206_ls_boot::GM206_SURFACE_ZERO_BYTES {
+            if window.write(&mut io, surface + off, zeros).is_err() {
+                gm206_note(pci, NOTE_LEGACY_WPR_ERR, 16);
+                return None;
+            }
+            off += 0x1000;
+        }
+        let self_addr = surface.to_le_bytes();
+        if window
+            .write(
+                &mut io,
+                surface + nv_rs_core::gpu::pmu_ls_start::SURFACE_ADDRESS_OFFSET,
+                &self_addr,
+            )
+            .is_err()
+        {
+            gm206_note(pci, NOTE_LEGACY_WPR_ERR, 17);
+            return None;
+        }
+        Some((inst, pmu_boot_vector))
+    })();
+    if let Err(base) = recover_gm206_window(&mut window, &mut io) {
+        lease.set_gm206_pending_wpr(GM206_PRAMIN_RESTORE | base);
         return None;
     }
+    let (inst, pmu_boot_vector) = staged?;
     if guard.write(0x0007_0000, 1).is_err() {
         return None;
     }
@@ -3521,12 +3536,12 @@ fn boot_gm206_ls_fecs(
     pci: *mut core::ffi::c_void,
     guard: &mut LockedGpuRegisters,
     setup: Gm206WprSetup,
-) -> Option<u64> {
+) -> Result<Option<u64>, i32> {
     use nv_rs_core::gpu::gm206_ls_boot;
 
     let Ok(state_buf) = ClockStoreBuf::alloc(core::mem::size_of::<gm206_ls_boot::State>()) else {
         gm206_note(pci, NOTE_LEGACY_WPR_ERR, 0x0f00_000c);
-        return None;
+        return Ok(None);
     };
     let state_ptr = state_buf.0.cast::<gm206_ls_boot::State>();
     // SAFETY: `state_buf` owns uniquely allocated zero-initialized storage sized for `State`,
@@ -3543,12 +3558,15 @@ fn boot_gm206_ls_fecs(
         Ok(notes) => {
             let ls_sctls = ((notes.gpccs_sctl & 0xffff) << 16) | (notes.fecs_sctl & 0xffff);
             gm206_note(pci, NOTE_LEGACY_LS_SCTL, ls_sctls);
-            Some(u64::from(notes.main_ctx))
+            Ok(Some(u64::from(notes.main_ctx)))
         }
         Err(err) => {
             let packed = ((err.stage as u32) << 24) | (err.detail & 0x00ff_ffff);
             gm206_note(pci, NOTE_LEGACY_WPR_ERR, packed);
-            None
+            if err.stage == gm206_ls_boot::Stage::ResetPmu {
+                return Err(maxwell_pmu_errno(err));
+            }
+            Ok(None)
         }
     }
 }
@@ -3613,20 +3631,13 @@ fn unload_gm206_acr_locked(
         Ok(())
     });
     if restore_res.is_ok() {
-        for _ in 0..10_000 {
-            let fecs_dma = guard.read(FECS_BASE + 0x10c).unwrap_or(0x6);
-            let gpccs_dma = guard.read(GPCCS_BASE + 0x10c).unwrap_or(0x6);
-            if fecs_dma != u32::MAX
-                && gpccs_dma != u32::MAX
-                && (fecs_dma >> 20) != 0xbad
-                && (gpccs_dma >> 20) != 0xbad
-                && ((fecs_dma | gpccs_dma) & 0x6) == 0
-            {
-                break;
-            }
-            busy_us(1);
-        }
-        let _ = guard.write(FECS_MAILBOX0, 0);
+        nv_rs_core::gpu::gm206_ls_boot::wait_graphics_scrub(
+            &mut McRegisters(guard),
+            false,
+            &mut busy_us,
+        )
+        .map_err(|_| -110)?;
+        guard.write(FECS_MAILBOX0, 0)?;
     }
     let mb0 = run_res?;
     gm206_note(pci, NOTE_LEGACY_ACR_UNLOAD, mb0);
@@ -4956,8 +4967,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let init_res: Result<(u64, bool), i32> = (|| {
         // A teardown that could not unload GM206 WPR1 left it locked: retry before preparing a new one.
         if let Some(primary) = lease.refresh_gm206_pending_wpr()? {
-            let res = unload_gm206_acr_verified(&mut guard, pci, profile.id, &legacy_fw, primary);
-            lease.set_gm206_pending_wpr(if res.is_ok() { 0 } else { primary });
+            if primary & GM206_PRAMIN_RESTORE != 0 {
+                let mut window = nv_rs_core::mmu::pramin::Window::new();
+                window.set_pending_restore(Some(primary & !GM206_PRAMIN_RESTORE));
+                recover_gm206_window(&mut window, &mut GuardIo(&mut guard)).map_err(|_| -5)?;
+            } else {
+                unload_gm206_acr_verified(&mut guard, pci, profile.id, &legacy_fw, primary)?;
+            }
+            lease.set_gm206_pending_wpr(0);
         }
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
@@ -4994,7 +5011,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             && profile.id == ChipId::Gm206
                             && let Some(vram) = vram_bytes
                         {
-                            prepare_gm206_wpr(pci, &mut guard, &pack, vram)
+                            lease.require_gm206_identity()?;
+                            Some(prepare_gm206_wpr(lease, pci, &mut guard, &pack, vram).ok_or(-5)?)
                         } else {
                             None
                         };
@@ -5027,7 +5045,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             if matches!(result, Ok(0))
                                 && matches!(wpr_bounds, Ok((s, l)) if s <= l)
                             {
-                                gm206_ctx_size = boot_gm206_ls_fecs(pci, &mut guard, setup);
+                                gm206_ctx_size = boot_gm206_ls_fecs(pci, &mut guard, setup)?;
                             }
                         }
                         acr = Some(result);

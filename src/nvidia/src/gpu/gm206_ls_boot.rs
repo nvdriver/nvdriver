@@ -333,6 +333,30 @@ fn write_arguments<R: RegisterIo>(io: &mut R, clock_khz: u32) -> Result<u32, Boo
     Ok(dmem)
 }
 
+/// Require valid, idle DMA controls before using the graphics Falcons.
+pub fn wait_graphics_scrub(
+    io: &mut impl RegisterIo,
+    include_pmu: bool,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), NvStatus> {
+    for _ in 0..SCRUB_ITERS {
+        let mut idle = true;
+        for reg in [FECS_FALCON_BASE + 0x10c, GPCCS_FALCON_BASE + 0x10c, DMACTL] {
+            if reg == DMACTL && !include_pmu {
+                break;
+            }
+            idle &= io.read32(reg).is_ok_and(|word| {
+                valid_bar0(word) && word & FALCON_DMACTL_SCRUBBING == 0
+            });
+        }
+        if idle {
+            return Ok(());
+        }
+        delay_us(1);
+    }
+    Err(NvStatus(0xffff))
+}
+
 /// Quiesces and resets the GM206 PMU Falcon (`NV_PMC_ENABLE` bit 13 cycle + scrub wait +
 /// `FALCON_RM = BOOT0`). Same steps as `gp100_secure_boot::pmu::reset`, and not shared with it
 /// for the reason given at [`rebind_pmu_inst`].
@@ -704,8 +728,8 @@ pub fn bootstrap_fecs_gpccs<R: RegisterIo>(
     // Unconditionally reset the PMU RTOS once it has been started: FECS and GPCCS do not need it,
     // and halting it protects laptop power/voltage rails while WPR1 stays locked.
     let reset_res = reset_pmu(io, delay_us);
-    let (falcon_value, fecs_sctl, gpccs_sctl) = boot_res?;
     reset_res?;
+    let (falcon_value, fecs_sctl, gpccs_sctl) = boot_res?;
 
     let (main_ctx, zcull_ctx, pm_ctx, fecs_cpuctl, gpccs_cpuctl) =
         start_and_discover_fecs(io, delay_us)?;
