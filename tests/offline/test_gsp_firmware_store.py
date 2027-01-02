@@ -654,7 +654,9 @@ class FirmwareStoreTests(unittest.TestCase):
         self.assertEqual(actual, expected)
 
     def test_partial_gsp_archive_rejected_before_installation(self):
-        for image in sorted(installer.GSP_IMAGES):
+        required_images = ("gsp_ga10x.bin", "gsp_tu10x.bin")
+        self.assertEqual(installer.GSP_IMAGES, set(required_images))
+        for image in required_images:
             with self.subTest(image=image):
                 source = self.archive("580.178.04")
                 path = source / "manifest.json"
@@ -665,6 +667,26 @@ class FirmwareStoreTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "incomplete GSP archive"):
                     installer.install_archives([source], self.dest)
                 self.assertFalse(self.dest.exists())
+
+    def test_partial_archives_cannot_complete_each_other_across_releases(self):
+        archives = []
+        for version, missing in (
+            ("580.178.04", "gsp_ga10x.bin"),
+            ("620.70.06", "gsp_tu10x.bin"),
+        ):
+            source = self.archive(version)
+            path = source / "manifest.json"
+            manifest = json.loads(path.read_text())
+            manifest["files"] = [record for record in manifest["files"]
+                                 if Path(record["path"]).name != missing]
+            path.write_text(json.dumps(manifest))
+            archives.append(source)
+
+        with self.assertRaisesRegex(
+            ValueError, r"580\.178\.04: incomplete GSP archive; missing gsp_ga10x\.bin"
+        ):
+            installer.install_archives(archives, self.dest)
+        self.assertFalse(self.dest.exists())
 
     def test_partial_reinstall_preserves_installed_release(self):
         source = self.archive("580.178.04")
