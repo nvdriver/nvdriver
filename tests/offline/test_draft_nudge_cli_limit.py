@@ -17,7 +17,7 @@ class DraftNudgeCliLimitTests(unittest.TestCase):
                 MAIN(["--limit", "-1"])
         run.assert_not_called()
         self.assertEqual(failure.exception.code, 2)
-        self.assertIn("--limit must be nonnegative", stderr.getvalue())
+        self.assertIn("--limit: must be >= 0, got -1", stderr.getvalue())
 
     def test_zero_and_positive_limits_reach_run(self):
         for limit in (0, 3):

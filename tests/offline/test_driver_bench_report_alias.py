@@ -24,3 +24,14 @@ class ReportInputAliasTests(unittest.TestCase):
         markdown.samefile.assert_not_called()
         output.samefile.return_value = False
         self.assertFalse(report_overwrites_input([source], [markdown, output]))
+
+    def test_differently_named_alias_is_rejected_unless_it_is_a_hard_link(self):
+        source, output = Mock(), Mock()
+        source.resolve.return_value = Path("share/input.json")
+        output.resolve.return_value = Path("mount/result.json")
+        output.exists.return_value = True
+        output.samefile.return_value = True
+        for links, overwrites in ((1, True), (2, False)):
+            with self.subTest(links=links):
+                output.stat.return_value.st_nlink = links
+                self.assertEqual(report_overwrites_input([source], [output]), overwrites)
