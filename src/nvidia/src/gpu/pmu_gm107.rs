@@ -13,7 +13,7 @@
 //!
 //! The tests replay the first message and the stop of a GTX 750 Ti from a recording.
 //!
-//! Stock divergence SD-5683: what stock writes into the page tables at the stop is left out,
+//! Stock divergence SD-5685: what stock writes into the page tables at the stop is left out,
 //! because the tables are not used again, and a stop that fails ends with a reset of the engine.
 use super::{
     pmu_dmem::{self, messages_queued},

@@ -589,7 +589,7 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/pmu_ls_start/unsigned.rs` (comment `Stock divergence SD-5667`).
 - **Status:** intentional hardening. Not called by the driver yet, and not run on a card.
 
-### SD-5683: with `gm107_pmu=1` the PMU program of a GM107 starts alone, and its memory is in the top of the video memory
+### SD-5685: with `gm107_pmu=1` the PMU program of a GM107 starts alone, and its memory is in the top of the video memory
 - **Stock:** 580.178.04 starts the program on each GM107. The image and the surface are in video memory, the instance block
   and one more buffer (0x19d0 bytes) in system memory. Stock also sets the fan from the CPU (registers `0x20340` and
   `0x20344`). At the unload `_nv052000rm` sends the detach command, clears the page table entries, and `_nv052303rm` takes the
@@ -606,7 +606,7 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** Stock uses the program for clocks, voltage and power.
 - **Suspect it when:** a GM107 with `gm107_pmu=1` gets hot or loud, or the kernel log has `bringup note 4c4700c0` with a value
   above 2.
-- **Code:** `src/nvidia/src/gpu/pmu_gm107.rs` (comment `Stock divergence SD-5683`), `src/nvidia/kernel/gm107_pmu.rs`.
+- **Code:** `src/nvidia/src/gpu/pmu_gm107.rs` (comment `Stock divergence SD-5685`), `src/nvidia/kernel/gm107_pmu.rs`.
 - **Status:** opt-in. Not run on a card yet.
 
 ## GSP-RM events and RC
