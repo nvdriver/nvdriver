@@ -2404,13 +2404,19 @@ impl DisplayEngineState {
         let (ch_num, area) = if let Ok(cls) = DispChannelClass::from_rm_class(rm_class) {
             let is_nvdisp = !matches!(
                 self.family,
-                ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal
+                ArchFamily::Kepler
+                    | ArchFamily::Maxwell1
+                    | ArchFamily::Maxwell2
+                    | ArchFamily::Pascal
             );
             // The legacy EVO channel classes keep EVO numbering on every family: NVKMS
             // allocates 0x927c base channels per head even on NvDisplay
             // (`_nv003145kms+0x6e` loops `dev+0x25c` heads), while the NvDisplay
             // numbering rule (`_nv025217rm`) rejects that class.
-            let is_evo_class = matches!(rm_class, 0x917a | 0x917b | 0x917c | 0x917e | 0x927c);
+            let is_evo_class = matches!(
+                rm_class,
+                0x917a | 0x917b | 0x917c | 0x917d | 0x917e | 0x927c
+            );
             if is_nvdisp && !is_evo_class {
                 let hmask = if self.active_head_mask != 0 {
                     self.active_head_mask
@@ -2426,7 +2432,9 @@ impl DisplayEngineState {
                 (n, nvdisp_user_area(cls, n))
             } else {
                 let n = match self.family {
-                    ArchFamily::Maxwell1 => evo_v0201_channel_num(cls, instance)?,
+                    ArchFamily::Kepler | ArchFamily::Maxwell1 => {
+                        evo_v0201_channel_num(cls, instance)?
+                    }
                     _ => evo_v0205_channel_num(cls, instance)?,
                 };
                 (n, evo_user_area(n))
