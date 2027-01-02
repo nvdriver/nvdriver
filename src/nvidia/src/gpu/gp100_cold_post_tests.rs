@@ -834,26 +834,16 @@ fn cold_post_mode_auto_admits_only_exact_p100_pcie_16gb() {
 }
 
 #[test]
-fn cold_post_mode_acr_pmu_reset_covers_force_and_the_auto_board() {
-    assert!(!ColdPostMode::Off.resets_pmu_before_acr(0x15f8));
-    assert!(ColdPostMode::Force.resets_pmu_before_acr(0x15f8));
-    assert!(ColdPostMode::Force.resets_pmu_before_acr(0x15f7));
-    // Auto resets the 15f8 board on every open, with no latch to consult.
-    assert!(ColdPostMode::Auto.resets_pmu_before_acr(P100_DEVICE_ID));
-    for device in [0x15f7u16, 0x15f9, 0x1b06, 0x1db5, 0] {
-        assert!(
-            !ColdPostMode::Auto.resets_pmu_before_acr(device),
-            "{device:#x}"
-        );
+fn cold_post_mode_acr_pmu_reset_requires_a_successful_post_in_auto() {
+    for posted in [false, true] {
+        assert!(!ColdPostMode::Off.resets_pmu_before_acr(posted));
+        assert!(ColdPostMode::Force.resets_pmu_before_acr(posted));
+        assert_eq!(ColdPostMode::Auto.resets_pmu_before_acr(posted), posted);
     }
 }
 
 #[test]
 fn a_posted_open_that_failed_before_the_acr_upload_still_resets_on_the_retry() {
-    // The first open cold POSTs the card and leaves PRE_OS running on the PMU, then fails
-    // before the ACR upload. The next open reads the card as warm and writes nothing. The ACR
-    // reset does not depend on that history: auto resets the 15f8 board on the retry, and so
-    // on a reload, where the latch is gone and the card reads as warm the same way.
     let mut m = Model::cold();
     let mut latch = FakeLatch::default();
     assert!(matches!(
@@ -863,8 +853,11 @@ fn a_posted_open_that_failed_before_the_acr_upload_still_resets_on_the_retry() {
     m.writes.clear();
     assert_eq!(run(&mut m, &mut latch), Ok(Outcome::Warm));
     assert!(m.writes.is_empty());
-    assert!(ColdPostMode::Auto.resets_pmu_before_acr(P100_DEVICE_ID));
-    assert!(!ColdPostMode::Off.resets_pmu_before_acr(P100_DEVICE_ID));
+    assert!(ColdPostMode::Auto.resets_pmu_before_acr(latch.attempted() == Some(true)));
+
+    let mut reloaded = FakeLatch::default();
+    assert_eq!(run(&mut m, &mut reloaded), Ok(Outcome::Warm));
+    assert!(!ColdPostMode::Auto.resets_pmu_before_acr(reloaded.attempted() == Some(true)));
 }
 
 #[test]

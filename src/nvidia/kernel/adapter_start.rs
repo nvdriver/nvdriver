@@ -2853,7 +2853,7 @@ fn run_legacy_acr_hs_falcon(
     chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     falcon_base: u32,
     cold_post: nv_rs_core::gpu::gp100_cold_post::ColdPostMode,
-    pci_device: u16,
+    posted_this_load: bool,
 ) -> Result<u32, i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
 
@@ -2958,11 +2958,10 @@ fn run_legacy_acr_hs_falcon(
     // upload goes to the same falcon: stop it and clear its IMEM/DMEM first, as Nouveau does before
     // every signed firmware (`nvkm_falcon_fw_boot` -> `gm200_flcn_fw_reset`). Only here, after the
     // records have unpacked and their ranges are checked, so that a bad firmware file leaves the
-    // PMU alone. In `2` auto the 15f8 board is always reset here, because a cold POST from an
-    // earlier open or module load may have left PRE_OS running and reads as warm now.
+    // PMU alone. Auto uses the successful POST history of this device in this module load.
     #[cfg(not(nv_rs_edu_guest))]
     if chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
-        && cold_post.resets_pmu_before_acr(pci_device)
+        && cold_post.resets_pmu_before_acr(posted_this_load)
     {
         crate::gp100_pmu_reset::reset_pmu(guard)?;
     }
@@ -4134,15 +4133,22 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // register access, and a cold card is refused below (stock divergence SD-130). Force
     // keeps the historical call; classify still refuses anything not exactly power-on.
     #[cfg(not(nv_rs_edu_guest))]
-    if runtime
-        && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
+    let posted_this_load = if runtime
+        && profile.id == ChipId::Gp100
         && gp100_cold_post_mode.admits(lease.device()?)
     {
-        if let Err(error) = crate::gp100_devinit::post_if_cold(&mut guard) {
-            restore_retained_refusal_baselines(lease, pci, &mut guard);
-            return Err(error);
+        match crate::gp100_devinit::post_if_cold(&mut guard) {
+            Ok(posted) => posted,
+            Err(error) => {
+                restore_retained_refusal_baselines(lease, pci, &mut guard);
+                return Err(error);
+            }
         }
-    }
+    } else {
+        false
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let posted_this_load = false;
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
@@ -4335,7 +4341,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             profile.id,
                             plan.falcon_base,
                             gp100_cold_post_mode,
-                            pci_device,
+                            posted_this_load,
                         );
                         if let Ok(mb0) = result {
                             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
@@ -7649,6 +7655,38 @@ mod pm_verify_tests {
 
     const PCIE_16GB: u16 = 0x15f8;
 
+    #[test]
+    fn gp100_cold_post_startup_checks_only_admitted_boards() {
+        unsafe extern "C" {
+            fn fixture_gp100_cold_post_set(mode: u32);
+        }
+
+        // A clear POST bit with a measured size is mixed state. Cold POST refuses it
+        // with -ENODEV before the ordinary startup check can return -EIO.
+        let start = |device| {
+            with_gp100(device, |gpu| {
+                // SAFETY: this fixture owns the MMIO map for this start.
+                unsafe { fixture_mmio_set(0x2240c, 0) };
+                start_inner(gpu)
+            })
+        };
+        assert_eq!(start(PCIE_16GB), (Err(-19), 0));
+        assert_eq!(start(0x15f9), (Err(-5), 0));
+
+        for (mode, device, error) in [
+            (1, 0x15f9, -19),
+            (0, PCIE_16GB, -5),
+            (3, PCIE_16GB, -22),
+        ] {
+            // SAFETY: the setter changes only this thread's fixture parameter.
+            unsafe { fixture_gp100_cold_post_set(mode) };
+            let result = start(device);
+            // SAFETY: restore the thread's default before checking the result.
+            unsafe { fixture_gp100_cold_post_set(2) };
+            assert_eq!(result, (Err(error), 0));
+        }
+    }
+
     /// With `gp100_signed_gr=1` a missing file ends the start before its first register write; only
     /// `boot_maxwell_pascal_pre_gsp` has written the flush page by then, and it takes that back. On
     /// another board, and with every file there, the start is the one of the parameter's value 0.
@@ -8020,19 +8058,16 @@ mod pm_verify_tests {
     const PMC: u64 = 0x200;
 
     /// Runs the ACR image of `chip` on the PMU, which the fixture halts at its start.
-    /// `cold_post` is the tri-state module value (0 off, 1 force, 2 auto) and `pci_device` the
-    /// board the ACR upload runs on; the production start reads the mode through the C accessor,
-    /// this helper passes it directly. No latch is read: the reset does not depend on one.
     fn run_acr_on_pmu(
         chip: ChipId,
         cold_post: nv_rs_core::gpu::gp100_cold_post::ColdPostMode,
-        pci_device: u16,
+        posted_this_load: bool,
         pmc: u32,
     ) -> Result<u32, i32> {
         run_acr_pack_on_pmu(
             chip,
             cold_post,
-            pci_device,
+            posted_this_load,
             pmc,
             &acr_pack(chip, [4, 4, 4]),
         )
@@ -8041,7 +8076,7 @@ mod pm_verify_tests {
     fn run_acr_pack_on_pmu(
         chip: ChipId,
         cold_post: nv_rs_core::gpu::gp100_cold_post::ColdPostMode,
-        pci_device: u16,
+        posted_this_load: bool,
         pmc: u32,
         bytes: &[u8],
     ) -> Result<u32, i32> {
@@ -8055,12 +8090,12 @@ mod pm_verify_tests {
         let lease = fixture.lease();
         // SAFETY: the fixture holds a live GPU lease and serializes register access.
         let mut guard = unsafe { lease.lock_register_io().unwrap() };
-        run_legacy_acr_hs_falcon(&mut guard, &pack, chip, PMU as u32, cold_post, pci_device)
+        run_legacy_acr_hs_falcon(&mut guard, &pack, chip, PMU as u32, cold_post, posted_this_load)
     }
 
     /// PMU + 0x084 takes the chip id at the end of the PMU reset, and only there.
     #[test]
-    fn acr_upload_resets_the_pmu_by_mode_and_board() {
+    fn acr_upload_resets_the_pmu_by_mode_and_post_history() {
         use nv_rs_core::gpu::gp100_cold_post::ColdPostMode;
         let reset_seen = || {
             // SAFETY: this reads the isolated MMIO map, which stays readable after the run.
@@ -8068,7 +8103,7 @@ mod pm_verify_tests {
         };
         // Force (1) keeps the historical unconditional reset.
         assert_eq!(
-            run_acr_on_pmu(ChipId::Gp100, ColdPostMode::Force, 0x15f7, 0x4000_2020),
+            run_acr_on_pmu(ChipId::Gp100, ColdPostMode::Force, false, 0x4000_2020),
             Ok(0)
         );
         assert!(reset_seen());
@@ -8078,23 +8113,20 @@ mod pm_verify_tests {
             assert_eq!(fixture_mmio_get(PMU + 0x184), 0x1111_1111);
             assert_eq!(fixture_mmio_get(PMU + 0x100), 0x12);
         }
-        // Auto (2) resets the admitted 15f8 board on every open, with no latch, so a cold POST
-        // left in PRE_OS by an earlier open or module load is reset too. Other boards are not.
-        for (mode, device, resets) in [
-            (ColdPostMode::Auto, 0x15f8, true),
-            (ColdPostMode::Auto, 0x15f7, false),
-            // Off (0) never resets.
-            (ColdPostMode::Off, 0x15f8, false),
+        for (mode, posted, resets) in [
+            (ColdPostMode::Auto, true, true),
+            (ColdPostMode::Auto, false, false),
+            (ColdPostMode::Off, true, false),
         ] {
             assert_eq!(
-                run_acr_on_pmu(ChipId::Gp100, mode, device, 0x4000_2020),
+                run_acr_on_pmu(ChipId::Gp100, mode, posted, 0x4000_2020),
                 Ok(0)
             );
-            assert_eq!(reset_seen(), resets, "{mode:?} {device:#x}");
+            assert_eq!(reset_seen(), resets, "{mode:?} {posted}");
         }
         // A GM200 never resets.
         assert_eq!(
-            run_acr_on_pmu(ChipId::Gm200, ColdPostMode::Force, 0x15f8, 0x4000_2020),
+            run_acr_on_pmu(ChipId::Gm200, ColdPostMode::Force, true, 0x4000_2020),
             Ok(0)
         );
         assert!(!reset_seen());
@@ -8109,7 +8141,7 @@ mod pm_verify_tests {
             let result = run_acr_pack_on_pmu(
                 ChipId::Gp100,
                 nv_rs_core::gpu::gp100_cold_post::ColdPostMode::Force,
-                0x15f8,
+                false,
                 0x4000_2020,
                 &pack,
             );
@@ -8127,7 +8159,7 @@ mod pm_verify_tests {
             run_acr_on_pmu(
                 ChipId::Gp100,
                 nv_rs_core::gpu::gp100_cold_post::ColdPostMode::Force,
-                0x15f8,
+                false,
                 0xbadf_1100
             ),
             Err(-5)

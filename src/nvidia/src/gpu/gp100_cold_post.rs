@@ -143,13 +143,9 @@ impl ColdPostMode {
         }
     }
 
-    /// True when the PMU is reset before an ACR upload. `Force` keeps the historical
-    /// unconditional reset. `Auto` resets the board it admits (`10de:15f8`) on every open, with
-    /// no latch: a cold POST may have left PRE_OS running in an earlier open or an earlier module
-    /// load, and the card then reads as warm, so the state cannot be told apart from here. `Off`
-    /// never.
-    pub const fn resets_pmu_before_acr(self, pci_device: u16) -> bool {
-        self.admits(pci_device)
+    /// Force always resets. Auto requires a successful POST on this device in this module load.
+    pub const fn resets_pmu_before_acr(self, posted_this_load: bool) -> bool {
+        matches!(self, Self::Force) || (matches!(self, Self::Auto) && posted_this_load)
     }
 }
 
