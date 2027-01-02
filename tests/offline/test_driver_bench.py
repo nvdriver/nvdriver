@@ -1117,6 +1117,37 @@ class DriverBenchTest(unittest.TestCase):
         self.assertEqual(bench.cell(bench.metric("init_us", rows[:-1] + [failed(801, 1)], 5)),
                          "107 ms (p95 108 ms, 4/5)")
 
+    def test_results_summary_counts_unavailable_comparisons(self):
+        baseline = capture("nvidia", {"init_us": samples([40] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
+        bundles = [(Path("pair.json"), [baseline, candidate], 5,
+                    {"hardware_mismatch": True, "llm_mismatches": []})]
+        text = results_table.render(Path("."), bundles)
+        self.assertIn("| Within noise | Unavailable | Result |", text)
+        self.assertIn("| 0 | 0 | 0 | 1 | [B](pair.json)", text)
+        self.assertIn("| — | — | — | — | [A](pair.json)", text)
+
+    def test_results_summary_counts_union_of_recorded_metrics(self):
+        baseline = capture("nvidia", {
+            "init_us": samples([40] * 5),
+            "warm_context_create_us": samples([10] * 5),
+            "warm_context_destroy_us": samples([20] * 5),
+            "empty_kernel_submit_us": samples([30] * 5),
+            "smi_wall_us": samples([40] * 5),
+            "vulkan_wall_us": [failed(1, 5)],
+        })
+        candidate = capture("nvidia_rs", {
+            "init_us": samples([20] * 5),
+            "warm_context_create_us": samples([20] * 5),
+            "warm_context_destroy_us": samples([20] * 5),
+            "smi_wall_us": samples([20] * 4) + [failed(1, 1)],
+            "vulkan_wall_us": [failed(1, 5)],
+        })
+        text = results_table.render(Path("."), [
+            (Path("mixed.json"), [baseline, candidate], 5, None),
+        ])
+        self.assertIn("| 1 | 1 | 1 | 3 | [B](mixed.json)", text)
+
     def test_effect_floor_and_p95_spread(self):
         vram = "vram_3072_mib_first_touch_us"
         d2h = "pageable_d2h_gbps"
@@ -1358,7 +1389,7 @@ class DriverBenchTest(unittest.TestCase):
             self.assertEqual(results_table.main(["--results-dir", str(destination.parent)]), 0)
             summary = (destination.parent / "SUMMARY.md").read_text()
             self.assertEqual(summary.count("| RTX 500 Ada Laptop GPU | ada |"), 3)
-            self.assertIn("| 0 | 1 | 0 | [B](ada/paired.json) |", summary)
+            self.assertIn("| 0 | 1 | 0 | 1 | [B](ada/paired.json) |", summary)
             self.assertIn("| [single](ada/single.json) |", summary)
             self.assertFalse((destination.parent / "COMBINED.md").exists())
 
@@ -1463,7 +1494,7 @@ class DriverBenchTest(unittest.TestCase):
                 self.assertEqual(new["llm"]["cuda"][key], value)
             bundles = [(Path("result.json"), *results_table.read_bundle(root / "result.json"))]
             summary = results_table.render(root, bundles)
-            self.assertIn("| 1 | 0 | 0 | [B](result.json) |", summary)
+            self.assertIn("| 1 | 0 | 0 | 1 | [B](result.json) |", summary)
             self.assertIn(bench.LLM_LOAD_CACHE_NOTE, summary)
             combined = results_table.render_combined(bundles)
             self.assertIn(f"<th>{load}</th><td>100 ms</td><td>250 ms</td>"
@@ -1509,8 +1540,7 @@ class DriverBenchTest(unittest.TestCase):
         self.assertIn("| 5 GB/s |", first)
         self.assertIn("| 5 GB/s (worker failed) | — |", second)
         self.assertEqual(second.count("worker failed"), 1)
-        self.assertIn("| 0 | 0 | 0 |", second)
-        self.assertIn("[B](capture.json)", second)
+        self.assertIn("| 0 | 0 | 0 | 2 | [B](capture.json) |", second)
 
     def test_shared_results_keep_visible_and_pre_redaction_mismatches(self):
         rate = "llm_cuda_tg128_tps"
@@ -1528,7 +1558,10 @@ class DriverBenchTest(unittest.TestCase):
             def check(better):
                 path.write_text(json.dumps(bundle))
                 bundles = list(results_table.read_bundles(root))
-                self.assertIn(f"| {better} | 0 | 0 | [B](pair.json) |", results_table.render(root, bundles))
+                # Both metrics are either better or different workloads (unavailable).
+                unavailable = 2 - better
+                self.assertIn(f"| {better} | 0 | 0 | {unavailable} | [B](pair.json) |",
+                              results_table.render(root, bundles))
                 combined = results_table.render_combined(bundles)
                 self.assertEqual(combined.count("× better"), better)
                 if better < 2:
