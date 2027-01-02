@@ -5,6 +5,7 @@
 //! (`nvKmsIoctl` `.rodata+0x25ee0`, 66 entries, stride 72, `paramsSize` at `+0x18`).
 
 pub mod fliplock;
+pub mod hdmi;
 pub mod modes;
 pub mod state;
 

@@ -60,6 +60,7 @@ harness covering Stock 580.178.04 parity and every documented SD-4854 divergence
     `MAIN_LINK_CTRL(POWERUP)` + `0x00600 = D0` before link training.
 11. Non-DP (HDMI) routing, removing/multi-bit guards, and strict per-output
     `dp_aux_lock` + lock release assertions on every return path.
+12. Standalone HDMI EDID publication, failed and superseded reads, and DP cache isolation.
 """
 
 from pathlib import Path
@@ -183,7 +184,7 @@ static inline bool queue_work(void *wq, struct work_struct *w) {
 }
 
 struct mutex { int held; };
-static inline void mutex_lock(struct mutex *m) { assert(m->held == 0); m->held = 1; }
+static inline void mutex_lock(struct mutex *m);
 static inline void mutex_unlock(struct mutex *m) { assert(m->held == 1); m->held = 0; }
 static inline void lockdep_assert_held(const struct mutex *m) { assert(m->held == 1); }
 
@@ -232,7 +233,13 @@ struct nv_rs_kms_mode_timings {
     u32 flags;
 };
 
+struct nv_rs_hdmi_sinks {
+    u32 connected;
+    u64 generation[32];
+};
+
 struct nv_rs_kms_gpu_caps {
+    bool is_gsp_rm;
     u32 core_channel_class;
     u32 rm_abi_flags;
 };
@@ -276,6 +283,9 @@ struct nv_rs_kms_device {
     u32 dp_sink_gen[32];
     struct work_struct hotplug_work;
     atomic_t hotplug_dpy_mask;
+    atomic_t hdmi_changed;
+    bool hdmi_drm;
+    struct nv_rs_hdmi_sinks hdmi;
     atomic_t dp_unplug_seq[32];
     struct mutex conn_probe_lock;
     struct mutex commit_lock;
@@ -314,6 +324,17 @@ static struct mock_event evs[MAX_EVENTS];
 static u32 ev_n;
 static struct nv_rs_kms_device *active_dev;
 
+static inline void mutex_lock(struct mutex *m)
+{
+    assert(!m->held);
+    /* Connector probing can acquire AUX. Waking a DP sink cannot do the reverse. */
+    if (active_dev && m == &active_dev->conn_probe_lock) {
+        for (u32 i = 0; i < 32U; i++)
+            assert(!active_dev->dp_aux_lock[i].held);
+    }
+    m->held = 1;
+}
+
 /* Configurable mock state. */
 static u32 mock_gpu_cap_rate = 4U; /* 4=HBR3, 3=HBR2, 2=HBR, 1=RBR */
 static u32 mock_gpu_dp_vers = 0U;
@@ -323,6 +344,7 @@ static u8  mock_dpcd_rev = 0x14U;
 static u8  mock_dpcd_bw = 0x1eU;
 static u8  mock_dpcd_lanes = 0x84U;
 static bool mock_dpcd_probe_fail = false;
+static bool mock_probe_during_wake;
 static bool mock_dpcd_dsc_ok = true;
 static u8  mock_dpcd_dsc[16];
 static u8  mock_dpcd_fec_cap = 0x01U;
@@ -341,7 +363,7 @@ static u32 mock_dpcd_600_wr_attempts = 0U;
 static bool mock_dpcd_600_wr_fail_d3 = false;
 static u32 mock_unplug_on_dsc_read = 0U;
 static u32 mock_unplug_on_primary_fail = 0U;
-static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask, u32 unplug_mask);
+static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 plug_mask, u32 unplug_mask);
 static bool mock_rx_uhbr_ok = false;
 static u32 mock_rx_uhbr_mask = 0U;
 static u32 mock_dpcd_119_writes = 0U;
@@ -367,13 +389,11 @@ static bool mock_flush_enter_fail = false;
 static u32 mock_dp2x_rc = 0U;
 static u32 mock_dp2x_normal_err = 0U;
 static u32 mock_dp2x_fake_err = 0U;
-static u32 mock_hdmi_obs_gen = 0U;
-static u32 mock_hdmi_begin_calls = 0U;
+static u32 mock_hdmi_flush_calls = 0U;
 static u32 mock_hdmi_note_calls = 0U;
 static u32 mock_hdmi_note_last_dpy = 0U;
 static u32 mock_hdmi_note_last_len = 0U;
-static u32 mock_hdmi_note_last_req = 0U;
-static u32 mock_hdmi_note_last_gen = 0U;
+static u64 mock_hdmi_note_last_gen = 0U;
 static u8  mock_hdmi_note_last_byte8 = 0U;
 static bool mock_hdmi_note_last_had_buf = false;
 static u32 mock_dsc_plan_calls = 0U;
@@ -455,12 +475,10 @@ static void reset_mock(struct nv_rs_kms_device *dev) {
     mock_dp2x_normal_err = 0U;
     mock_dp2x_fake_err = 0U;
     mock_kzalloc_fail = false;
-    mock_hdmi_obs_gen = 0U;
-    mock_hdmi_begin_calls = 0U;
+    mock_hdmi_flush_calls = 0U;
     mock_hdmi_note_calls = 0U;
     mock_hdmi_note_last_dpy = 0U;
     mock_hdmi_note_last_len = 0U;
-    mock_hdmi_note_last_req = 0U;
     mock_hdmi_note_last_gen = 0U;
     mock_hdmi_note_last_byte8 = 0U;
     mock_hdmi_note_last_had_buf = false;
@@ -564,26 +582,25 @@ static int kms_dp_read_rx_uhbr_mask_gsp(struct nv_rs_kms_device *d, u32 dpy, u32
     *out = mock_rx_uhbr_mask;
     return 0;
 }
-static u32 kms_hdmi_begin_edid_obs_locked(struct nv_rs_kms_device *dev, u32 dpy_id, u32 req_len) {
-    (void)req_len;
-    assert(dev != NULL && dpy_id != 0U && (dpy_id & (dpy_id - 1U)) == 0U);
-    assert(dev->dp_aux_lock[__ffs(dpy_id)].held == 1);
-    if (mock_hdmi_obs_gen == 0U)
-        return 0U;
-    mock_hdmi_begin_calls++;
-    return mock_hdmi_obs_gen;
-}
-static void kms_hdmi_note_edid_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
-                                      const u8 *edid_buf, u32 edid_len, u32 req_len, u32 gen) {
-    assert(dev != NULL && dpy_id != 0U && (dpy_id & (dpy_id - 1U)) == 0U);
-    assert(dev->dp_aux_lock[__ffs(dpy_id)].held == 1);
+static bool nv_rs_nvkms_hdmi_sink(struct nv_rs_hdmi_sinks *sinks, u32 dpy_id,
+                                  const u8 *edid_buf, u32 edid_len, u32 core_class, u64 gen) {
+    assert(active_dev && sinks == &active_dev->hdmi && is_power_of_2(dpy_id));
+    assert(active_dev->conn_probe_lock.held == 1);
+    assert(active_dev->dp_aux_lock[__ffs(dpy_id)].held == 0);
+    assert(core_class == active_dev->caps.core_channel_class);
     mock_hdmi_note_calls++;
     mock_hdmi_note_last_dpy = dpy_id;
     mock_hdmi_note_last_len = edid_len;
-    mock_hdmi_note_last_req = req_len;
     mock_hdmi_note_last_gen = gen;
     mock_hdmi_note_last_had_buf = (edid_buf != NULL);
     mock_hdmi_note_last_byte8 = (edid_buf && edid_len > 8U) ? edid_buf[8] : 0U;
+    assert((sinks->connected & dpy_id) && sinks->generation[__ffs(dpy_id)] == gen);
+    sinks->generation[__ffs(dpy_id)]++;
+    return true;
+}
+static void kms_flush_hdmi_sinks_locked(struct nv_rs_kms_device *dev) {
+    assert(dev == active_dev && dev->conn_probe_lock.held == 1);
+    mock_hdmi_flush_calls++;
 }
 
 static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32 size) {
@@ -605,6 +622,10 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
         assert(active_dev != NULL);
         assert(edid->display_id != 0U && (edid->display_id & (edid->display_id - 1U)) == 0U);
         assert(active_dev->dp_aux_lock[__ffs(edid->display_id)].held == 1);
+        if (active_dev->hdmi.connected & edid->display_id) {
+            assert(active_dev->conn_probe_lock.held == 1);
+            assert(edid->buffer_size == NV_RS_KMS_EDID_MAX_BYTES);
+        }
         mock_edid_calls++;
         record_ev(cmd, edid->display_id, 0U, 0U, 0U, 0U);
         if (!mock_edid_ok)
@@ -702,6 +723,8 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
         memcpy(&dpy, p + 0x04, 4);
         memcpy(&ctrl_cmd, p + 0x08, 4);
         memcpy(&data_in, p + 0x0c, 4);
+        /* Training must not hold up connector probes. */
+        assert(!active_dev->conn_probe_lock.held);
         mock_dp_ctrl_calls++;
         mock_dp_ctrl_last_lanes = data_in & 0x1fU;
         mock_dp_ctrl_last_bw = (data_in >> 8) & 0xffU;
@@ -744,6 +767,14 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
         if (aux_cmd == NV0073_DP_AUXCH_CMD_NATIVE_READ) {
             memset(p + 0x14, 0, 16);
             if (addr == NV_DPCD14_TRAINING_AUX_RD_INTERVAL) {
+                /* A competing GET_CONNECT_STATE can advance the generation
+                 * before it takes AUX. If not serialized, this would discard
+                 * the D0 refresh and leave training with the fake slot. */
+                if (mock_probe_during_wake) {
+                    mock_probe_during_wake = false;
+                    if (!active_dev->conn_probe_lock.held)
+                        active_dev->dp_sink_gen[__ffs(dpy)]++;
+                }
                 if (mock_dpcd_probe_fail) {
                     if (mock_unplug_on_primary_fail != 0U) {
                         u32 unplug_bits = mock_unplug_on_primary_fail;
@@ -1914,9 +1945,33 @@ int main(void) {
     assert(dev.dp_sink[11].state == KMS_DP_SINK_FAKE && dev.dp_sink[11].connected == 1U);
     mock_dpcd_probe_fail = false;
     mock_dpcd_600 = NV_DPCD_SET_POWER_VAL_D3_PWRDWN;
+    mock_dpcd_600_wr_fail_count = 999U;
+    assert(send_dpms(&mf, DP, 0) == -EIO);
+    assert(dev.dp_sink[11].state == KMS_DP_SINK_FAKE);
+    assert_all_locks_released(&dev, &mf);
+    mock_dpcd_600_wr_fail_count = 0U;
+    mock_probe_during_wake = true;
     assert(send_dpms(&mf, DP, 0) == 0);
+    assert(!mock_probe_during_wake);
     assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].dsc_ok == 1U);
     assert_all_locks_released(&dev, &mf);
+
+    /* A failed retrain still uses refreshed caps and runs without the
+     * probe lock. Leave the previously configured head active this time. */
+    dev.heads[0].hw_active = true;
+    mock_dpcd_probe_fail = true;
+    seed_sink_ex(&dev, DP, true);
+    assert(dev.dp_sink[11].state == KMS_DP_SINK_FAKE);
+    mock_dpcd_probe_fail = false;
+    mock_dpcd_600 = NV_DPCD_SET_POWER_VAL_D3_PWRDWN;
+    mock_dp_ctrl_rc = 0x1fU;
+    {
+        u32 prev_ctrl = mock_dp_ctrl_calls;
+        assert(send_dpms(&mf, DP, 0) == -EIO);
+        assert(mock_dp_ctrl_calls > prev_ctrl);
+        assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].dsc_ok == 1U);
+        assert_all_locks_released(&dev, &mf);
+    }
 
     /* 9. M3 / N1 (MAJOR):
      *    9a. Active DSC head whose wake plan changes tears down sink DSC, sets hw_detach_pending,
@@ -2360,45 +2415,58 @@ int main(void) {
     assert(ev_n == 0U);
     assert_all_locks_released(&dev, &mf);
 
-    /* 12. N1: kms_get_edid() routes HDMI EDID observation through kms_fetch_edid_rm_locked()
-     *     on both success and -ENODATA, never bumps HDMI generation on -ENOMEM, and DP
-     *     internal callers (note_hdmi == false) leave HDMI observation untouched. */
+    /* 12. N1: Full standalone HDMI reads publish under conn_probe_lock after AUX unlock.
+     *     An allocation failure and an internal DP workaround read leave HDMI untouched. */
     {
         u8 edid_out[NV_RS_KMS_EDID_MAX_BYTES];
         u32 edid_len = 0U;
+        const u64 gen = 0x10000002aULL;
 
         reset_device(&dev, &mf, DP, DP2, EDP);
         reset_mock(&dev);
-        mock_hdmi_obs_gen = 42U;
+        dev.caps.is_gsp_rm = true;
+        dev.hdmi.connected = HDMI;
+        dev.hdmi.generation[10] = gen;
         mock_edid[8] = 0x5AU;
 
-        /* 12a. Success: begin -> GET_EDID_V2 -> note(buf, 128, req, gen). */
+        /* 12a. The selected HDMI sample matches the bytes returned by RM. */
         assert(kms_get_edid(&dev, HDMI, edid_out, sizeof(edid_out), &edid_len) == 0);
         assert(edid_len == 128U && edid_out[8] == 0x5AU);
-        assert(mock_hdmi_begin_calls == 1U && mock_hdmi_note_calls == 1U);
+        assert(mock_edid_calls == 1U && mock_hdmi_note_calls == 1U && mock_hdmi_flush_calls == 1U);
         assert(mock_hdmi_note_last_dpy == HDMI && mock_hdmi_note_last_had_buf);
-        assert(mock_hdmi_note_last_len == 128U && mock_hdmi_note_last_req == sizeof(edid_out));
-        assert(mock_hdmi_note_last_gen == 42U && mock_hdmi_note_last_byte8 == 0x5AU);
+        assert(mock_hdmi_note_last_len == 128U && mock_hdmi_note_last_gen == gen);
+        assert(mock_hdmi_note_last_byte8 == 0x5AU);
 
-        /* 12b. RM failure (-ENODATA): begin -> GET_EDID_V2 fail -> note(NULL, 0, req, gen). */
+        /* 12b. An RM failure publishes an empty sample at the next generation. */
         mock_edid_ok = false;
         assert(kms_get_edid(&dev, HDMI, edid_out, sizeof(edid_out), &edid_len) == -ENODATA);
-        assert(mock_hdmi_begin_calls == 2U && mock_hdmi_note_calls == 2U);
+        assert(edid_len == 0U && mock_edid_calls == 2U);
+        assert(mock_hdmi_note_calls == 2U && mock_hdmi_flush_calls == 2U);
         assert(mock_hdmi_note_last_dpy == HDMI && !mock_hdmi_note_last_had_buf);
-        assert(mock_hdmi_note_last_len == 0U && mock_hdmi_note_last_gen == 42U);
+        assert(mock_hdmi_note_last_len == 0U && mock_hdmi_note_last_gen == gen + 1U);
 
-        /* 12c. OOM (-ENOMEM): returns BEFORE begin/note so HDMI generation never advances. */
+        /* 12c. Allocation failure never starts an RM read or a new observation. */
         mock_edid_ok = true;
         mock_kzalloc_fail = true;
         assert(kms_get_edid(&dev, HDMI, edid_out, sizeof(edid_out), &edid_len) == -ENOMEM);
-        assert(mock_hdmi_begin_calls == 2U && mock_hdmi_note_calls == 2U);
+        assert(mock_edid_calls == 2U && mock_hdmi_note_calls == 2U);
+        assert(mock_hdmi_flush_calls == 2U && dev.hdmi.generation[10] == gen + 2U);
         mock_kzalloc_fail = false;
 
-        /* 12d. DP WAR fetch passes note_hdmi=false: zero HDMI observation calls. */
+        /* 12d. Internal DP reads update the workaround cache only. */
         mutex_lock(kms_dp_aux_mutex(&dev, DP));
         (void)kms_dp_fetch_edid_war_locked(&dev, DP);
         mutex_unlock(kms_dp_aux_mutex(&dev, DP));
-        assert(mock_hdmi_begin_calls == 2U && mock_hdmi_note_calls == 2U);
+        assert(mock_edid_calls == 3U && dev.dp_sink[11].edid_war_valid);
+        assert(mock_hdmi_note_calls == 2U && mock_hdmi_flush_calls == 2U);
+
+        /* 12e. The same IRQ queues a DP plug and retires an unplugged HDMI sample. */
+        kms_hotplug_irq_trampoline((unsigned long)&dev, DP, HDMI);
+        assert((u32)atomic_read(&dev.hotplug_dpy_mask) == DP);
+        assert((u32)atomic_read(&dev.hdmi_changed) == (DP | HDMI));
+        assert(atomic_read(&dev.dp_unplug_seq[10]) == 1 && atomic_read(&dev.dp_unplug_seq[11]) == 0);
+        assert(kms_get_edid(&dev, HDMI, edid_out, sizeof(edid_out), &edid_len) == 0);
+        assert(mock_edid_calls == 4U && mock_hdmi_note_calls == 2U);
         assert_all_locks_released(&dev, &mf);
     }
 
@@ -2436,6 +2504,9 @@ class ModesetDpDpmsTests(unittest.TestCase):
             extract_function(source, "static struct mutex *kms_dp_aux_mutex("),
             "static void kms_dp_sink_record_edid_war(struct nv_rs_kms_device *dev, u32 dpy_id, const u8 *edid, u32 len);",
             extract_function(source, "static int kms_fetch_edid_rm_locked("),
+            extract_function(source, "static int kms_read_edid("),
+            extract_function(source, "static bool kms_hdmi_hpd_pending("),
+            extract_function(source, "static int kms_observe_hdmi_edid_locked("),
             extract_function(source, "static int kms_get_edid("),
             extract_function(source, "static bool kms_wait_core_idle_gsp("),
             extract_function(source, "static bool kms_set_sor_flush_mode_gsp("),

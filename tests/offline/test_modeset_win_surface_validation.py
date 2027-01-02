@@ -64,6 +64,7 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 #define READ_ONCE(x) (x)
+#define smp_load_acquire(p) (*(p))
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define pr_warn_ratelimited(...) ((void)0)
@@ -81,7 +82,6 @@ typedef uint64_t u64;
 
 static bool ca_multi = false;
 static bool ca_rgb8 = false;
-static u64 div_u64(u64 a, u32 b) { return a / b; }
 static u32 readl(const void *p) { (void)p; return 0U; }
 
 /* Extracted directly from nvidia_rs_modeset.c below: */
@@ -126,6 +126,8 @@ struct nv_rs_dp_dsc_plan {
     u32 pps[NVDISP_HEAD_DSC_PPS_DWORDS];
 };
 
+struct nv_rs_hdmi_output { u32 bpc, frl_rate, source_10bpc; };
+
 struct nv_rs_kms_head_state {
     u8 active;
     u32 dpy_id, flip_seq;
@@ -140,6 +142,7 @@ struct nv_rs_kms_head_state {
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings mode, hw_mode;
+    struct nv_rs_hdmi_output hw_hdmi;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
 };
 
@@ -173,7 +176,7 @@ struct nv_rs_kms_device {
 
 struct nv_rs_kms_head_commit {
     u32 head, dpy_id, connector_type, sor_index;
-    u8 enable, tearing;
+    u8 enable, tearing, hdmi_modeset, primary_dma_valid;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem;
     u64 primary_dma_addr;
@@ -275,8 +278,11 @@ static bool ca_use_rgb8(const struct nv_rs_kms_device *d, u32 dpy, u32 ct) {
     (void)d; (void)dpy; (void)ct; return false;
 }
 static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u32 sor,
-                                          const struct nv_rs_kms_mode_timings *m, u32 fmt, bool *out_10bpc) {
+                                          const struct nv_rs_kms_mode_timings *m, u32 fmt,
+                                          bool *out_10bpc, bool confirmed_only,
+                                          struct nv_rs_hdmi_output *hdmi) {
     (void)d; (void)dpy; (void)ct; (void)sor; (void)m; (void)fmt;
+    (void)confirmed_only; (void)hdmi;
     if (out_10bpc)
         *out_10bpc = false;
     return 0;
@@ -303,8 +309,8 @@ static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d,
     (void)d; (void)hs; (void)dpy;
 }
 static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb) { (void)d; (void)dpy; return fb; }
-static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {
-    (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A;
+static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u32 frl_rate) {
+    (void)d; (void)dpy; (void)ct; (void)frl_rate; return NVDISP_SOR_PROTO_DP_A;
 }
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 sor, u32 h, u32 p,
                                   const struct nv_rs_kms_mode_timings *m, u64 hz, bool bpc10,
@@ -907,15 +913,16 @@ class TestModesetWinSurfaceValidation(unittest.TestCase):
         )
         prefix = (
             HARNESS_PREFIX.replace("__EXTRACTED_DEFINES__", defines)
-            .replace("__KMS_HW_DETACH_HEAD_CORE_STUB__", KMS_HW_DETACH_HEAD_CORE_STUB)
-            .replace("__KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB__", KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB)
             .replace("__KMS_FAIL_NOOP_STUB__", KMS_FAIL_NOOP_STUB)
             .replace("__KMS_DP_SLEEP_RESTORE_STUBS__", KMS_DP_SLEEP_RESTORE_STUBS)
             .replace("__KMS_HDMI_COMMIT_NOOP_STUBS__", KMS_HDMI_COMMIT_NOOP_STUBS)
+            .replace("__KMS_HW_DETACH_HEAD_CORE_STUB__", KMS_HW_DETACH_HEAD_CORE_STUB)
+            .replace("__KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB__", KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB)
         )
         funcs = "\n".join(
             [
                 extract_function(source, "static bool kms_hw_window_usable("),
+                extract_function(source, "static void __iomem *kms_hw_window_ctrl("),
                 extract_function(source, "static bool kms_scanout_vram_unresolved("),
                 extract_function(source, "static bool nvdisp_fourcc_is_10bpc("),
                 extract_function(source, "static u32 nvdisp_fourcc_to_hw_fmt("),

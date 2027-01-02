@@ -84,16 +84,16 @@ KMS_DP_SLEEP_RESTORE_STUBS = (
     "{ (void)d; (void)hs; (void)dpy; return false; }"
 )
 KMS_HDMI_COMMIT_NOOP_STUBS = (
-    "static int kms_hdmi_precheck_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) "
-    "{ (void)d; (void)dpy; (void)hz; return 0; }\n"
+    "static bool kms_hdmi_hpd_pending(struct nv_rs_kms_device *d, u32 dpy) "
+    "{ (void)d; (void)dpy; return false; }\n"
     "static void kms_hdmi_unlock_aux(struct nv_rs_kms_device *d, u32 dpy) "
     "{ (void)d; (void)dpy; }\n"
     "static void kms_hdmi_rollback_disable_locked(struct nv_rs_kms_device *d, u32 dpy, const char *r, int rc) "
     "{ (void)d; (void)dpy; (void)r; (void)rc; }\n"
     "static bool kms_hdmi_drain_pending_disable(struct nv_rs_kms_device *d, u32 skip) "
     "{ (void)d; (void)skip; return true; }\n"
-    "static int kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on, u64 hz, bool *held) "
-    "{ (void)d; (void)dpy; (void)on; (void)hz; if (held) *held = false; return 0; }\n"
-    "static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) "
-    "{ (void)d; (void)dpy; (void)hz; return true; }"
+    "static int kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on, bool *held) "
+    "{ (void)d; (void)dpy; (void)on; if (held) *held = false; return 0; }\n"
+    "static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 rate) "
+    "{ (void)d; (void)dpy; (void)rate; return true; }"
 )

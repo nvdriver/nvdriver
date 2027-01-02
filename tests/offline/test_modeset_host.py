@@ -1339,11 +1339,14 @@ MOCK_SUPPORT_C = textwrap.dedent(
     bool nv_rs_modeset_gpu_quarantined(u32 gpu_id) { (void)gpu_id; return false; }
     bool nv_rs_modeset_dma_gpu_session_stop_confirmed(u32 gpu_id, u64 sid) { (void)gpu_id; (void)sid; return true; }
     u64 nv_rs_modeset_dma_gpu_current_session(u32 gpu_id) { (void)gpu_id; return 1; }
+    /* The synthetic GPU starts with no FE display instance saved by a prior load. */
     bool nv_rs_modeset_save_disp_instmem(u32 gpu_id, u32 cfg, u32 addr) {
-        (void)gpu_id; (void)cfg; (void)addr; return true;
+        (void)gpu_id; (void)cfg; (void)addr;
+        return true;
     }
     bool nv_rs_modeset_get_disp_instmem(u32 gpu_id, u32 *out_cfg, u32 *out_addr) {
-        (void)gpu_id; (void)out_cfg; (void)out_addr; return false;
+        (void)gpu_id; (void)out_cfg; (void)out_addr;
+        return false;
     }
     void nv_rs_irq_stats_dump(void) {}
 
@@ -1626,6 +1629,26 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)h; (void)d; (void)m; return 0;
     }
     void nv_rs_modeset_audio_dynamic_power_put(struct device **d, unsigned int c) { (void)d; (void)c; }
+
+    /* These cases use virtual outputs. No physical HDMI link is negotiated. */
+    void nv_rs_nvkms_hdmi_hotplug(struct nv_rs_hdmi_sinks *s, u32 changed) { assert(!changed); }
+    void nv_rs_nvkms_hdmi_probe(struct nv_rs_hdmi_sinks *s, u32 present, u32 classified, u32 hdmi) {
+        assert(!hdmi);
+    }
+    bool nv_rs_nvkms_hdmi_sink(struct nv_rs_hdmi_sinks *s, u32 dpy, const u8 *edid, u32 len,
+                               u32 core, u64 generation) { return false; }
+    void nv_rs_nvkms_hdmi_retry(struct nv_rs_hdmi_sinks *s, u32 mask) { assert(!mask); }
+    int nv_rs_nvkms_hdmi_hold(struct nv_rs_hdmi_sinks *s, u32 mask, bool acquire, bool probed) {
+        return mask ? -EINVAL : 0;
+    }
+    struct nv_rs_hdmi_link nv_rs_nvkms_hdmi_finish(struct nv_rs_hdmi_sinks *s, u32 dpy, bool accepted) {
+        return (struct nv_rs_hdmi_link){0};
+    }
+    struct nv_rs_hdmi_output nv_rs_nvkms_hdmi_mode_output_for_core(
+            struct nv_rs_hdmi_link link, u32 pixel, u32 width, u32 total,
+            bool prefer_10, bool gsp, u32 core) {
+        return (struct nv_rs_hdmi_output){0};
+    }
 
     /* ---- Rust NVKMS validator & state FFI mocks ---- */
     u32 nv_rs_nvkms_param_size_580(u32 cmd) {
@@ -1923,6 +1946,9 @@ TEST_HARNESS_C = textwrap.dedent(
 
         /* KAPI v2 ABI checks */
         struct nv_rs_kms_ops ops;
+        for (u32 old_abi = 9U; old_abi <= 10U; old_abi++)
+            assert(nv_rs_kms_get_ops_v2(&ops, old_abi, sizeof(ops),
+                                        sizeof(struct nv_rs_kms_head_commit)) == -EINVAL);
         assert(nv_rs_kms_get_ops_v2(&ops, NV_RS_KMS_ABI_VERSION + 1, sizeof(ops),
                                     sizeof(struct nv_rs_kms_head_commit)) == -EINVAL);
         assert(nv_rs_kms_get_ops_v2(&ops, NV_RS_KMS_ABI_VERSION, sizeof(ops) - 1,
@@ -1959,15 +1985,19 @@ TEST_HARNESS_C = textwrap.dedent(
 
         u8 edid[256];
         u32 edid_len = 0;
-        assert(ops.get_edid(d1, 1u, edid, sizeof(edid), &edid_len) == 0 && edid_len >= 128);
-        assert(ops.get_edid(d1, 0x8000u, edid, sizeof(edid), &edid_len) == -ENODATA);
+        u64 generation = ~0ULL;
+        assert(ops.get_edid(d1, 1u, edid, sizeof(edid), &edid_len, &generation) == 0 && edid_len >= 128);
+        assert(generation == 0);
+        generation = ~0ULL;
+        assert(ops.get_edid(d1, 0x8000u, edid, sizeof(edid), &edid_len, &generation) == -ENODATA);
+        assert(generation == 0);
 
         struct nv_rs_kms_mode_timings tm = {
             .pixel_clock_khz = 148500, .hdisplay = 1920, .hsync_start = 2008,
             .hsync_end = 2052, .htotal = 2200, .vdisplay = 1080,
             .vsync_start = 1084, .vsync_end = 1089, .vtotal = 1125,
         };
-        assert(ops.validate_mode(d1, 1u, NV_RS_KMS_CONN_VIRTUAL, 0, &tm, 0) == 0);
+        assert(ops.validate_mode(d1, 1u, NV_RS_KMS_CONN_VIRTUAL, 0, &tm, 0, false, NULL) == 0);
 
         u32 bh = 99, bd = 99, bs = 99;
         nv_rs_kms_boot_route(d1, &bh, &bd, &bs);

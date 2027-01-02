@@ -3763,9 +3763,16 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   (`nvidia-modeset-linux.c:549-553, 1073`, 620.85.02). The RM hotplug callback only schedules that work
   (`nvkms-rm.c`, `ReceiveHotplugEvent`). No two DisplayPort AUX sequences of any two outputs ever overlap.
 - **nvdriver:** one mutex per output (`dp_aux_lock`) covers a capability refresh, a link training with its DSC and
-  FEC enable, a DSC/FEC teardown and an EDID read. Sequences of different outputs may overlap. The hotplug callback
-  only schedules work, as in stock, on a queue that a system suspend freezes. Plug events that arrive before that work
-  runs are merged into one, which can name several outputs. Not covered: AUX transfers that RM clients issue themselves,
+  FEC enable, a DSC/FEC teardown and an EDID read. Sequences of different outputs may overlap.
+  DRM EDID reads also take `conn_probe_lock` for the duration of the read and release it before
+  checking firmware overrides. DPMS wake takes this lock before AUX. If the cached sink is
+  live it releases the probe lock immediately. Otherwise it keeps the lock through the D0
+  capability refresh so another probe cannot supersede the sample before publication.
+  Link training runs without the probe lock.
+  On GSP the hotplug callback flags both plug and unplug events
+  to invalidate affected HDMI records immediately. It queues the probe work on a queue that
+  freezes during system suspend. Plug events that arrive before the work runs are merged
+  into one, which can name several outputs. Not covered: AUX transfers that RM clients issue themselves,
   and any that GSP-RM does inside the probe's `GET_CONNECT_STATE`.
 - **Why:** training can take over a second. A device-wide lock would let the AUX refresh of one output hold up the
   modeset, and with it `commit_lock` and the page flips, of another.
@@ -3836,9 +3843,9 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   (`nvkms-flip.c:1078-1180`) asks RM for up to 0.5 s whether methods are pending and then forces the channel idle.
 - **nvdriver:** after the window-off of a head that loses its primary framebuffer, the commit waits until the channel has
   read its methods (at least 40 ms) and until the armed surface in the window's user area is zero (at least 100 ms).
-  On a timeout it returns `-ETIMEDOUT`; nvidia-drm warns, and DRM still frees the framebuffer. Until the window-off is
-  confirmed or a new surface is sent, every later commit that keeps the head on without a surface waits again, cursor
-  moves included: a head whose window is stuck feels frozen. A detach of the head waits for the window too, in a commit
+  On a timeout it returns `-ETIMEDOUT`. DRM retains potentially visible buffers and blocks new primary surfaces
+  until the clear or a head disable succeeds (SD-2119b). Every later commit that keeps the head on without a surface
+  waits again for an outstanding clear, including cursor moves. A detach of the head waits for the window too, in a commit
   with the commit lock held, and goes on after a timeout (SD-89).
 - **Why:** the armed state answers the question directly, without an RPC, and the methods being read does not mean that
   they took effect.
@@ -4181,7 +4188,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 
 ### SD-4866c: foreign DMA-only direct commits rely on DRM registration bounds, and hardware cursor commits require `offsets[0] == 0`
 - **Stock:** 580.178.04 `nvidia-drm-fb.c:158-251`, `nvkms-kapi.c:2387-2395`, and `nvkms-surface.c:200-310` register every scannable FB (including cursors) as an `NVSurfaceEvo` carrying each plane's `rmObjectSizeInBytes` and `offset`, and `EvoSetCursorImage` programs the cursor surface's offset (`nvkms-evo3.c:6560-6685`).
-- **nvdriver:** `nv_rs_fb_create()` enforces 1 KiB offset alignment and full pitched extent (`height * effective_pitch <= size && offset <= size - extent`) against `obj->size` (and `sg_dma_len` for single-segment `SD-88` imports) at FB creation, and `kms_hw_commit_head()` re-validates full pitched extent whenever `commit->primary_mem != NULL`. A direct `kms_hw_commit_head()` carrying only `primary_dma_addr` without `primary_mem` has no backing-size field in `struct nv_rs_kms_head_commit` and relies on `nv_rs_fb_create()` having checked extent bounds. Because `kms_hw_push_cursor_core()` always programs the cursor allocation base without an offset word, `nv_rs_plane_atomic_check()` refuses hardware cursor FBs with `fb->offsets[0] != 0` with `-EINVAL`.
+- **nvdriver:** `nv_rs_fb_create()` enforces 1 KiB offset alignment and full pitched extent (`height * effective_pitch <= size && offset <= size - extent`) against `obj->size` (and `sg_dma_len` for single-segment `SD-88` imports) at FB creation, and `kms_hw_commit_head()` re-validates full pitched extent whenever `commit->primary_mem != NULL`. A direct `kms_hw_commit_head()` without `primary_mem` requires `primary_dma_valid` on C9 and later for Window scanout. It has no backing-size field in `struct nv_rs_kms_head_commit` and relies on `nv_rs_fb_create()` having checked extent bounds. Because `kms_hw_push_cursor_core()` always programs the cursor allocation base without an offset word, `nv_rs_plane_atomic_check()` refuses hardware cursor FBs with `fb->offsets[0] != 0` with `-EINVAL`.
 - **Why:** avoids expanding the cursor hardware commit ABI before non-zero cursor offsets are wired while preventing silent scanout of the wrong buffer offset when userspace supplies `offsets[0] != 0`.
 - **Stock's likely reason:** stock passes both primary and cursor scanout through registered `NVSurfaceEvo` descriptors that carry per-plane offset and allocation size uniformly.
 - **Suspect it when:** a client places a hardware cursor in a shared buffer at a non-zero 1 KiB-aligned `offsets[0]` and receives `-EINVAL` from atomic check, or an internal caller submits a raw `primary_dma_addr` commit bypassing `nv_rs_fb_create()`.
@@ -4304,6 +4311,106 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_register_gpu`),
   `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_query_bound_gpu`).
 - **Status:** open.
+
+## HDMI output and DRM flip completion
+
+### SD-2119 — RGB depth and link selection for DRM
+
+- **Stock** 580.178.04 uses display colour attributes and the available sink modes. See
+  `nvkms-modeset.c` in the output depth selection and `nvkms-hdmi.c` in
+  `nvHdmiFrlQueryConfigOneColorSpaceAndBpc`. For uncompressed RGB, KMS `_nv002453kms`
+  checks whether video and audio fit at each FRL rate. In `_nv000023kms`, a call to
+  `_nv003229kms` (SET_HDMI_SINK_CAPS) proceeds to `_nv002747kms` regardless of RM status.
+  See `nvSendHdmiCapsToRm` and `nvDpyProbeMaxPixelClock` in the open modeset source.
+- **nvdriver** starts with the DRM framebuffer format and the active RGB8 override. It can keep a
+  10 bpc surface and send 8 bpc. For 10 bpc RGB over TMDS, it also enforces the 324 MHz pixel
+  clock limit on the C6, C7, C9, CA, CB and CC display cores listed in R580 `nvkms-hal.c`.
+  This limit does not apply to FRL. On GSP, advertising DC_30bit alone cannot enable
+  10 bpc on C3 or C5. Both lack `supportsHDMI10BPC` in R580 `nvkms-evo3.c`,
+  a separate requirement in `nvDpyIsHdmiDepth30Evo` (`nvkms-hdmi.c`).
+  On GSP it checks the DRM-selected EDID and the uncompressed
+  RGB line budget with the minimum two-channel audio allowance. Other paths retain the legacy
+  clock bands for four-lane FRL. This selector has no YCbCr or HDMI DSC fallback.
+  With an empty sink record, a physical GSP HDMI connector allows RGB8 over
+  TMDS up to 340 MHz. Standalone probes can populate the record from the physical
+  EDID. Once DRM takes ownership, raw reads cannot replace its selected EDID.
+  A direct timing request cannot populate the record. If a higher clock returns
+  `-EBUSY`, probe the connector modes before retrying. Programming still needs
+  a sufficient, acknowledged link budget.
+  A valid EDID without a usable TMDS limit publishes the selector's default of
+  340 MHz. This distinguishes a known limit from an empty slot or a failed SET
+  even if the capability word sent to RM is zero in both cases.
+  R580 `ReadAndApplyEdidEvo` compares the raw and parsed EDID before `ApplyNewEdid`
+  (`nvkms-dpy.c`). We compare the derived RM capabilities and link limits because those
+  are all this path publishes. An unchanged, confirmed record on the same connection
+  needs no SET. A hotplug invalidates it even if the device returns on the same ID.
+  DRM samples a separate route generation before validation. Acquiring the first
+  hold returns `-EBUSY` if the route changed in the meantime, even when both
+  sinks accept the same timing. Reading the EDID alone leaves this generation intact.
+  Discovery sees a newly accepted EDID immediately, even if an earlier commit holds
+  the RM record. Synchronous checks with modeset permission use this EDID. A real commit
+  can retry a rejected SET once for those displays before pinning them, provided no
+  earlier commit holds them. After a refused SET, the pre-swap check and programming
+  allow only RGB8 over TMDS up to the lower of the selected limit and 340 MHz.
+  This limit stays pinned even if discovery receives a newer EDID. Tearing flips
+  and flips without modeset permission use it from the start and never retry SET.
+  This keeps an XB30 buffer usable on an active 8 bpc link after a refusal.
+  If only a sink change prevents an otherwise accepted flip, return `-EBUSY`
+  before the swap so the compositor can retry. Invalid timings still fail with `-EINVAL`.
+- **Why** The DRM path has a framebuffer format and timings but no full display colour policy.
+  Using the selected EDID also respects DRM overrides. A rejected SET should not hide a
+  timing, but the firmware may lack the scrambling or FRL capabilities needed to drive it.
+  The legacy trainer has no GSP sink control.
+- **Stock's likely reason (guess)** Stock can account for more output formats and the requested audio mode.
+- **Suspect it when** Stock offers a higher resolution or refresh rate, a different output depth,
+  or multichannel audio at a mode that nvdriver rejects.
+- **Code** See `HdmiLink::output` in `src/nvidia/src/nvkms/hdmi.rs`.
+- **Status** Open.
+
+### SD-2119b — A rejected HDMI flip after the DRM state swap
+
+- **Stock** 580.178.04 tracks hardware surface references in `nvUpdateSurfacesFlipRefCount`
+  in `nvkms-hw-flip.c` and on modesets in `nvkms-modeset.c`. In `nvidia-drm-modeset.c`,
+  `nv_drm_atomic_commit_internal` logs a failed apply after the swap. Its flip queue can
+  defer an unconsumed event behind an earlier flip.
+- **nvdriver** holds display IDs through flip completion. Updating RM waits for existing
+  holds, while a plug or unplug invalidates the affected route. For a GSP HDMI flip
+  on the same output, KMS checks for a pending hotplug after reserving ring space
+  and again after audio controls, before submitting the cursor or Window.
+  If that hotplug interrupts an audio update, KMS clears the affected ELD
+  and mutes the stream. Failed cleanup steps stay pending for retry. The old
+  monitor's ELD cannot be trusted on a replacement at the same display ID.
+  An interrupt after the last check can still race submission. KMS rejects a native
+  primary without a programmable Window address before changing Core or cursor
+  state. Pre-C9 Windows require a bound ContextDma even for system-memory fallback.
+  A direct DMA-only KMS request on those Windows still sends UPDATE without
+  programming a new address. DRM rejects those imports at plane check (SD-88).
+  DRM retains the programmed primary and cursor framebuffers across a failed submission.
+  If an immediate flip times out, DRM also retains the submitted pair. If a Window clear
+  times out (SD-53), DRM retains the cursor sent before that wait. Vblank alone cannot
+  confirm that the Window consumed a queued flip. Until a clear or head disable succeeds,
+  DRM rejects primary flips on that head (`-EINVAL` for tearing, `-EBUSY` otherwise).
+  An explicit modeset with the connector attached can retry the same timing by disabling
+  the head first. A failed disable keeps the references pinned. A later commit without a
+  primary confirms the previous clear before sending a different cursor.
+  A failed flip signals an error on the requested out-fence and delivers the event.
+  HDMI also schedules a bad link status and hotplug notification.
+  A queued flip rechecks for a failure after waiting on older work. Only a successful
+  modeset can clear the failure. It can also complete before the deferred
+  notification runs. An event alone cannot tell a client whether that frame
+  reached scanout. Request an out-fence for per-flip errors.
+- **Why** DRM cannot return a late ioctl error and the event carries no status. The hardware
+  may still fetch the original surfaces after DRM discards its old plane states. The Linux
+  framebuffer references keep the GEM backing and any DMA mapping alive. Unlike
+  R580's optional force-idle path in `nvIdleMainLayerChannels`, a timeout here ends
+  the wait without cancelling the submitted update.
+- **Stock's likely reason (guess)** Its internal surface registry and per-head flip queue already track
+  hardware ownership and notification order separately from DRM state.
+- **Suspect it when** A monitor replacement coincides with a failed out-fence, a bad link
+  status or a framebuffer retained until the next modeset.
+- **Code** See `nv_rs_crtc_submit`, `nv_rs_crtc_finish_flip` and `nv_rs_atomic_commit_tail` in
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c`.
+- **Status** Open.
 
 ## RM API objects
 

@@ -92,9 +92,10 @@ static bool rgb8;
 /* The Rust side's answer (nv_rs_core::nvkms::modes::requested_output_bpc), and what it was asked. */
 static int answer, asked;
 static u8 asked_color[16];
+static u32 hdmi_bpc;
 static int nv_rs_nvkms_output_bpc(const u8 *edid, u32 edid_len, bool dp, const u8 color[16])
 {
-    assert(edid[0] == 7 && edid_len == 128 && dp);
+    assert(edid[0] == 7 && edid_len == 128 && dp == (hdmi_bpc == 0));
     asked++;
     memcpy(asked_color, color, sizeof(asked_color));
     return answer;
@@ -105,11 +106,24 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy, u32 t
                                     const struct nv_rs_kms_mode_timings *mode,
                                     const struct nv_rs_kms_dp_sink *sink, bool is_10bpc)
 {
-    assert(dev == &kms && nv_rs_kms_lock == 1 && dpy == 4 && type == NV_RS_KMS_CONN_DP && sor == 2);
+    assert(dev == &kms && nv_rs_kms_lock == 1 && dpy == 4 && sor == 2);
+    assert(type == (hdmi_bpc ? NV_RS_KMS_CONN_HDMI : NV_RS_KMS_CONN_DP));
     assert(sink->state == 4 && mode->pixel_clock_khz == 594000 && mode->hdisplay == 3840 && mode->vtotal == 2250);
     links++;
     link_10bpc = is_10bpc;
     return link_rc;
+}
+static int hdmi_checks;
+static int kms_validate_hdmi_output_locked(struct nv_rs_kms_device *dev, u32 dpy,
+                                            const struct nv_rs_kms_mode_timings *mode,
+                                            bool is_10bpc, bool confirmed_only, struct nv_rs_hdmi_output *out)
+{
+    assert(dev == &kms && nv_rs_kms_lock == 1 && dpy == 4 && mode->pixel_clock_khz == 594000);
+    assert(asked == 1 && asked_color[8] == 10 && asked_color[12] == 1);
+    assert(hdmi_bpc && is_10bpc && !confirmed_only && out);
+    hdmi_checks++;
+    out->bpc = hdmi_bpc;
+    return 0;
 }
 """
 CASES = r"""
@@ -140,7 +154,7 @@ static int validate(u32 abi, u32 dpy, bool format, bool bpc)
     memcpy(buf + layout[abi].mode + 12, timings, sizeof(timings));
     memset(buf + layout[abi].reply, 0xa5, layout[abi].size - layout[abi].reply);
     file.abi = abi;
-    asked = links = 0;
+    asked = links = hdmi_checks = 0;
     rc = nv_rs_modeset_validate_mode(&file, &p);
     assert(!allocated && !kms.refs && !file.lock && !nv_rs_kms_lock);
     if (rc == -EPERM)
@@ -246,6 +260,15 @@ int main(void)
         timings_ok = false;
         assert(validate(abi, 4, true, true) == 0 && !asked);
         timings_ok = true;
+        /* An explicit 10 bpc HDMI request requires the selected wire depth to match. */
+        ci->type = NV_RS_KMS_CONN_HDMI;
+        answer = 10;
+        hdmi_bpc = 8;
+        assert(validate(abi, 4, false, true) == 0 && links == 1 && hdmi_checks == 1);
+        hdmi_bpc = 10;
+        assert(validate(abi, 4, false, true) == 1 && links == 1 && hdmi_checks == 1);
+        hdmi_bpc = 0;
+        ci->type = NV_RS_KMS_CONN_DP;
     }
     return 0;
 }
@@ -273,6 +296,7 @@ class OutputColorTests(unittest.TestCase):
         ))
         parts = (MOCK, extract_c_block(abi, "enum nv_rs_kms_connector_type {"),
                  extract_c_block(abi, "struct nv_rs_kms_connector_info {"),
+                 extract_c_block(abi, "struct nv_rs_hdmi_output {"),
                  extract_c_block(abi, "struct nv_rs_kms_mode_timings {"),
                  extract_c_block(source, "struct nv_rs_nvkms_mode_timing {"),
                  extract_c_block(source, "struct nv_rs_modeset_validate_ctx {"),

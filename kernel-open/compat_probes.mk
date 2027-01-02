@@ -168,6 +168,8 @@ endif
 NV_RS_DRM_EDID_H := $(srctree)/include/drm/drm_edid.h
 ifeq ($(shell grep -q 'drm_edid_connector_add_modes' $(NV_RS_DRM_EDID_H) 2>/dev/null && grep -q 'drm_edid_read_custom' $(NV_RS_DRM_EDID_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_EDID_READ_CUSTOM
+else ifeq ($(shell grep -qs 'drm_load_edid_firmware' $(NV_RS_DRM_EDID_H) && grep -qsw 'drm_load_edid_firmware' $(objtree)/Module.symvers && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_LOAD_EDID_FIRMWARE
 endif
 
 ifeq ($(shell test -f $(srctree)/include/linux/iosys-map.h && echo y),y)

@@ -74,6 +74,19 @@ int main(void) {
     assert(conn.info.sor_index == 3 && conn.info.type == 5);
     count = 0;
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
+
+    /* A DP++ reprobe selects the partner without changing the programmed SOR. */
+    conn.primary_dpy_id = 8;
+    conn.partner_dpy_id = 4;
+    conn.info = (struct nv_rs_kms_connector_info){8, 0, 3, 1};
+    listed[0] = conn.info;
+    listed[1] = (struct nv_rs_kms_connector_info){4, 1, 1, 1};
+    count = 2;
+    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
+    assert(conn.info.dpy_id == 8 && conn.info.sor_index == 3 && conn.info.type == 1);
+    assert(conn.has_pending_route && conn.pending_info.dpy_id == 4);
+    assert(conn.pending_info.sor_index == 1 && conn.pending_info.type == 1);
+    assert(!conn.route_lock.locked);
 }
 '''
 

@@ -26,7 +26,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 
 struct mutex { bool held; };
-static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
+static void check_order(const struct mutex *m);
+static void mutex_lock(struct mutex *m) { check_order(m); assert(!m->held); m->held = true; }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 #define __ffs(x) ((u32)__builtin_ctz(x))
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
@@ -43,6 +44,7 @@ static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 #define NV0073_CMD_SPECIFIC_GET_EDID_V2 0x00730245U
 
 typedef int atomic_t;
+static int atomic_read(const atomic_t *v) { return *v; }
 static int atomic_xchg(atomic_t *v, int n) { int o = *v; *v = n; return o; }
 static void atomic_or(int bits, atomic_t *v) { *v |= bits; }
 static void atomic_inc(atomic_t *v) { (*v)++; }
@@ -64,13 +66,21 @@ static bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
 
 struct nv_rs_kms_mode_timings;
 struct nv_rs_dp_dsc_plan;
+struct nv_rs_kms_dp_sink { u32 bw; bool connected; };
+static struct mutex nv_rs_dp_sink_lock;
 struct nv_rs_kms_device {
     u32 gpu_id, h_client, dp_dpy_mask, hdmi_dpy_mask;
-    bool rm_disp_ready, has_physical_connectors;
+    bool rm_disp_ready, has_physical_connectors, hdmi_drm;
     struct work_struct hotplug_work;
-    atomic_t hotplug_dpy_mask;
+    atomic_t hotplug_dpy_mask, hdmi_changed;
     atomic_t dp_unplug_seq[32];
+    u32 dp_link_down_mask;
+    struct { bool is_gsp_rm; } caps;
+    struct { u32 connected; } hdmi;
     struct mutex conn_probe_lock, dp_aux_lock[32];
+    struct nv_rs_kms_dp_sink dp_sink[32];
+    struct { u8 valid; } dp_caps_log[32];
+    u32 dp_sink_gen[32];
 };
 struct nv0073_specific_get_edid_v2_params { u32 display_id, buffer_size; u8 edid_buffer[2048]; };
 static const u8 nv_rs_virtual_edid[128];
@@ -78,13 +88,19 @@ static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) { (vo
 
 /* The sequence of `dpy` holds that output's lock and no other. */
 static struct nv_rs_kms_device dev;
+/* EDID reads and HDMI commits take dp_aux_lock under conn_probe_lock, never the reverse. */
+static void check_order(const struct mutex *m) {
+    for (u32 bit = 0; m == &dev.conn_probe_lock && bit < 32U; bit++)
+        assert(!dev.dp_aux_lock[bit].held);
+}
+static int kms_dp_sink_index(u32 dpy) { return is_power_of_2(dpy) ? (int)__ffs(dpy) : -1; }
 static u32 sequences, seen_mask;
 static bool gpu_asleep;
-static void in_sequence(u32 dpy) {
+static void in_sequence(u32 dpy, bool probe_locked) {
     assert(!gpu_asleep);
     for (u32 bit = 0; bit < 32U; bit++)
         assert(dev.dp_aux_lock[bit].held == (dpy == (1U << bit)));
-    assert(!dev.conn_probe_lock.held);
+    assert(dev.conn_probe_lock.held == probe_locked);
     sequences++;
     seen_mask |= dpy;
 }
@@ -96,13 +112,13 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 siz
     struct nv0073_specific_get_edid_v2_params *edid = params;
     assert(client && object == NV_KMS_H_DISP_COMMON && cmd == NV0073_CMD_SPECIFIC_GET_EDID_V2);
     assert(size == sizeof(*edid));
-    in_sequence(edid->display_id);
+    in_sequence(edid->display_id, dev.caps.is_gsp_rm);
     edid->buffer_size = 128U;
     return 0U;
 }
 static bool sequence_ok = true;
 static bool kms_dp_teardown_dsc_locked_ex(struct nv_rs_kms_device *d, u32 dpy, bool restore_sleep) {
-    (void)d; assert(restore_sleep); in_sequence(dpy); return sequence_ok;
+    (void)d; assert(restore_sleep); in_sequence(dpy, false); return sequence_ok;
 }
 static bool kms_dp_prepare_modeset_power_locked(struct nv_rs_kms_device *d, u32 dpy) {
     (void)d; (void)dpy;
@@ -116,27 +132,22 @@ static bool kms_train_dp_link_locked(struct nv_rs_kms_device *d, u32 dpy, u32 so
                                      bool prev_dsc, struct nv_rs_dp_dsc_plan *plan) {
     (void)d; (void)mode; (void)plan;
     assert(sor == 1U && head == 2U && proto == 8U && pclk == 5U && bpc10 && !prev_dsc);
-    in_sequence(dpy);
+    in_sequence(dpy, false);
     return sequence_ok;
 }
 static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *d, u32 dpy, bool connected, u32 gen) {
-    (void)d; assert(connected && gen == dpy + 1U); in_sequence(dpy);
+    (void)d; assert(connected && gen == dpy + 1U); in_sequence(dpy, false);
 }
 static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *d, u32 dpy, bool connected, u32 gen);
-static void kms_hdmi_refresh_sink_caps_gsp(struct nv_rs_kms_device *d, u32 dpy, bool connected, u32 gen) {
-    (void)d; assert(connected && gen == dpy + 1U);
-    mutex_lock(&dev.dp_aux_lock[__ffs(dpy)]);
-    in_sequence(dpy);
-    mutex_unlock(&dev.dp_aux_lock[__ffs(dpy)]);
+static u32 hdmi_refresh_mask;
+static void kms_recheck_hdmi_locked(struct nv_rs_kms_device *d, u32 mask) {
+    assert(d->conn_probe_lock.held);
+    hdmi_refresh_mask = mask;
 }
-static u32 kms_hdmi_begin_edid_obs_locked(struct nv_rs_kms_device *d, u32 dpy, u32 req) {
-    (void)d; (void)req;
-    assert(dev.dp_aux_lock[__ffs(dpy)].held);
-    return 0U;
-}
-static void kms_hdmi_note_edid_locked(struct nv_rs_kms_device *d, u32 dpy, const u8 *buf, u32 len, u32 req, u32 gen) {
-    (void)d; (void)buf; (void)len; (void)req; (void)gen;
-    assert(dev.dp_aux_lock[__ffs(dpy)].held);
+static int kms_read_edid(struct nv_rs_kms_device *d, u32 dpy, u8 *buf, u32 len, u32 *out_len);
+static int kms_observe_hdmi_edid_locked(struct nv_rs_kms_device *d, u32 dpy, u8 *buf, u32 len, u32 *out_len, bool refresh) {
+    assert(!refresh && d->conn_probe_lock.held && (d->hdmi.connected & dpy));
+    return kms_read_edid(d, dpy, buf, len, out_len);
 }
 static u32 kms_dp_sink_begin_obs(struct nv_rs_kms_device *d, u32 dpy) { (void)d; return dpy + 1U; }
 
@@ -213,6 +224,49 @@ int main(void) {
     assert(!dev.hotplug_work.pending && sequences == 2U && seen_mask == 0x2800U);
     assert(broadcasts == 3U && drm_events == 3U && event_mask == 0x2800U);
 
+    dev.caps.is_gsp_rm = true;
+    dev.hdmi_changed = 0;
+    sequences = seen_mask = 0U;
+    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x0800U, 0x2000U);
+    assert(dev.hdmi_changed == 0x2800U);
+    assert(dev.dp_unplug_seq[13] == 2 && dev.dp_unplug_seq[11] == 0);
+    run_work();
+    assert(sequences == 1U && seen_mask == 0x0800U);
+    assert(event_mask == 0x0800U && dev.hdmi_changed == 0x2800U);
+    assert(broadcasts == 4U && drm_events == 4U);
+
+    /* A classified HDMI output must skip DP AUX discovery even with no DP mask. */
+    dev.dp_dpy_mask = 0;
+    dev.hdmi_dpy_mask = 1U;
+    sequences = seen_mask = 0U;
+    kms_hotplug_irq_trampoline((unsigned long)&dev, 1U, 0U);
+    assert(hdmi_refresh_mask == 0U);
+    run_work();
+    assert(event_mask == 1U && hdmi_refresh_mask == 1U);
+    assert(sequences == 0U && seen_mask == 0U);
+    dev.hdmi.connected = 1U;
+    assert(kms_get_edid(&dev, 1U, edid, sizeof(edid), &len) == 0 && len == 128U);
+    assert(sequences == 1U && seen_mask == 1U);
+
+    /* A refresh publishes with its AUX lock held, and a newer sample supersedes it. */
+    struct nv_rs_kms_dp_sink slot = { .bw = 30U, .connected = true };
+    mutex_lock(&dev.conn_probe_lock);
+    u32 gen = kms_dp_sink_bump_obs_locked(&dev, 13U);
+    mutex_unlock(&dev.conn_probe_lock);
+    mutex_lock(&dev.dp_aux_lock[13]);
+    kms_dp_sink_store(&dev, 0x2000U, &slot, gen);
+    assert(dev.dp_sink[13].bw == 30U);
+    mutex_unlock(&dev.dp_aux_lock[13]);
+    slot.bw = 20U;
+    mutex_lock(&dev.conn_probe_lock);
+    dev.dp_sink_gen[13] = 0xffffffffU;
+    assert(kms_dp_sink_bump_obs_locked(&dev, 13U) == 1U); /* 0 means no observation */
+    mutex_unlock(&dev.conn_probe_lock);
+    mutex_lock(&dev.dp_aux_lock[13]);
+    kms_dp_sink_store(&dev, 0x2000U, &slot, 0xffffffffU);
+    assert(dev.dp_sink[13].bw == 30U);
+    mutex_unlock(&dev.dp_aux_lock[13]);
+
     for (u32 bit = 0; bit < 32U; bit++)
         assert(!dev.dp_aux_lock[bit].held);
     assert(!nv_rs_drm_cbs_rwsem && !dev.conn_probe_lock.held);
@@ -227,7 +281,11 @@ class DpAuxLockTests(unittest.TestCase):
         funcs = [extract_function(source, signature) for signature in (
             "static struct mutex *kms_dp_aux_mutex(",
             "static int kms_fetch_edid_rm_locked(",
+            "static int kms_read_edid(",
             "static int kms_get_edid(",
+            "static u32 kms_dp_sink_bump_obs_locked(",
+            "static bool kms_dp_sink_store_checked(",
+            "static void kms_dp_sink_store(",
             "static bool kms_dp_teardown_dsc_gsp(",
             "static bool kms_train_dp_link_gsp(",
             "static void kms_dp_refresh_sink_caps_gsp(",

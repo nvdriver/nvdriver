@@ -3532,6 +3532,87 @@ pub unsafe extern "C" fn nv_rs_nvkms_output_bpc(
         .map_or_else(|errno| errno, |bpc| bpc.unwrap_or(0) as i32)
 }
 
+// The adapter holds conn_probe_lock across each mutable borrow and
+// the associated RM submission. The lockless mode check uses a separate
+// four-byte link published with WRITE_ONCE after the RM acknowledgement.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_hdmi_hotplug(
+    sinks: &mut nv_rs_core::nvkms::hdmi::HdmiSinks,
+    changed: u32,
+) {
+    sinks.hotplug(changed);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_hdmi_probe(
+    sinks: &mut nv_rs_core::nvkms::hdmi::HdmiSinks,
+    present: u32,
+    classified: u32,
+    hdmi: u32,
+) {
+    sinks.probe(present, classified, hdmi);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_hdmi_sink(
+    sinks: &mut nv_rs_core::nvkms::hdmi::HdmiSinks,
+    dpy_id: u32,
+    edid: *const u8,
+    edid_len: u32,
+    core_class: u32,
+    generation: u64,
+) -> bool {
+    // SAFETY: the adapter borrows a live DRM property blob for the
+    // duration of this call, or passes NULL to invalidate the sample.
+    let bytes = unsafe { edid_bytes(edid, edid_len) };
+    sinks.edid(dpy_id, bytes, core_class, generation)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_hdmi_retry(
+    sinks: &mut nv_rs_core::nvkms::hdmi::HdmiSinks,
+    mask: u32,
+) {
+    sinks.retry_pending(mask);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_hdmi_hold(
+    sinks: &mut nv_rs_core::nvkms::hdmi::HdmiSinks,
+    mask: u32,
+    acquire: bool,
+    probed: bool,
+) -> i32 {
+    sinks.hold(mask, acquire, probed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_hdmi_finish(
+    sinks: &mut nv_rs_core::nvkms::hdmi::HdmiSinks,
+    dpy_id: u32,
+    accepted: bool,
+) -> nv_rs_core::nvkms::modes::HdmiLink {
+    sinks.finish(dpy_id, accepted)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_hdmi_mode_output_for_core(
+    link: nv_rs_core::nvkms::modes::HdmiLink,
+    pixel_khz: u32,
+    hdisplay: u32,
+    htotal: u32,
+    prefer_10: bool,
+    gsp: bool,
+    core_class: u32,
+) -> nv_rs_core::nvkms::modes::HdmiOutput {
+    link.output(
+        core_class,
+        pixel_khz,
+        prefer_10,
+        gsp.then_some((hdisplay, htotal)),
+    )
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_mode_from_edid(
     edid: *const u8,
@@ -3544,6 +3625,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_mode_from_edid(
     }
     // SAFETY: the C caller passes the buffer and length of the EDID it read.
     let slice = unsafe { edid_bytes(edid, edid_len) };
+    // SAFETY: the checked output points at an exclusive C timing record.
     let out = unsafe { &mut *out_timing };
     nv_rs_core::nvkms::modes::validate_mode_index_for_reply(slice, mode_index, out)
 }
@@ -3575,7 +3657,9 @@ pub unsafe extern "C" fn nv_rs_nvkms_edid_name(
     if edid.is_null() || edid_len < 128 || out_name.is_null() || out_cap == 0 {
         return 0;
     }
-    let slice = unsafe { core::slice::from_raw_parts(edid, (edid_len as usize).min(2048)) };
+    // SAFETY: the caller keeps the EDID buffer alive through name extraction.
+    let slice = unsafe { edid_bytes(edid, edid_len) };
+    // SAFETY: the caller provides out_cap writable bytes disjoint from the EDID.
     let dst = unsafe { core::slice::from_raw_parts_mut(out_name, (out_cap as usize).min(128)) };
     nv_rs_core::nvkms::modes::extract_edid_monitor_name(slice, dst) as u32
 }

@@ -122,6 +122,50 @@ struct nv_rs_kms_connector_info {
 	u32 ddc_partners;     /* GET_CONNECTOR_DATA ddc_partners bitmask (DP++ siblings) */
 };
 
+/* Shared with Rust nvkms::modes. */
+struct nv_rs_hdmi_link {
+	u16 max_tmds_mhz;
+	u8 max_frl_rate;
+	u8 flags;
+};
+#define NV_RS_HDMI_DC30        (1U << 0)
+#define NV_RS_HDMI_SET_PENDING (1U << 1)
+
+struct nv_rs_hdmi_sink {
+	u32 caps;
+	struct nv_rs_hdmi_link link;
+};
+
+struct nv_rs_hdmi_output {
+	u32 bpc;
+	u32 frl_rate;
+	u32 source_10bpc;
+};
+
+/* Zero-initialized storage for nvkms::hdmi::HdmiSinks. Rust owns
+ * transitions and hold counts. The adapter sends the ready records. */
+struct nv_rs_hdmi_sinks {
+	u64 generation[32];
+	u64 route[32];
+	u32 connected, confirmed, retry, deferred, ready;
+	u32 pins[32];
+	struct nv_rs_hdmi_sink sinks[32];
+	u32 revoked;
+};
+
+void nv_rs_nvkms_hdmi_hotplug(struct nv_rs_hdmi_sinks *sinks, u32 changed);
+void nv_rs_nvkms_hdmi_probe(struct nv_rs_hdmi_sinks *sinks, u32 present,
+			    u32 classified, u32 hdmi);
+bool nv_rs_nvkms_hdmi_sink(struct nv_rs_hdmi_sinks *sinks, u32 dpy_id,
+			   const u8 *edid, u32 len, u32 core_class, u64 generation);
+void nv_rs_nvkms_hdmi_retry(struct nv_rs_hdmi_sinks *sinks, u32 mask);
+int nv_rs_nvkms_hdmi_hold(struct nv_rs_hdmi_sinks *sinks, u32 mask, bool acquire, bool probed);
+struct nv_rs_hdmi_link nv_rs_nvkms_hdmi_finish(struct nv_rs_hdmi_sinks *sinks, u32 dpy_id,
+					       bool accepted);
+struct nv_rs_hdmi_output nv_rs_nvkms_hdmi_mode_output_for_core(
+	struct nv_rs_hdmi_link link, u32 pixel_khz, u32 hdisplay, u32 htotal,
+	bool prefer_10, bool gsp, u32 core_class);
+
 struct nv_rs_kms_mode_timings {
 	u32 pixel_clock_khz;
 	u32 hdisplay;
@@ -247,7 +291,8 @@ struct nv_rs_kms_head_commit {
 	u32 sor_index;
 	u8  enable;
 	u8  tearing;
-	u8  pad[2];
+	u8  hdmi_modeset;
+	u8  primary_dma_valid;
 	struct nv_rs_kms_mode_timings mode;
 	struct nv_rs_kms_memory *primary_mem;
 	u64 primary_dma_addr; /* Fallback DMA address for foreign DMA-BUF FBs */
@@ -305,7 +350,7 @@ struct nv_rs_kms_ops {
 				struct nv_rs_kms_connector_info *out_conns,
 				u32 max_conns, u32 *out_count);
 	int (*get_edid)(struct nv_rs_kms_device *dev, u32 dpy_id,
-			u8 *buf, u32 buf_len, u32 *out_len);
+			u8 *buf, u32 buf_len, u32 *out_len, u64 *generation);
 
 	struct nv_rs_kms_memory *(*alloc_memory)(struct nv_rs_kms_device *dev,
 						 u64 size, u8 block_linear,
@@ -337,10 +382,13 @@ struct nv_rs_kms_ops {
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
 	int (*move_cursor)(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y);
+	/* Only discovery and an initial check with modesets permitted
+	 * can use the EDID before RM acknowledges it. A page flip and
+	 * the held pre-swap check use the confirmed link budget. */
 	int (*validate_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
 			     u32 connector_type, u32 sor_index,
 			     const struct nv_rs_kms_mode_timings *mode,
-			     u32 fb_format);
+			     u32 fb_format, bool confirmed_only, struct nv_rs_hdmi_output *hdmi);
 	int (*enable_vblank)(struct nv_rs_kms_device *dev, u32 head);
 	void (*disable_vblank)(struct nv_rs_kms_device *dev, u32 head);
 	int (*get_crc32)(struct nv_rs_kms_device *dev, u32 head,
@@ -376,14 +424,24 @@ struct nv_rs_kms_ops {
 	 * opening it; else -ENODEV. An open_device() error does not tell whether the GPU is there. */
 	int (*query_bound_gpu)(u32 gpu_id, struct nv_rs_kms_gpu_caps *out_caps);
 	/* Gives vidmem a BAR1 address (`bar1_phys`, maybe an arena `bar1_cookie`) before a
-	 * CPU mapping; 0 when it has one. Appended last so earlier member offsets stay put. */
+	 * CPU mapping; 0 when it has one. Added in v10 after query_bound_gpu. */
 	int (*map_bar1)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
+	u64 (*hdmi_route)(struct nv_rs_kms_device *dev, u32 dpy_id);
+	/* Preserve caps through flip completion. Retry a refused SET only
+	 * for a display checked against the EDID with modesets permitted. */
+	int (*hold_hdmi)(struct nv_rs_kms_device *dev, u32 dpy_mask, bool hold,
+			 u32 retry_mask, u32 checked, const u64 *route);
+	bool (*set_hdmi_edid)(struct nv_rs_kms_device *dev, u32 dpy_id,
+			      const u8 *buf, u32 len, u64 generation);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      10U
+/* v9 added backing layout metadata and v10 added map_bar1. v11 changes the EDID and HDMI
+ * callbacks and uses two head commit padding bytes. Check the version
+ * even if the ops and commit sizes match. */
+#define NV_RS_KMS_ABI_VERSION      11U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

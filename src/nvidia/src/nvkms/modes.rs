@@ -1219,6 +1219,132 @@ pub fn requested_output_bpc(edid: &[u8], dp: bool, color: &[u8; 16]) -> Result<O
     }
 }
 
+/// Four bytes, so a mode check can read one coherent connector snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct HdmiLink {
+    pub max_tmds_mhz: u16,
+    pub max_frl_rate: u8,
+    pub flags: u8,
+}
+
+impl HdmiLink {
+    // Shared with nv_rs_hdmi_link. Keep the retry indication and the
+    // programming limit in the same four-byte snapshot.
+    pub(super) const DC30: u8 = 1 << 0;
+    pub(super) const SET_PENDING: u8 = 1 << 1;
+}
+
+/// The NV0073 capability word is a report of what the sink advertises.
+/// The usable link also accounts for the source and SCDC availability.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct HdmiSink {
+    pub caps: u32,
+    pub link: HdmiLink,
+}
+
+/// RGB wire depth and training rate. A zero depth rejects the mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct HdmiOutput {
+    pub bpc: u32,
+    pub frl_rate: u32,
+    /// A deep surface can require different dithering at the same wire depth.
+    pub source_10bpc: u32,
+}
+
+#[derive(Default, Clone, Copy)]
+struct HdmiBlocks<'a> {
+    llc: Option<&'a [u8]>,
+    forum: Option<&'a [u8]>,
+}
+
+// HF-VSDB takes precedence over HF-SCDB in the same CTA collection.
+// 580.178.04 _nv003309kms and _nv003306kms feed the same SCDS decoder.
+fn hdmi_blocks(blk: &[u8; 128]) -> Option<HdmiBlocks<'_>> {
+    let mut blocks = HdmiBlocks::default();
+    let mut scdb = None;
+    let mut vendors = 0;
+    for block in cta_data_blocks(blk) {
+        let payload = block.data;
+        if payload.len() != block.len {
+            return None;
+        }
+        match (block.tag, payload) {
+            (3, _) if vendors < 4 => {
+                let (oui, data) = payload.split_first_chunk::<3>()?;
+                vendors += 1;
+                match *oui {
+                    [0xd8, 0x5d, 0xc4] => blocks.forum = Some(data),
+                    [0x03, 0x0c, 0x00] => blocks.llc = Some(data),
+                    _ => {}
+                }
+            }
+            (7, [0x79, _, _, data @ ..]) => scdb = Some(data),
+            _ => {}
+        }
+    }
+    blocks.forum = blocks.forum.or(scdb);
+    Some(blocks)
+}
+
+/// 580.178.04 _nv003338kms and _nv003229kms (nvSendHdmiCapsToRm).
+/// The C6 and newer HALs support HDMI FRL and 10 bpc RGB.
+pub fn hdmi_sink(edid: &[u8], core_class: u32) -> HdmiSink {
+    let Some(timings) = EdidTimings::from_edid(edid) else {
+        return HdmiSink::default();
+    };
+    // _nv000681kms decodes Forum data into the shared EDID record
+    // on every CTA extension. A later video-only extension cannot
+    // erase it. The separate DC_30bit query (_nv000504kms) searches
+    // the two retained CTA records, the first and the most recent.
+    let mut llc = [None; 2];
+    let mut slot = 0;
+    let mut forum = None;
+    for blk in timings.extensions {
+        if blk[0] == 2 && edid_block_intact(blk) {
+            let blocks = hdmi_blocks(blk).unwrap_or_default();
+            llc[slot] = blocks.llc;
+            slot = 1;
+            if let Some(data @ [1, _, _, _, ..]) = blocks.forum {
+                forum = Some(data);
+            }
+        }
+    }
+    let mut sink = HdmiSink::default();
+    let evo_c6 = core_class >= 0xc67d;
+    if let Some(llc) = llc[0].or(llc[1]) {
+        // _nv002745kms uses DC_30bit from the HDMI Licensing VSDB.
+        if evo_c6 && llc.get(2).is_some_and(|b| b & 0x10 != 0) {
+            sink.link.flags |= HdmiLink::DC30;
+        }
+        if let Some(&rate) = llc.get(3) {
+            sink.link.max_tmds_mhz = u16::from(rate.min(68)) * 5;
+        }
+    }
+    let Some([_, rate, flags, frl, rest @ ..]) = forum else {
+        return sink;
+    };
+    let scdc = flags & 0x80 != 0;
+    sink.caps = u32::from(*rate != 0) | (u32::from(flags & 8 != 0) << 1) | (u32::from(scdc) << 2);
+    if scdc {
+        sink.link.max_tmds_mhz = sink.link.max_tmds_mhz.max(u16::from(*rate) * 5);
+    }
+    if evo_c6 {
+        let max_frl = frl >> 4;
+        sink.caps |= u32::from(max_frl & 7) << 3;
+        if scdc && max_frl <= 6 {
+            sink.link.max_frl_rate = max_frl;
+        }
+        // The stock control sets both bits from DSC_1p2 (SCDS byte 8).
+        if rest.get(3).is_some_and(|b| b & 0x80 != 0) {
+            sink.caps |= 0xc0;
+        }
+    }
+    sink
+}
+
 // CTA-861-G 8-bit VIC normalization (`NVT_GET_CTA_8BIT_VIC`, `nvtiming.h:562`):
 // values <= 192 mask off the native flag bit 7; 193..=255 keep all 8 bits.
 fn cta_8bit_vic(svd: u8) -> u8 {
@@ -4912,6 +5038,187 @@ mod tests {
         update_block_checksum(&mut ext);
         edid.extend_from_slice(&ext);
         edid
+    }
+
+    #[test]
+    fn hdmi_forum_sink_caps_cover_tmds_and_frl_sources() {
+        let base = established_edid([0; 3]);
+        // HDMI Forum VSDB and the equivalent extended HDMI Forum SCDB.
+        for hdr in [[0x67, 0xd8, 0x5d, 0xc4], [0xe7, 0x79, 0, 0]] {
+            let edid = with_cta_data(base.to_vec(), &[hdr, [1, 120, 0x80, 0]].concat());
+            let sink = hdmi_sink(&edid, 0xc67d);
+            assert_eq!(sink.caps, 5);
+            assert_eq!(sink.link.max_tmds_mhz, 600);
+        }
+        let forum = [
+            0x6c, 0xd8, 0x5d, 0xc4, 1, 120, 0x88, 0x60, 0, 0, 0, 0x80, 0x64,
+        ];
+        let edid = with_cta_data(base.to_vec(), &forum);
+        // 580 _nv003229kms uses the DSC 1.2 boolean for both bits, not
+        // the adjacent DSC_Max_FRL_Rate nibble (6 in this example).
+        assert_eq!(hdmi_sink(&edid, 0xc67d).caps, 0xf7);
+        assert_eq!(hdmi_sink(&edid, 0xc57d).caps, 7);
+        let mut no_scdc = forum;
+        no_scdc[6] = 8;
+        let edid = with_cta_data(base.to_vec(), &no_scdc);
+        let sink = hdmi_sink(&edid, 0xc57d);
+        assert_eq!(sink.caps, 3);
+        assert_eq!(sink.link.max_tmds_mhz, 0);
+    }
+
+    #[test]
+    fn hdmi_sink_keeps_blocks_from_intermediate_cta_extensions() {
+        let video = [0x41, 97];
+        let llc = [0x66, 3, 0x0c, 0, 0x10, 0, 0x10];
+        for hdr in [[0x67, 0xd8, 0x5d, 0xc4], [0xe7, 0x79, 0, 0]] {
+            let forum = [hdr, [1, 120, 0x80, 0]].concat();
+            let base = with_cta_data(established_edid([0; 3]).to_vec(), &llc);
+            let middle = with_cta_data(base, &forum);
+            let mut edid = with_cta_data(middle, &video);
+            let sink = hdmi_sink(&edid, 0xc67d);
+            assert_eq!(sink.caps, 5);
+            assert_eq!(sink.link.max_tmds_mhz, 600);
+            assert_eq!(sink.link.flags, HdmiLink::DC30);
+            assert_eq!(
+                sink.link
+                    .output(0xc67d, 594_000, false, Some((3840, 4400)))
+                    .bpc,
+                8
+            );
+
+            let later = with_cta_data(edid.clone(), &[0x67, 0xd8, 0x5d, 0xc4, 1, 90, 0x80, 0]);
+            assert_eq!(hdmi_sink(&later, 0xc67d).link.max_tmds_mhz, 450);
+            edid[3 * 128 - 1] ^= 1;
+            assert_eq!(hdmi_sink(&edid, 0xc67d).caps, 0);
+
+            // The real R580 depth query does not use a middle LLC block.
+            let first = with_cta_data(established_edid([0; 3]).to_vec(), &video);
+            let mid = with_cta_data(with_cta_data(first, &llc), &forum);
+            let sink = hdmi_sink(&with_cta_data(mid, &video), 0xc67d);
+            assert_eq!(sink.caps, 5);
+            assert_eq!(sink.link.flags, 0);
+        }
+    }
+
+    #[test]
+    fn hdmi_forum_caps_require_a_complete_declared_block() {
+        let base = established_edid([0; 3]);
+        let forum = [0x67, 0xd8, 0x5d, 0xc4, 1, 90, 0x80, 0];
+        let scdb = [0xe7, 0x79, 0, 0, 1, 120, 0x88, 0];
+        for pair in [[forum, scdb], [scdb, forum]] {
+            let edid = with_cta_data(base.to_vec(), &pair.concat());
+            let sink = hdmi_sink(&edid, 0xc77d);
+            assert_eq!(sink.caps, 5);
+            assert_eq!(sink.link.max_tmds_mhz, 450);
+        }
+        for len in 0..forum.len() {
+            let edid = with_cta_data(base.to_vec(), &forum[..len]);
+            assert_eq!(hdmi_sink(&edid, 0xc67d), HdmiSink::default());
+        }
+        for (index, value) in [
+            (0, 1),
+            (126, 0),
+            (128, 0x70),
+            (129, 2),
+            (130, 11),
+            (132, 0x66),
+            (133, 3),
+            (136, 2),
+        ] {
+            let mut edid = with_cta_data(base.to_vec(), &forum);
+            edid[index] = value;
+            update_block_checksum(&mut edid.as_chunks_mut::<128>().0[index / 128]);
+            assert_eq!(
+                hdmi_sink(&edid, 0xc67d),
+                HdmiSink::default(),
+                "byte {index}"
+            );
+        }
+        let mut edid = with_cta_data(base.to_vec(), &forum);
+        edid[255] ^= 1;
+        assert_eq!(hdmi_sink(&edid, 0xc67d), HdmiSink::default());
+        assert_eq!(hdmi_sink(&edid[..255], 0xc67d), HdmiSink::default());
+        assert_eq!(hdmi_sink(&[], 0xc67d), HdmiSink::default());
+    }
+
+    #[test]
+    fn hdmi_output_fits_rgb_depth_to_the_link_instead_of_the_surface() {
+        let base = established_edid([0; 3]);
+        let mut data = [
+            0x66, 3, 0x0c, 0, 0x10, 0, 0x10, // HDMI LLC, DC_30bit
+            0x67, 0xd8, 0x5d, 0xc4, 1, 120, 0x80, 0, // 600 MHz, no FRL
+        ];
+        let parse = |blocks: &[u8]| hdmi_sink(&with_cta_data(base.to_vec(), blocks), 0xc67d).link;
+        let link = parse(&data);
+        let line = Some((3840, 4400));
+        assert_eq!(link.output(0xc67d, 324_000, true, line).bpc, 10);
+        // GA104, XB30, 2560x1440@120 from #737, plus 3840x2160@60.
+        for clock in [324_001, 480_000, 480_001, 497_750, 594_000, 600_000] {
+            assert_eq!(
+                link.output(0xc67d, clock, true, line),
+                HdmiOutput {
+                    bpc: 8,
+                    frl_rate: 0,
+                    source_10bpc: 1
+                }
+            );
+        }
+        assert_eq!(link.output(0xc67d, 600_001, false, line).bpc, 0);
+        data[14] = 0x30;
+        let link = parse(&data);
+        // The extra 10 bpc limit applies only to TMDS.
+        let out = link.output(0xc67d, 400_000, true, line);
+        assert_eq!(out.bpc, 10);
+        assert_ne!(out.frl_rate, 0);
+        assert_eq!(
+            link.output(0xc67d, 497_750, true, line),
+            HdmiOutput {
+                bpc: 10,
+                frl_rate: 2,
+                source_10bpc: 1
+            }
+        );
+        assert_eq!(link.output(0xc67d, 497_750, false, line).frl_rate, 0);
+        data[12] = 68;
+        let limited = parse(&data);
+        assert_eq!(limited.output(0xc67d, 340_000, false, line).frl_rate, 0);
+        assert_eq!(limited.output(0xc67d, 340_001, false, line).frl_rate, 1);
+        assert_eq!(limited.output(0xc67d, 500_000, false, line).bpc, 8);
+        assert_eq!(limited.output(0xc67d, 500_000, true, line).bpc, 10);
+        data[12] = 120;
+        assert_eq!(
+            link.output(0xc67d, 800_000, true, line),
+            HdmiOutput {
+                bpc: 8,
+                frl_rate: 3,
+                source_10bpc: 1
+            }
+        );
+        assert_eq!(link.output(0xc67d, 1_188_000, false, line).bpc, 0);
+        data[14] = 0x60;
+        assert_eq!(
+            parse(&data).output(0xc67d, 1_188_000, true, line).frl_rate,
+            5
+        );
+        let link = parse(&data);
+        // Keep the four-lane clock bands on the non-GSP path.
+        let line = None;
+        assert_eq!(link.output(0xc67d, 1_422_222, true, line).bpc, 10);
+        assert_eq!(link.output(0xc67d, 1_422_223, true, line).bpc, 8);
+        assert_eq!(link.output(0xc67d, 1_777_777, false, line).frl_rate, 6);
+        for clock in [1_777_778, 2_373_620, u32::MAX] {
+            assert_eq!(
+                link.output(0xc67d, clock, true, line),
+                HdmiOutput::default()
+            );
+        }
+        data[6] = 0;
+        assert_eq!(parse(&data).output(0xc67d, 297_000, true, line).bpc, 8);
+        data[13] = 0;
+        let no_scdc = parse(&data);
+        assert_eq!(no_scdc.output(0xc67d, 340_000, true, line).bpc, 8);
+        assert_eq!(no_scdc.output(0xc67d, 340_001, true, line).bpc, 0);
+        assert_eq!(no_scdc.output(0xc67d, 1_188_000, false, line).bpc, 0);
     }
 
     #[test]

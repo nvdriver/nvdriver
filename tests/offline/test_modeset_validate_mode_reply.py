@@ -175,6 +175,21 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy, u32 t
     return 0;
 }
 
+static u32 mock_hdmi_bpc;
+static unsigned int hdmi_checks;
+static int kms_validate_hdmi_output_locked(struct nv_rs_kms_device *dev, u32 dpy,
+                                            const struct nv_rs_kms_mode_timings *mode,
+                                            bool is_10bpc, bool confirmed_only,
+                                            struct nv_rs_hdmi_output *out)
+{
+    assert(dev == &mock_kms && nv_rs_kms_lock == 1 && dpy == 4U);
+    assert(mode->pixel_clock_khz == 543500U && is_10bpc && !confirmed_only);
+    assert(mock_hdmi_bpc && out);
+    hdmi_checks++;
+    out->bpc = mock_hdmi_bpc;
+    return 0;
+}
+
 static u8 mock_edid[256];
 static u32 mock_edid_len;
 static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id,
@@ -1016,6 +1031,28 @@ int main(void)
             wr64(vbuf615 + 0x130U - 8U, (u64)(uintptr_t)info615);
             check_cmd8_rejected(&file, &vp615, vbuf615 + 0x130U);
             assert(strstr(info615, "Requested output color is unsupported") != NULL);
+
+            /* A 10 bpc wire request cannot silently take the 8 bpc
+             * framebuffer fallback. Both the reply and info string matter. */
+            file.dev.conns[1].type = NV_RS_KMS_CONN_HDMI;
+            vbuf615[0xbcU + 0U] = 0U;
+            vbuf615[0xbcU + 4U] = 0U;
+            vbuf615[0xbcU + 8U] = 10U;
+            vbuf615[0xbcU + 12U] = 1U;
+            mock_hdmi_bpc = 8U;
+            copy_to_calls = 0;
+            memset(info615, 0, sizeof(info615));
+            check_cmd8_rejected(&file, &vp615, vbuf615 + 0x130U);
+            assert(hdmi_checks == 1U && copy_to_calls == 2U);
+            assert(strstr(info615, "Requested output color is unsupported") != NULL);
+
+            mock_hdmi_bpc = 10U;
+            copy_to_calls = 0;
+            assert(nv_rs_modeset_validate_mode(&file, &vp615) == 0);
+            assert(hdmi_checks == 2U && copy_to_calls == 2U);
+            assert(vbuf615[0x130U] == 1U && !strstr(info615, "Mode is rejected"));
+            assert(strstr(info615, "3440 x 1440 @ 100 Hz\n") != NULL);
+            file.dev.conns[1].type = NV_RS_KMS_CONN_DP;
             file.abi = NV_RS_KMS_CLIENT_580;
         }
 
@@ -1068,6 +1105,7 @@ class ValidateModeReplyTests(unittest.TestCase):
             extract_c_block(abi, "enum nv_rs_kms_connector_type {"),
             extract_c_block(abi, "struct nv_rs_kms_connector_info {"),
             extract_c_block(abi, "struct nv_rs_kms_mode_timings {"),
+            extract_c_block(abi, "struct nv_rs_hdmi_output {"),
             extract_c_block(source, "struct nv_rs_nvkms_mode_timing {"),
             extract_c_block(source, "struct nv_rs_modeset_validate_ctx {"),
             defines,

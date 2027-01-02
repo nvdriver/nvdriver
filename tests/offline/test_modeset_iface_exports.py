@@ -9,6 +9,7 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 KERNEL_NVIDIA = REPO_ROOT / "kernel-open/nvidia"
 MODESET_EXPORTS_C = KERNEL_NVIDIA / "modeset_iface_exports.c"
+KMS_ABI_H = REPO_ROOT / "kernel-open/nvidia-modeset/nv_rs_kms_abi.h"
 MODESET_FFI_RS = REPO_ROOT / "src/nvidia/kernel/modeset_ffi.rs"
 NVIDIA_MAKEFILE = REPO_ROOT / "src/nvidia/Makefile"
 
@@ -26,14 +27,19 @@ def _extract_makefile_keep_symbols(mk_src: str) -> set[str]:
     return kept
 
 
+def _strip_c_comments(src: str) -> str:
+    return re.sub(r"/\*.*?\*/|//[^\n]*", "", src, flags=re.S)
+
+
 def _strip_c_comments_and_extern_decls(src: str) -> str:
-    no_comments = re.sub(r"/\*.*?\*/|//[^\n]*", "", src, flags=re.S)
+    no_comments = _strip_c_comments(src)
     return re.sub(r"\bextern\b[^;{]*;", "", no_comments, flags=re.S)
 
 
 class ModesetIfaceExportsParityTests(unittest.TestCase):
     def test_modeset_exports_match_rust_ffi_and_makefile(self) -> None:
-        c_src = MODESET_EXPORTS_C.read_text(encoding="utf-8")
+        c_src = _strip_c_comments(MODESET_EXPORTS_C.read_text(encoding="utf-8"))
+        abi_src = _strip_c_comments(KMS_ABI_H.read_text(encoding="utf-8"))
         rust_src = MODESET_FFI_RS.read_text(encoding="utf-8")
         mk_src = NVIDIA_MAKEFILE.read_text(encoding="utf-8")
 
@@ -48,20 +54,29 @@ class ModesetIfaceExportsParityTests(unittest.TestCase):
         mk_u = _extract_makefile_keep_symbols(mk_src)
 
         self.assertGreaterEqual(len(c_externs), 150)
+        # Shared NVKMS prototypes omit extern. Other ABI functions can be implemented in C.
+        self.assertRegex(c_src, r'(?m)^#\s*include\s*"\.\./nvidia-modeset/nv_rs_kms_abi\.h"')
+        shared = set(re.findall(r"^\w+(?:[ \t]+\w+)*[ \t]+(nv_rs_nvkms_\w+)\s*\([^;{}]*\)\s*;", abi_src, re.M))
+        declared = c_externs | shared
         self.assertEqual(
-            c_externs - c_exports,
+            (c_exports & rust_fns) - declared,
             set(),
-            "C extern declarations in modeset_iface_exports.c missing EXPORT_SYMBOL",
+            "Exported Rust FFI functions missing a C declaration",
         )
         self.assertEqual(
-            c_externs - rust_fns,
+            declared - c_exports,
             set(),
-            "C extern declarations in modeset_iface_exports.c missing from modeset_ffi.rs",
+            "C declarations for Rust FFI functions missing EXPORT_SYMBOL",
         )
         self.assertEqual(
-            c_externs - mk_u,
+            declared - rust_fns,
             set(),
-            "C extern declarations in modeset_iface_exports.c missing from src/nvidia/Makefile -u list",
+            "C declarations for Rust FFI functions missing from modeset_ffi.rs",
+        )
+        self.assertEqual(
+            declared - mk_u,
+            set(),
+            "C declarations for Rust FFI functions missing from src/nvidia/Makefile -u list",
         )
         self.assertEqual(
             rust_fns - mk_u,
@@ -77,7 +92,7 @@ class ModesetIfaceExportsParityTests(unittest.TestCase):
             if path != MODESET_EXPORTS_C
         )
         orphaned = sorted(
-            sym for sym in (rust_fns - c_externs) if not re.search(rf"\b{re.escape(sym)}\b", other_c_src)
+            sym for sym in (rust_fns - c_exports) if not re.search(rf"\b{re.escape(sym)}\b", other_c_src)
         )
         self.assertEqual(
             orphaned,
