@@ -182,3 +182,7 @@ pub fn vdt50_round_up(
     read?;
     level
 }
+
+#[cfg(test)]
+#[path = "vbios_vdt50_tests.rs"]
+mod tests;
