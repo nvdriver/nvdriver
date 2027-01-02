@@ -6288,8 +6288,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   holds that much, and for one from 1,426 to 1,536 when the last block reaches past byte 1,536. Above 32,768 both
   answer 0x56. A list with pages in a flat `ROM` directory is used first; stock reads none.
   Every other GPU without GSP-RM answers `0x20801322` as GV100 does, except that a virtual GPU without a list answers
-  OK with 0 pages. For a Maxwell board an activation does not read the list from this file system (SD-128 names the
-  boards where it does), so it answers 0x56, also where stock finds a list.
+  OK with 0 pages. SD-128 names the boards whose activation reads the list from this file system.
 - **Why:** the scan needs no VBIOS walk and no register write, and the existing P100 answers stay as they are. The
   retired pages are read when the page allocator needs them, into a buffer larger than any known list (1,292 bytes).
   The rules for two copies and for overlapping blocks were written with the scan, not taken from stock. No flash image
@@ -6398,9 +6397,10 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 ### SD-128: a GeForce with a list of retired pages would keep them out of use
 - **Stock:** `_nv043894rm` asks for the list when it builds the heap only on a Tesla and on some Quadro boards
   (`_nv030208rm`, GPU slot `0x3b8`). The query `0x20801322` has no such test, and no test of the chip (`_nv037253rm`).
-- **nvdriver:** the page allocator gets the list of every Pascal board and of GV100. It keeps back what the query reports.
-- **Why:** a page that the board marks as bad is not good on a GeForce. No GeForce image seen has a list, so today
-  nothing changes there.
+- **nvdriver:** the page allocator gets the list of every Pascal board, of GV100 and of a Maxwell board with an InfoROM. It
+  keeps back what the query reports.
+- **Why:** a page that the board marks as bad is not good on a GeForce. No GeForce image seen has a list, and no
+  Maxwell image (472 images, 89 with an InfoROM), so today nothing changes there.
 - **Stock's likely reason:** guess: page retirement is a feature of the products with ECC memory.
 - **Suspect it when:** a GeForce, or a Quadro that stock leaves out, has a little less free memory than with stock and
   `0x20801322` lists pages.

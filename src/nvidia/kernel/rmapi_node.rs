@@ -13293,6 +13293,14 @@ fn maxwell_ri_inforom_activation_uses_the_vbios_walk_and_located_area() {
             block[24..39].copy_from_slice(b"2010.0500.00.03");
             let sum = block.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte));
             block[8] = 0u8.wrapping_sub(sum);
+            // The directory: one file, and no `PBL`.
+            let block = &mut rom[AREA + 0x100..AREA + 0x180];
+            block.fill(0);
+            block[..8].copy_from_slice(&[0x02, b'R', b'O', b'M', 0, 0, 64, 1]);
+            block[16..25].copy_from_slice(&[b'R', b'O', b'M', 1, 1, 64, 0, 0, 0]);
+            block[30..35].copy_from_slice(&[b'I', b'M', b'G', 64, 0]);
+            let sum = block.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte));
+            block[8] = 0u8.wrapping_sub(sum);
         }
         rom
     };
@@ -13368,8 +13376,8 @@ fn maxwell_ri_inforom_activation_uses_the_vbios_walk_and_located_area() {
             let node = &mut *test_node.node;
             let applied = apply_live_inforom_retired_pages(node, gpu_id, Some(false), pci, flash_list);
             assert_eq!(applied, Ok(()));
-            // Only a board without an InfoROM is known to have no retired pages (`gm107_pmu`).
-            assert_eq!(node.gpus.pbl_carve_verified(gpu_id), absent);
+            // No InfoROM, or one without a `PBL` object: the board has no retired pages (`gm107_pmu`).
+            assert_eq!(node.gpus.pbl_carve_verified(gpu_id), absent || published);
             drop(guard);
             (gpu_id, absent, published, area, status.0, version)
         };
