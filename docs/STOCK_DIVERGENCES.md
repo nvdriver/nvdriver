@@ -3427,7 +3427,9 @@ Existing entries keep their original numbers.
 - **Why:** the connected-sink retry gap is now closed to match stock's `faultyRetries = 3` for slow-settling eDP/LG
   panels (not yet re-verified on physical hardware); disconnected displays intentionally skip the 16-retry `REV` probe
   to avoid unnecessary AUX timeouts on empty ports.
-- **Stock's likely reason:** `notifyHPD(false)` probes `REV` to support EDID-locked fake devices whose AUX is alive.
+- **Stock's likely reason:** `dp_configcaps.cpp:1018-1028` states that `notifyHPD(false)` checks whether DPCD is still
+  alive and otherwise populates fake DPCD for EDID-locked fake devices (no real DPCD); for `notifyHPD(true)`,
+  `:1038-1044` cites slow-settling eDP and LG panels needing up to 3 retries.
 - **Suspect it when:** a disconnected port with a live AUX responder is marked fake without checking `NV_DPCD_REV`, or
   a mode that needs DSC is rejected with `live` caps because an optional DSC/FEC read failed.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_locked`,
