@@ -5341,6 +5341,33 @@ pub(crate) fn is_gp100_recorded_board(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8
 }
 
+/// Dispatches GP100 P-state and virtual P-state table controls (`0x2080a0a4/a6/a7/a8`), passing
+/// VBIOS clocks by reference for non-recorded GP100 boards (#5430) outside `Bound::control`'s
+/// stack frame.
+#[inline(never)]
+fn dispatch_gp100_perf_table(method_id: u32, gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    let clocks = if is_gp100_recorded_board(gpu) {
+        None
+    } else {
+        gpu.vbios_clocks.as_ref()
+    };
+    match method_id {
+        CMD_PERF_VPSTATES_GET_INFO => {
+            crate::rmapi::nvml_ctrl::perf_vpstates_info_gp100_with_clocks(clocks, params)
+        }
+        CMD_PERF_VPSTATES_GET_CONTROL => {
+            crate::rmapi::nvml_ctrl::perf_vpstates_control_gp100_with_clocks(clocks, params)
+        }
+        CMD_PERF_PSTATES_GET_INFO => {
+            crate::rmapi::nvml_ctrl::perf_pstates_info_gp100_with_clocks(clocks, params)
+        }
+        CMD_PERF_PSTATES_GET_STATUS => {
+            crate::rmapi::nvml_ctrl::perf_pstates_status_gp100_with_clocks(clocks, params)
+        }
+        _ => status::NOT_SUPPORTED,
+    }
+}
+
 /// `0x2080a097` on GP100 and GP102: the two words stock puts after a domain's percentage on a
 /// Tesla P100 (580.178.04, recorded under a compute load, the same on two boards) and on a GeForce
 /// GTX 1080 Ti (580.196.07, idle). No public header names them.
@@ -7843,6 +7870,13 @@ pub fn ce_all_caps_for_arch(
 
 /// [`ce_all_caps_for_arch`] for the copy-engine state of this GPU.
 fn ce_all_caps_loaded(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    // Kepler capability words are not established yet; refuse here instead of falling
+    // through to GV100's default reply (which reports CE3 present). The shared
+    // `ce_all_caps_for_arch` helper is left intact for callers such as UVM
+    // (stock divergence SD-5555).
+    if gpu.arch()[0] == 0x0e0 {
+        return status::NOT_SUPPORTED;
+    }
     let mapping = match gpu.ce {
         CeState::Loaded(mapping) => Some(mapping),
         CeState::Unknown => CeMapping::default_for_arch(gpu.arch()),
@@ -7852,6 +7886,23 @@ fn ce_all_caps_loaded(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     match mapping {
         Some(mapping) => ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params),
         None => status::NOT_SUPPORTED,
+    }
+}
+
+#[cfg(test)]
+mod kepler_ce_caps_tests {
+    use super::*;
+
+    #[test]
+    fn kepler_ce_all_caps_loaded_returns_not_supported() {
+        let mut gpu = GpuFacts::new(0x0e40_00a1, 0x11b4_10de, 0x1096_10de, 0xa1);
+        let mut params = [0xa5u8; 136];
+        assert_eq!(ce_all_caps_loaded(&gpu, &mut params), status::NOT_SUPPORTED);
+        assert!(params.iter().all(|&b| b == 0xa5));
+
+        gpu.ce = CeState::Loaded(CeMapping::default_for_arch(gpu.arch()).unwrap());
+        assert_eq!(ce_all_caps_loaded(&gpu, &mut params), status::NOT_SUPPORTED);
+        assert!(params.iter().all(|&b| b == 0xa5));
     }
 }
 
@@ -20707,17 +20758,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
-            CMD_PERF_VPSTATES_GET_INFO if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::perf_vpstates_info_gp100(params)
-            }
-            CMD_PERF_VPSTATES_GET_CONTROL if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::perf_vpstates_control_gp100(params)
-            }
-            CMD_PERF_PSTATES_GET_INFO if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::perf_pstates_info_gp100(params)
-            }
-            CMD_PERF_PSTATES_GET_STATUS if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::perf_pstates_status_gp100(params)
+            CMD_PERF_VPSTATES_GET_INFO
+            | CMD_PERF_VPSTATES_GET_CONTROL
+            | CMD_PERF_PSTATES_GET_INFO
+            | CMD_PERF_PSTATES_GET_STATUS
+                if gpu.is_gp100() =>
+            {
+                dispatch_gp100_perf_table(method.id, gpu, params)
             }
             CMD_PERF_VPSTATES_GET_INFO | CMD_PERF_VPSTATES_GET_CONTROL => {
                 let info = method.id == CMD_PERF_VPSTATES_GET_INFO;
@@ -21437,26 +21484,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     gpu.vp_mclk_khz()
                 };
-                // GP100: the selector branch keeps 0x800 (base) apart from 0x400/0x10000 even
-                // though both show index 2 (`virtual_pstate_index`). A selector-0 query follows
-                // the GPCCLK row (index 2 is base, index 1 or 3 boost), so the GPC2CLK value
-                // and the GPCCLK rating name the same row.
-                let gpc2_khz = if is_gp100_recorded_board(gpu) {
-                    match vp {
-                        0x0000_0400 | 0x0001_0000 => {
-                            crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ
-                        }
-                        0x0000_0000 => match idx {
-                            1 | 3 => crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ,
-                            _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
-                        },
-                        _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
-                    }
-                } else {
-                    match idx {
+                // GP100 (recorded board 10de:15f8): the selector branch keeps 0x800 (base) apart
+                // from 0x400/0x10000 even though both show index 2 (`virtual_pstate_index`). A
+                // selector-0 query follows the GPCCLK row (index 2 is base, index 1 or 3 boost).
+                // Other GP100 boards (e.g. SXM2 10de:15f9, #5430) take the `uses_2x_clock_domains`
+                // arm below (`gpc_khz * 2`) so GPC2CLK agrees with the VBIOS GPCCLK rating.
+                let recorded_gpc2_khz = match vp {
+                    0x0000_0400 | 0x0001_0000 => crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ,
+                    0x0000_0000 => match idx {
                         1 | 3 => crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ,
                         _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
-                    }
+                    },
+                    _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
                 };
                 for i in 0..count {
                     let base = 20 + i * 16;
@@ -21469,7 +21508,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         crate::gpu::gp100_clock_domains::GPC2CLK
                             if is_gp100_recorded_board(gpu) =>
                         {
-                            gpc2_khz
+                            recorded_gpc2_khz
                         }
                         GP100_GPC2CLK if uses_2x_clock_domains(gpu) => gpc_khz.saturating_mul(2),
                         0x0000_0001 => gpc_khz,  // GPCCLK

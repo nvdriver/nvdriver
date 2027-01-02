@@ -3294,27 +3294,41 @@ impl Ga10xGpu {
         self.mem.flush_pt_writes()
     }
 
-    /// The cache operations of a GPU-cacheable system-memory free on Turing, Ampere and Ada
-    /// (`memdescFlushGpuCaches` -> `kmemsysCacheOp_GM200`): sysmembar, L2 writeback, L2 sysmem invalidate.
-    /// Hopper and later use `kmemsysCacheOp_GH100`, not done here: `NOT_SUPPORTED`. A timeout is logged; the free goes
-    /// on, as in stock.
+    /// The cache operations of a GPU-cacheable system-memory free or unmap (`memdescFlushGpuCaches`):
+    /// sysmembar (`self.fb_flush`), L2 writeback, and L2 sysmem invalidate.
+    /// - Turing, Ampere, Ada (`kmemsysCacheOp_GM200`): `pre_hopper_evict_sysmem`.
+    /// - Hopper, Blackwell 1/2, Rubin (`kmemsysCacheOp_GH100`): `hopper_evict_sysmem`
+    ///   (`NV_XAL_EP_ZB_UFLUSH_L2_FLUSH_DIRTY` `0x10_f810`, then
+    ///   `NV_VIRTUAL_FUNCTION_PRIV_FUNC_L2_SYSMEM_INVALIDATE` `0xb8_0f10`).
+    /// A timeout is logged; the free goes on, as in stock.
     pub fn evict_sysmem_from_l2(&mut self) -> Result<(), nv_rs_abi::NvStatus> {
-        use nv_rs_core::rmapi::status;
         use nv_rs_core::gpu::chip_arch::ArchFamily;
-        if !matches!(
-            self.boot_id().arch_family(),
-            Some(ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada)
-        ) {
-            return Err(status::NOT_SUPPORTED);
-        }
+        use nv_rs_core::rmapi::status;
+        let pre_hopper = match self.boot_id().arch_family() {
+            Some(ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada) => true,
+            Some(
+                ArchFamily::Hopper
+                | ArchFamily::Blackwell1
+                | ArchFamily::Blackwell2
+                | ArchFamily::Rubin,
+            ) => false,
+            _ => return Err(status::NOT_SUPPORTED),
+        };
         let flush = self.fb_flush();
         let deadline = ga10x_gsp::now_ns() + ga10x_gsp::GPU_TIMEOUT_US * 1000;
         let regs = &self.mem.regs;
-        let stuck = fw::pre_hopper_evict_sysmem(
-            |reg| regs.rd(reg),
-            |reg, v| regs.wr(reg, v),
-            || ga10x_gsp::now_ns() >= deadline,
-        );
+        let stuck = if pre_hopper {
+            fw::pre_hopper_evict_sysmem(
+                |reg| regs.rd(reg),
+                |reg, v| regs.wr(reg, v),
+                || ga10x_gsp::now_ns() >= deadline,
+            )
+        } else {
+            fw::hopper_evict_sysmem(
+                |reg| regs.try_rd(reg).ok(),
+                || ga10x_gsp::now_ns() >= deadline,
+            )
+        };
         if flush.is_err() || stuck.is_some() {
             ga10x_gsp::error(
                 self.pci,
@@ -3331,14 +3345,21 @@ impl Ga10xGpu {
 
     /// Stock's `bNeedL2InvalidateAtUnmap`: system memory that was mapped through the L2 has been unmapped, and its TLB
     /// invalidate completed. The CPU's later writes to it do not reach the L2, so the next mapping of the pages would
-    /// read old lines. `kmemsysNeedInvalidateGpuCacheOnUnmap_T194` asks for it from Ampere on (580.178.04
-    /// `g_kern_mem_sys_nvoc.c:687-692`), and `kmemsysCacheOp_GM200` turns the invalidate into an evict. Other
-    /// families: stock divergence SD-25.
+    /// read old lines. `kmemsysNeedInvalidateGpuCacheOnUnmap_T194` asks for it from Ampere on (580.178.04 / 620.85.02
+    /// `g_kern_mem_sys_nvoc.c:646-652`: Ampere, Ada, Hopper, Blackwell 1/2, Rubin), and `kmemsysCacheOp_{GM200,GH100}`
+    /// turns the invalidate into an evict. Turing maps: stock divergence SD-25.
     pub fn invalidate_l2_after_unmap(&mut self) {
         use nv_rs_core::gpu::chip_arch::ArchFamily;
         if matches!(
             self.boot_id().arch_family(),
-            Some(ArchFamily::Ampere | ArchFamily::Ada)
+            Some(
+                ArchFamily::Ampere
+                    | ArchFamily::Ada
+                    | ArchFamily::Hopper
+                    | ArchFamily::Blackwell1
+                    | ArchFamily::Blackwell2
+                    | ArchFamily::Rubin
+            )
         ) {
             let _ = self.evict_sysmem_from_l2();
         }

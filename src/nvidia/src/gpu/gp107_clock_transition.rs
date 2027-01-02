@@ -388,13 +388,16 @@ pub fn boost_operating_point(
 }
 
 /// Derive GP107's VBIOS-certified P8 low-power idle operating point strictly at or below
-/// `baseline`, using the board's P8 bounds, evaluated V/F curve, FLL grid, and `ThermalVid`
-/// regulator. This does not program hardware.
+/// `baseline`, using the board's P8 bounds, evaluated V/F curve, FLL grid, `ThermalVid`
+/// regulator, and the evaluated logic-rail minimum voltage (`rail_min_uv`, from the VBIOS
+/// voltage rail table's byte-9 `vminLimitVfeEquIdx` equation). This does not program hardware.
 ///
 /// Fails closed (`Err(NvStatus::NOT_SUPPORTED)` or `Err(NvStatus::INVALID_ARGUMENT)`) when P8 is
-/// absent, V/F or VFE validation fails, the selected GPC V/F point is not representable on the
-/// FLL grid within P8 bounds, a GPC-mastered slave would exceed the GPC clock, any clock or rail
-/// voltage would exceed `baseline`, or no reduction below `baseline` is achieved.
+/// absent, the VBIOS rail table names a minimum-voltage VFE equation that is missing or whose
+/// evaluated `rail_min_uv` was not supplied, V/F or VFE validation fails, the selected GPC V/F
+/// point is not representable on the FLL grid within P8 bounds, a GPC-mastered slave would exceed
+/// the GPC clock, any clock or rail voltage would exceed `baseline`, or no reduction below
+/// `baseline` is achieved.
 pub fn p8_idle_operating_point(
     rom: &[u8],
     fll: &[u8],
@@ -402,15 +405,33 @@ pub fn p8_idle_operating_point(
     vfe: &ClockVfe<'_>,
     regulator: &ThermalVid,
     baseline: OperatingPoint,
+    rail_min_uv: Option<u32>,
 ) -> Result<OperatingPoint, NvStatus> {
     let pstates = ClockPstates::from_rom(rom)?;
     let p8 = pstates.state_by_id(8).ok_or(NvStatus::NOT_SUPPORTED)?;
     let domains = ClockDomains::from_rom(rom)?;
     let programs = ClockPrograms::from_rom(rom)?;
     programs.validate_vfe(vfe)?;
+    let floor_uv = match (
+        super::gp107_voltage::logic_rail_vmin_vfe_index(rom)?,
+        rail_min_uv,
+    ) {
+        (Some(vmin_eq), supplied) => {
+            if !vfe.has_equation(vmin_eq) {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
+            let vmin_uv = supplied.ok_or(NvStatus::INVALID_ARGUMENT)?;
+            if vmin_uv == 0 {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            Some(regulator.round_up_uv(vmin_uv)?)
+        }
+        (None, Some(_)) => return Err(NvStatus::INVALID_ARGUMENT),
+        (None, None) => None,
+    };
     let gpc = p8.clocks[usize::from(GPC_DOMAIN)];
     let video = p8.clocks[usize::from(VIDEO_DOMAIN)];
-    let target = derive_pstate_operating_point(
+    let mut target = derive_pstate_operating_point(
         &domains,
         &programs,
         &p8,
@@ -421,6 +442,11 @@ pub fn p8_idle_operating_point(
         video.min_mhz,
         true,
     )?;
+    if let Some(floor_uv) = floor_uv {
+        target.rail.minimum_uv = target.rail.minimum_uv.max(floor_uv);
+        target.rail.target_uv = target.rail.target_uv.max(target.rail.minimum_uv);
+        target.rail.validate_for(regulator)?;
+    }
     if target.clocks.gpc_khz > baseline.clocks.gpc_khz
         || target.clocks.xbar_khz > baseline.clocks.xbar_khz
         || target.clocks.sys_khz > baseline.clocks.sys_khz
@@ -1137,7 +1163,7 @@ mod tests {
     #[test]
     fn p8_idle_operating_point_derives_within_p8_bounds_and_fails_closed() {
         let mut rom =
-            super::super::gp107_voltage::test_rom::synthetic_pascal_clock_and_perf_rom(0x40);
+            super::super::gp107_voltage::test_rom::synthetic_pascal_clock_and_perf_rom(0x74);
 
         for (dom, idx) in [(0usize, 0u8), (2, 1), (7, 2)] {
             let off = 0x307 + dom * 9;
@@ -1196,6 +1222,11 @@ mod tests {
         rom[0x240 + 0x38..0x240 + 0x3c].copy_from_slice(&0x0580u32.to_le_bytes());
         rom[0x580..0x588].copy_from_slice(&[0x20, 0x12, 1, 1, 4, 10, 0, 0xff]);
         rom[0x580 + 0x12] = 15;
+
+        // Voltage Rail Table @ 0x6c0 (BIT P + 0x68): single LOGIC rail, byte 9 = 0xff (no Vmin VFE).
+        rom[0x240 + 0x68..0x240 + 0x6c].copy_from_slice(&0x06c0u32.to_le_bytes());
+        rom[0x6c0..0x6c5].copy_from_slice(&[0x10, 5, 11, 1, 0]);
+        rom[0x6c5..0x6d0].fill(u8::MAX);
 
         // VIN table @ 0x680: 1 active logic-rail sensor (slot 0).
         rom[0x214..0x218].copy_from_slice(&0x0680u32.to_le_bytes());
@@ -1270,7 +1301,7 @@ mod tests {
 
         // Lowest certified V/F point >= 275 MHz is 275 MHz @ 570 mV; slaves at 50% -> 137 -> 125 MHz.
         let idle =
-            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, baseline).unwrap();
+            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, baseline, None).unwrap();
         assert_eq!(idle.clocks.gpc_khz, 275_000);
         assert_eq!(idle.clocks.xbar_khz, 125_000);
         assert_eq!(idle.clocks.sys_khz, 125_000);
@@ -1279,7 +1310,7 @@ mod tests {
 
         // No-op when baseline already equals the derived idle point fails closed.
         assert_eq!(
-            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, idle),
+            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, idle, None),
             Err(NvStatus::NOT_SUPPORTED)
         );
 
@@ -1289,7 +1320,15 @@ mod tests {
         let p12 = 0x110 + 12 * 0xa0;
         off_grid_status[p12 + 12..p12 + 14].copy_from_slice(&280u16.to_le_bytes());
         assert_eq!(
-            p8_idle_operating_point(&rom, &fll, &off_grid_status, &vfe, &regulator, baseline),
+            p8_idle_operating_point(
+                &rom,
+                &fll,
+                &off_grid_status,
+                &vfe,
+                &regulator,
+                baseline,
+                None
+            ),
             Err(NvStatus::NOT_SUPPORTED)
         );
 
@@ -1297,7 +1336,15 @@ mod tests {
         let mut tight_max_rom = rom.clone();
         write_pstate(&mut tight_max_rom, 1, 7, (280, 280, 290), 100, 405, 405);
         assert_eq!(
-            p8_idle_operating_point(&tight_max_rom, &fll, &status, &vfe, &regulator, baseline),
+            p8_idle_operating_point(
+                &tight_max_rom,
+                &fll,
+                &status,
+                &vfe,
+                &regulator,
+                baseline,
+                None
+            ),
             Err(NvStatus::NOT_SUPPORTED)
         );
 
@@ -1305,7 +1352,15 @@ mod tests {
         let mut high_xbar_rom = rom.clone();
         write_pstate(&mut high_xbar_rom, 1, 7, (275, 275, 2000), 300, 405, 405);
         assert_eq!(
-            p8_idle_operating_point(&high_xbar_rom, &fll, &status, &vfe, &regulator, baseline),
+            p8_idle_operating_point(
+                &high_xbar_rom,
+                &fll,
+                &status,
+                &vfe,
+                &regulator,
+                baseline,
+                None
+            ),
             Err(NvStatus::NOT_SUPPORTED)
         );
 
@@ -1318,7 +1373,7 @@ mod tests {
             },
         };
         assert_eq!(
-            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, low_target_v),
+            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, low_target_v, None),
             Err(NvStatus::NOT_SUPPORTED)
         );
         let low_min_v = OperatingPoint {
@@ -1329,7 +1384,7 @@ mod tests {
             },
         };
         assert_eq!(
-            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, low_min_v),
+            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, low_min_v, None),
             Err(NvStatus::NOT_SUPPORTED)
         );
 
@@ -1343,7 +1398,15 @@ mod tests {
             rail: baseline.rail,
         };
         assert_eq!(
-            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, low_slave_baseline),
+            p8_idle_operating_point(
+                &rom,
+                &fll,
+                &status,
+                &vfe,
+                &regulator,
+                low_slave_baseline,
+                None
+            ),
             Err(NvStatus::NOT_SUPPORTED)
         );
 
@@ -1352,7 +1415,15 @@ mod tests {
         let mem_off = 0x110 + 80 * 0xa0;
         bad_mem_v_status[mem_off + 16..mem_off + 20].copy_from_slice(&551_000u32.to_le_bytes());
         assert_eq!(
-            p8_idle_operating_point(&rom, &fll, &bad_mem_v_status, &vfe, &regulator, baseline),
+            p8_idle_operating_point(
+                &rom,
+                &fll,
+                &bad_mem_v_status,
+                &vfe,
+                &regulator,
+                baseline,
+                None
+            ),
             Err(NvStatus::INVALID_ARGUMENT)
         );
 
@@ -1360,7 +1431,111 @@ mod tests {
         let mut no_p8_rom = rom.clone();
         no_p8_rom[0x4a3] = 1;
         assert_eq!(
-            p8_idle_operating_point(&no_p8_rom, &fll, &status, &vfe, &regulator, baseline),
+            p8_idle_operating_point(&no_p8_rom, &fll, &status, &vfe, &regulator, baseline, None),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+
+        // When the VBIOS voltage rail table names a minimum-voltage VFE equation (entry byte 9),
+        // omitting `rail_min_uv` fails closed; supplying it raises both `minimum_uv` and
+        // `target_uv` (quantized upward onto the PWM grid) when the P8 V/F point sits below it
+        // (e.g. GTX 1080 G413-0000 P8 ~556 mV vs 625 mV rail minimum).
+        // Reject an unsolicited `rail_min_uv` when byte 9 is 0xff (no VBIOS vmin equation).
+        assert_eq!(
+            p8_idle_operating_point(
+                &rom,
+                &fll,
+                &status,
+                &vfe,
+                &regulator,
+                baseline,
+                Some(624_000)
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        let mut vmin_rom = rom.clone();
+        vmin_rom[0x6c5 + 9] = 2; // active VFE equation 2
+        assert_eq!(
+            p8_idle_operating_point(&vmin_rom, &fll, &status, &vfe, &regulator, baseline, None),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        let clamped_idle = p8_idle_operating_point(
+            &vmin_rom,
+            &fll,
+            &status,
+            &vfe,
+            &regulator,
+            baseline,
+            Some(624_000),
+        )
+        .unwrap();
+        assert_eq!(clamped_idle.rail.minimum_uv, 625_000);
+        assert_eq!(clamped_idle.rail.target_uv, 625_000);
+        // Reject when a regulator-valid floor rounds above baseline target/minimum voltage.
+        let mut tight_baseline = baseline;
+        tight_baseline.rail.minimum_uv = 620_000;
+        tight_baseline.rail.target_uv = 700_000;
+        assert_eq!(
+            p8_idle_operating_point(
+                &vmin_rom,
+                &fll,
+                &status,
+                &vfe,
+                &regulator,
+                tight_baseline,
+                Some(624_000)
+            ),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            p8_idle_operating_point(
+                &vmin_rom,
+                &fll,
+                &status,
+                &vfe,
+                &regulator,
+                baseline,
+                Some(baseline.rail.target_uv + 5_000)
+            ),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        // Reject when rail_min_uv is zero or above regulator max, or when byte 9 names a disabled VFE.
+        assert_eq!(
+            p8_idle_operating_point(
+                &vmin_rom,
+                &fll,
+                &status,
+                &vfe,
+                &regulator,
+                baseline,
+                Some(0)
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            p8_idle_operating_point(
+                &vmin_rom,
+                &fll,
+                &status,
+                &vfe,
+                &regulator,
+                baseline,
+                Some(1_300_000)
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        let mut bad_vmin_eq_rom = rom.clone();
+        bad_vmin_eq_rom[0x6c5 + 9] = 1; // equation 1 is disabled in synthetic_vfe_rom(4, &[0, 2])
+        assert_eq!(
+            p8_idle_operating_point(
+                &bad_vmin_eq_rom,
+                &fll,
+                &status,
+                &vfe,
+                &regulator,
+                baseline,
+                Some(625_000)
+            ),
             Err(NvStatus::NOT_SUPPORTED)
         );
 
@@ -1368,7 +1543,7 @@ mod tests {
         let bad_vfe_rom = super::super::gp107_voltage::test_rom::synthetic_vfe_rom(4, &[2]);
         let bad_vfe = ClockVfe::from_rom(&bad_vfe_rom).unwrap();
         assert_eq!(
-            p8_idle_operating_point(&rom, &fll, &status, &bad_vfe, &regulator, baseline),
+            p8_idle_operating_point(&rom, &fll, &status, &bad_vfe, &regulator, baseline, None),
             Err(NvStatus::NOT_SUPPORTED)
         );
     }

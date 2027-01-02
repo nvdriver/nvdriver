@@ -5,16 +5,12 @@
 //! equations that it made from the VBIOS. Here the same change is made before the equations go to the PMU.
 
 use super::{
-    gp107_clock_vfe::{COMPARE, QUADRATIC},
     rom_bit::{self, BitDirHeader, BitTokenId},
-    vfe_eval::NO_EQUATION,
+    vfe_table::{Equation, EQUATION_BYTES, EQU_COMPARE, EQU_QUADRATIC, NO_EQUATION},
 };
 use crate::le;
 use crate::rmapi::nvml_ctrl::board_listed_fields;
 use nv_rs_abi::NvStatus;
-
-pub(super) const EQUATION_BYTES: usize = 0x18;
-type Equation = [u8; EQUATION_BYTES];
 
 /// The output type of a voltage in uV.
 const OUTPUT_UV: u8 = 2;
@@ -101,6 +97,37 @@ const GP107_NOTEBOOK: [Change; 4] = [
 const ADDED: u8 = 0x94;
 const ADDED_TO: [u8; 2] = [0x7a, 0x92];
 
+/// The board name and the build number of a VBIOS, for the board lists of stock (`_nv060129rm`).
+pub(super) struct BoardInfo<'a>(Option<&'a [u8]>);
+
+impl<'a> BoardInfo<'a> {
+    /// The last 'i' token counts. Stock clears the names of one that is not version 2 or has 0x40 bytes or less
+    /// (`_nv037435rm`), so such a board is on no list.
+    pub(super) fn of(rom: &'a [u8]) -> Self {
+        let read = &mut |at: usize| rom.get(at).copied();
+        let token = rom_bit::locate(rom, 0)
+            .ok()
+            .filter(|bit| bit.status == NvStatus::OK)
+            .and_then(|bit| BitDirHeader::read_dimensions(read, bit.offset as usize))
+            .and_then(|bit| {
+                bit.find_token_of(read, rom.len(), (BitTokenId::InternalUse, 0..=2), 0)
+            });
+        Self(match token {
+            Some((2, at, size @ 0x41..)) => Some(&rom[at..at + size]),
+            _ => None,
+        })
+    }
+
+    /// Each board of a list is its project, SKU and chip SKU (`?` is any), and the first VBIOS build number that is not
+    /// on the list.
+    pub(super) fn is_on(&self, boards: &[(&[u8], u32)]) -> bool {
+        self.0.is_some_and(|info| {
+            let read = |at| info.get(at as usize).copied();
+            board_listed_fields(0, le::idx::u32(info, 7), boards, read) == Some(true)
+        })
+    }
+}
+
 /// The change that stock makes for a board.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BoardEquations {
@@ -121,7 +148,7 @@ impl BoardEquations {
         let quadratic = |index: &u8| {
             equations
                 .get(usize::from(*index))
-                .is_some_and(|row| row[0] == QUADRATIC)
+                .is_some_and(|row| row[0] == EQU_QUADRATIC)
         };
         let known = match board {
             Self::Vbios => true,
@@ -132,7 +159,7 @@ impl BoardEquations {
             Self::Gp104Notebook => match equations.get(usize::from(ADDED))?[0] {
                 // Stock can't add an equation that is there, and then changes nothing.
                 // It makes none for the types 0, 4 and 5.
-                QUADRATIC..=COMPARE => return Some(Self::Vbios),
+                EQU_QUADRATIC..=EQU_COMPARE => return Some(Self::Vbios),
                 _ => ADDED_TO.iter().all(quadratic),
             },
         };
@@ -153,24 +180,8 @@ impl BoardEquations {
             (b"G4180502975", 0x014b_e4b2),
             (b"G4180532985", 0x014b_e4b2),
         ];
-        // The last 'i' token counts. Stock clears the names of one that is not version 2 or has 0x40 bytes or less
-        // (`_nv037435rm`), so such a board is on no list.
-        let read = &mut |at: usize| rom.get(at).copied();
-        let token = rom_bit::locate(rom, 0)
-            .ok()
-            .filter(|bit| bit.status == NvStatus::OK)
-            .and_then(|bit| BitDirHeader::read_dimensions(read, bit.offset as usize))
-            .and_then(|bit| {
-                bit.find_token_of(read, rom.len(), (BitTokenId::InternalUse, 0..=2), 0)
-            });
-        let Some((2, at, size @ 0x41..)) = token else {
-            return Self::Vbios;
-        };
-        let info = &rom[at..at + size];
-        let build = le::idx::u32(info, 7);
-        let on = |boards| {
-            board_listed_fields(0, build, boards, |at| info.get(at as usize).copied()) == Some(true)
-        };
+        let board = BoardInfo::of(rom);
+        let on = |boards| board.is_on(boards);
         if on(&GP107_DESKTOP) {
             Self::Gp107Desktop
         } else if on(&GP107_NOTEBOOK) {
@@ -210,7 +221,7 @@ impl BoardEquations {
         } else if index == ADDED {
             *row = [0; EQUATION_BYTES];
             // Variable 0 is the speed fuse.
-            row[0] = QUADRATIC;
+            row[0] = EQU_QUADRATIC;
             row[2] = NO_EQUATION;
             le::idx::put_u32(row, LOW, 0x4643_5000); // 12500
             le::idx::put_u32(row, HIGH, 0x4786_4700); // 68750
