@@ -583,7 +583,7 @@ class Hole64Tests(unittest.TestCase):
             (d / "resource").write_text("\n".join(lines + ["0x0 0x0 0x0"] * (13 - len(lines))) + "\n")
         return td
 
-    def test_small_bars_keep_64g_per_gpu(self) -> None:
+    def test_small_bars_keep_64g_for_one_gpu(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = self._sysfs(td, {"0000:01:00.0": [16 << 20, 256 << 20, 0, 32 << 20]})
             self.assertEqual(vfio.hole64_gb_for(["0000:01:00.0"], sysfs=root), 64)
@@ -616,11 +616,306 @@ class Hole64Tests(unittest.TestCase):
 
     def test_unreadable_resource_falls_back(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            self.assertEqual(vfio.hole64_gb_for(["0000:02:00.0", "0000:03:00.0"], sysfs=td), 128)
+            # two GPUs with no readable BARs still take the multi-GPU floor
+            self.assertEqual(vfio.hole64_gb_for(["0000:02:00.0", "0000:03:00.0"], sysfs=td), 256)
             bad = Path(td) / "0000:04:00.0"
             bad.mkdir()
             (bad / "resource").write_text("0x2000000000\nnot-hex 0x0 0x0\n")
             self.assertEqual(vfio.hole64_gb_for(["0000:04:00.0"], sysfs=td), 64)
+
+    def test_unreadable_bars_count_as_large(self) -> None:
+        # A BAR layout that cannot be read is treated as large: the conservative 40-bit width and
+        # the multi-GPU hole floor both stay on.
+        with tempfile.TemporaryDirectory() as td:
+            self.assertTrue(vfio.guest_has_large_bar(["0000:02:00.0", "0000:03:00.0"], sysfs=td))
+            bad = Path(td) / "0000:04:00.0"
+            bad.mkdir()
+            (bad / "resource").write_text("not-hex\n")
+            self.assertTrue(vfio.guest_has_large_bar(["0000:04:00.0"], sysfs=td))
+            self.assertFalse(vfio.guest_has_large_bar([], sysfs=td))
+
+    def test_a_gpu_without_any_bar_counts_as_large(self) -> None:
+        # #5085 review: a `resource` file that lists no BAR (all-zero lines, or empty) is a layout
+        # that was not read, not a small one. It fails closed like an unreadable file: large, so
+        # two such GPUs keep the 256 GiB floor and the 40-bit width.
+        pair = ["0000:01:00.0", "0000:02:00.0"]
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {"0000:01:00.0": [], "0000:02:00.0": [16 << 20, 0, 256 << 20]})
+            self.assertTrue(vfio.guest_has_large_bar(["0000:01:00.0"], sysfs=root))
+            self.assertEqual(vfio.bar_layout(pair, sysfs=root)["0000:01:00.0"], None)
+            self.assertTrue(vfio.guest_has_large_bar(pair, sysfs=root))
+            self.assertEqual(vfio.hole64_gb_for(pair, sysfs=root), 256)
+            empty = Path(td) / "0000:03:00.0"
+            empty.mkdir()
+            (empty / "resource").write_text("")
+            self.assertTrue(vfio.guest_has_large_bar(["0000:03:00.0"], sysfs=root))
+            # A GPU that the snapshot does not list is unknown too.
+            self.assertTrue(vfio.guest_has_large_bar(["0000:02:00.0"], layout={}))
+
+    def test_classification_and_sizing_share_one_bar_snapshot(self) -> None:
+        # #5085 review: the classification and the BAR total must come from one read of each
+        # GPU's BARs. Here the second read of a GPU would show a 16 GiB BAR1 where the first
+        # showed 256 MiB: with two reads the guest was classified small (64 GiB per card) but
+        # sized from the large layout. One snapshot gives one answer.
+        pair = ["0000:01:00.0", "0000:02:00.0"]
+        small, large = (16 << 20, 0, 256 << 20), (16 << 20, 0, 16 << 30)
+        reads: dict[str, int] = {}
+
+        def changing(bdf: str, sysfs: str):
+            reads[bdf] = reads.get(bdf, 0) + 1
+            return iter(small if reads[bdf] == 1 else large)
+
+        with mock.patch.object(vfio, "_bar_sizes", side_effect=changing):
+            hole = vfio.hole64_gb_for(pair, sysfs="/nonexistent")
+        self.assertEqual(reads, {bdf: 1 for bdf in pair})
+        self.assertEqual(hole, 128)  # small: 64 GiB per card, from the same snapshot as the total
+        # A snapshot that is passed in is not read again, and decides both.
+        layout = {bdf: large for bdf in pair}
+        with mock.patch.object(vfio, "_bar_sizes", side_effect=AssertionError("read again")):
+            large_bar = vfio.guest_has_large_bar(pair, layout=layout)
+            self.assertTrue(large_bar)
+            self.assertEqual(vfio.hole64_gb_for(pair, large_bar=large_bar, layout=layout), 256)
+
+    def test_small_bar_pair_keeps_base_sizing_and_39_bits(self) -> None:
+        # Two GPUs whose BARs are all under 1 GiB: the base (64 GiB per card) sizing and the
+        # width the layout computes, which fits a 39-bit host DMAR aperture.
+        pair = ["0000:01:00.0", "0000:02:00.0"]
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cls:
+            root = self._sysfs(td, {"0000:01:00.0": [16 << 20, 0, 0, 0, 32 << 20],
+                                    "0000:02:00.0": [16 << 20, 0, 256 << 20, 0, 32 << 20]})
+            self.assertFalse(vfio.guest_has_large_bar(pair, sysfs=root))
+            hole = vfio.hole64_gb_for(pair, sysfs=root)
+            self.assertEqual(hole, 128)  # master's sizing: 64 GiB per card
+            self.assertEqual(vfio.hole64_gb_for(pair, sysfs=root, large_bar=False), 128)
+            bits = vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole, large_bars=False)
+            self.assertEqual(bits, 39)
+            # A 128 GiB hole is under the 256 GiB floor trigger, so even an unknown layout keeps
+            # the width the layout computes; the gate only matters once the hole reaches 256 GiB.
+            self.assertEqual(vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole), 39)
+            # A 39-bit DMAR accepts the guest the base sizing produces (the pre-PR behaviour).
+            vfio.check_host_aperture(bits, sys_class=HostApertureTests._dmar(cls, ["d2008c40660462"]))
+
+    def test_four_small_bar_gpus_are_not_floored_to_40_bits(self) -> None:
+        # CodeRabbit's case: four GPUs already reach the 256 GiB base hole with small BARs, so
+        # gating the 40-bit floor on the hole size alone would still floor them. The floor has to
+        # be BAR-gated: with large_bars=False the width stays 39 bits.
+        quads = [f"0000:{bus:02x}:00.0" for bus in range(1, 5)]
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {bdf: [16 << 20, 0, 256 << 20, 0, 32 << 20] for bdf in quads})
+            self.assertFalse(vfio.guest_has_large_bar(quads, sysfs=root))
+            hole = vfio.hole64_gb_for(quads, sysfs=root)
+            self.assertEqual(hole, 256)  # the base hole is already 256 GiB at four GPUs
+            self.assertEqual(vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole, large_bars=False), 39)
+            self.assertEqual(vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole), 40)
+
+    def test_four_small_bar_gpus_launch_at_39_bits_too(self) -> None:
+        # The width QEMU is actually launched with has to be the width the aperture check passed.
+        # Four small-BAR GPUs already reach the 256 GiB base hole, so guest_cpu() -- which
+        # build_qemu_cmd() falls back to when no --cpu is given -- must not floor them to 40.
+        quads = [f"0000:{bus:02x}:00.0" for bus in range(1, 5)]
+        small = {bdf: [16 << 20, 0, 256 << 20, 0, 32 << 20] for bdf in quads}
+        v100 = {bdf: [16 << 20, 0, 16 << 30, 0, 32 << 20] for bdf in quads}
+        for bars, want, want_hole in ((small, 39, 256), (v100, 40, 512)):
+            with self.subTest(want_bits=want), tempfile.TemporaryDirectory() as td, \
+                    mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("NV_RS_VM_CPU", None)
+                root = self._sysfs(td, bars)
+                large = vfio.guest_has_large_bar(quads, sysfs=root)
+                self.assertEqual(large, want == 40)
+                hole = vfio.hole64_gb_for(quads, sysfs=root, large_bar=large)
+                self.assertEqual(hole, want_hole)  # small BARs: 64 GiB per card; large: 128 GiB
+                checked = vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole, large_bars=large)
+                self.assertEqual(checked, want)
+                # guest_cpu() and the build_qemu_cmd() fallback both carry the same decision.
+                cpu = f"host,host-phys-bits=on,host-phys-bits-limit={want}"
+                self.assertEqual(vfio.guest_cpu(ram_mb=6144, hole64_gb=hole, large_bars=large), cpu)
+                cmd = vfio.build_qemu_cmd(quads, ram_mb=6144, hole64_gb=hole, large_bars=large,
+                                          root=Path("/repo"), extra_args=[], vmlinuz=Path("/vmlinuz"),
+                                          initramfs=Path("/initramfs"))
+                self.assertEqual(cmd[cmd.index("-cpu") + 1], cpu)
+                # The 39-bit launch is what the 39-bit DMAR accepts, and the 40-bit one is not.
+                with tempfile.TemporaryDirectory() as cls:
+                    dmar = HostApertureTests._dmar(cls, ["d2008c40660462"])  # 39-bit MGAW
+                    if want == 39:
+                        vfio.check_host_aperture(checked, sys_class=dmar)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "40-bit.*39-bit"):
+                            vfio.check_host_aperture(checked, sys_class=dmar)
+
+    def test_large_bar_pair_keeps_the_256g_floor_and_40_bits(self) -> None:
+        # The measured V100-PCIE-16GB pair: 16 GiB BAR1s keep both the 256 GiB hole floor and
+        # the 40-bit width, exactly as before this gate existed.
+        v100 = [16 << 20, 0, 16 << 30, 0, 32 << 20]
+        pair = ["0000:0a:00.0", "0000:0b:00.0"]
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {"0000:0a:00.0": v100, "0000:0b:00.0": v100})
+            self.assertTrue(vfio.guest_has_large_bar(pair, sysfs=root))
+            self.assertEqual(vfio.hole64_gb_for(pair, sysfs=root), 256)
+            self.assertEqual(vfio.required_guest_phys_bits(ram_mb=24 * 1024, hole64_gb=256, large_bars=True), 40)
+            # large_bars=False would drop the floor, which is why the decision is read once and
+            # passed to both the sizing and the width.
+            self.assertEqual(vfio.required_guest_phys_bits(ram_mb=24 * 1024, hole64_gb=256, large_bars=False), 39)
+
+    def test_single_large_bar_gpu_keeps_the_merge_base_width(self) -> None:
+        # The 40-bit floor is the two-to-seven-GPU contract. A single GPU with a 64 GiB BAR1
+        # (A100 40 GB style) already reaches a 256 GiB hole through hole64_gb_for's BAR-total
+        # rule, but one GPU keeps the width its layout computes, as at the merge base: a 39-bit
+        # host DMAR accepted that layout before the floor existed.
+        a100 = [16 << 20, 0, 64 << 30, 0, 32 << 20]
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cls:
+            root = self._sysfs(td, {"0000:81:00.0": a100})
+            self.assertTrue(vfio.guest_has_large_bar(["0000:81:00.0"], sysfs=root))
+            hole = vfio.hole64_gb_for(["0000:81:00.0"], sysfs=root)
+            self.assertEqual(hole, 256)  # 2x the 64 GiB BAR sum, rounded up to a power of two
+            # A single GPU keeps the width its layout computes (6 GiB RAM + 256 GiB hole ends
+            # at 264 GiB, inside a 39-bit aperture).
+            self.assertEqual(
+                vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole, large_bars=True, gpu_count=1), 39)
+            # An unknown GPU count stays conservative at 40; two or more floor at 40.
+            self.assertEqual(
+                vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole, large_bars=True, gpu_count=None), 40)
+            self.assertEqual(
+                vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole, large_bars=True, gpu_count=2), 40)
+            # The 39-bit DMAR accepts the width the layout computes (the pre-PR behaviour).
+            vfio.check_host_aperture(39, sys_class=HostApertureTests._dmar(cls, ["d2008c40660462"]))
+
+    def test_single_large_bar_gpu_launches_at_the_checked_width(self) -> None:
+        # The width QEMU is actually launched with has to be the width the aperture check passed:
+        # guest_cpu() -- which build_qemu_cmd() falls back to when no --cpu is given -- and the
+        # fallback itself carry gpu_count, so a single large-BAR GPU launches at 39 bits like at
+        # the merge base.
+        bdf = "0000:81:00.0"
+        a100 = [16 << 20, 0, 64 << 30, 0, 32 << 20]
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NV_RS_VM_CPU", None)
+            root = self._sysfs(td, {bdf: a100})
+            large = vfio.guest_has_large_bar([bdf], sysfs=root)
+            hole = vfio.hole64_gb_for([bdf], sysfs=root, large_bar=large)
+            self.assertEqual(hole, 256)
+            checked = vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=hole, large_bars=large, gpu_count=1)
+            self.assertEqual(checked, 39)
+            cpu = f"host,host-phys-bits=on,host-phys-bits-limit={checked}"
+            self.assertEqual(vfio.guest_cpu(ram_mb=6144, hole64_gb=hole, large_bars=large, gpu_count=1), cpu)
+            cmd = vfio.build_qemu_cmd([bdf], ram_mb=6144, hole64_gb=hole, large_bars=large, gpu_count=1,
+                                      root=Path("/repo"), extra_args=[], vmlinuz=Path("/vmlinuz"),
+                                      initramfs=Path("/initramfs"))
+            self.assertEqual(cmd[cmd.index("-cpu") + 1], cpu)
+            # The 39-bit launch is what the 39-bit DMAR accepts.
+            with tempfile.TemporaryDirectory() as cls:
+                vfio.check_host_aperture(checked,
+                                         sys_class=HostApertureTests._dmar(cls, ["d2008c40660462"]))
+
+    def test_mixed_guest_with_one_large_bar_is_large(self) -> None:
+        # One 16 GiB BAR1 among small BARs is enough to keep the conservative sizing.
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {"0000:0a:00.0": [16 << 20, 0, 16 << 30, 0, 32 << 20],
+                                    "0000:0b:00.0": [16 << 20, 0, 256 << 20, 0, 32 << 20]})
+            pair = ["0000:0a:00.0", "0000:0b:00.0"]
+            self.assertTrue(vfio.guest_has_large_bar(pair, sysfs=root))
+            self.assertEqual(vfio.hole64_gb_for(pair, sysfs=root), 256)
+            self.assertEqual(vfio.required_guest_phys_bits(ram_mb=6144, hole64_gb=256, large_bars=True), 40)
+
+    def test_one_gib_bar_is_large(self) -> None:
+        # The threshold is inclusive: 1 GiB counts as large, one byte less does not.
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {"0000:01:00.0": [1 << 30], "0000:02:00.0": [(1 << 30) - 1]})
+            self.assertTrue(vfio.guest_has_large_bar(["0000:01:00.0"], sysfs=root))
+            self.assertFalse(vfio.guest_has_large_bar(["0000:02:00.0"], sysfs=root))
+
+    def test_two_16g_bar1_cards_get_at_least_256g(self) -> None:
+        # SeaBIOS does not fit two 16 GiB BAR1s (the P100s) and their bridge windows
+        # in the old 64 GiB per-card floor: two to seven cards take 128 GiB each.
+        p100 = [16 << 20, 0, 16 << 30, 0, 32 << 20]
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {"0000:0a:00.0": p100, "0000:0b:00.0": p100})
+            self.assertEqual(vfio.hole64_gb_for(["0000:0a:00.0", "0000:0b:00.0"], sysfs=root), 256)
+
+    def test_floor_by_gpu_count(self) -> None:
+        # One GPU keeps 64 GiB; two to seven take 128 GiB each (at least 256, at most 512);
+        # eight and more keep 64 GiB each (512 GiB at eight).
+        with tempfile.TemporaryDirectory() as td:
+            floors = {n: vfio.hole64_gb_for([f"0000:{bus:02x}:00.0" for bus in range(n)], sysfs=td)
+                      for n in range(1, 10)}
+        self.assertEqual(floors, {1: 64, 2: 256, 3: 384, 4: 512, 5: 512, 6: 512, 7: 512, 8: 512, 9: 576})
+        ram_gb = 16
+        self.assertLess(2 + ram_gb + floors[8], 1012)
+        # The hole starts 2 GiB above the RAM (q35 keeps 2 GiB of it below 4 GiB), rounded to
+        # 1 GiB by `pc_pci_hole64_start()` (to 1 GiB, not to the hole size), so the guest width
+        # follows the floor only through the multi-GPU minimum: a 256 GiB hole + 16 GiB RAM ends
+        # at 274 GiB but is floored to 40 bits (the 39-bit aperture edge does not work for
+        # multi-GPU guests); a 512 GiB hole ends at 530 GiB (40 bits); the 576 GiB floor of nine
+        # GPUs ends at 594 GiB (40 bits).
+        bits = {n: vfio.required_guest_phys_bits(ram_mb=ram_gb * 1024, hole64_gb=floors[n])
+                for n in range(1, 10)}
+        self.assertEqual(bits, {1: 39, 2: 40, 3: 40, 4: 40, 5: 40, 6: 40, 7: 40, 8: 40, 9: 40})
+
+    def test_two_v100_24g_guest_is_floored_to_40_bits(self) -> None:
+        # Measured on two V100-PCIE-16GB behind a PCIe switch with 24 GiB of guest RAM: at a
+        # 39-bit width the firmware left both 16 GiB BARs "failed to assign" and cuInit
+        # returned 101; at 40 bits both cards were assigned and CUDA peer copies passed.
+        # The 256 GiB hole + 24 GiB RAM ends at 282 GiB; the measured 39-bit failure is why
+        # the multi-GPU floor of 40 bits applies.
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=24 * 1024, hole64_gb=256), 40)
+        self.assertGreaterEqual(vfio.required_guest_phys_bits(ram_mb=24 * 1024, hole64_gb=256), 40)
+
+    def test_amd_relocation_starts_only_when_the_hole_ends_past_1012_gib(self) -> None:
+        # The hole starts 2 GiB above the RAM (q35 keeps 2 GiB of it below 4 GiB), so a
+        # 512 GiB hole with 16 GiB RAM ends at 530 GiB and a 256 GiB hole with 630 GiB RAM at
+        # 888 GiB: both below 1012 GiB, neither relocates, and the old hole-size alignment
+        # falsely moved both past the trigger. Past 1012 GiB QEMU moves RAM to 1 TiB on AMD
+        # hosts and the width is recomputed from the relocated layout (the next tests).
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=16 * 1024, hole64_gb=512, amd_host=True), 40)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=630 * 1024, hole64_gb=256, amd_host=True), 40)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=300 * 1024, hole64_gb=256, amd_host=True), 40)
+
+    def test_amd_relocation_past_2tib_needs_42_bits(self) -> None:
+        # 1280 GiB RAM + 64 GiB hole on AMD: the pre-relocation hole ends at 1346 GiB (41 bits),
+        # but QEMU moves guest RAM to 1 TiB. q35 still keeps 2 GiB of RAM below 4 GiB, so the
+        # relocated part sits at [1 TiB, 1 TiB + 1278 GiB) and the hole starts 1 GiB-aligned
+        # above it, ending at 2366 GiB, past 2 TiB: 42 bits, not a clamp to 41.
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=1280 * 1024, hole64_gb=64, amd_host=True), 42)
+
+    def test_amd_relocation_base_is_the_relocated_ram_end(self) -> None:
+        # The relocated hole base is the end of the relocated RAM -- 1 TiB + ram_gb - 2, since
+        # q35 keeps 2 GiB below 4 GiB -- not 4 GiB above it: 960 GiB RAM + 64 GiB hole relocates
+        # to end at 2046 GiB and needs 41 bits, where a base 4 GiB higher (2052 GiB) would ask
+        # for 42. 947 GiB ends at 2033 GiB, still 41 bits.
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=960 * 1024, hole64_gb=64, amd_host=True), 41)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=947 * 1024, hole64_gb=64, amd_host=True), 41)
+
+    def test_41_bits_is_amd_only(self) -> None:
+        # Intel hosts keep the computed width at the same RAM and hole that AMD raises to 41 bits.
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=16 * 1024, hole64_gb=512), 40)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=630 * 1024, hole64_gb=256), 40)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=630 * 1024, hole64_gb=256, amd_host=True), 40)
+        # 944 GiB RAM + 64 GiB hole ends at 1010 GiB, short of the 1012 GiB trigger: neither
+        # host relocates and both keep the 40 bits the hole needs.
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=944 * 1024, hole64_gb=64), 40)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=944 * 1024, hole64_gb=64, amd_host=True), 40)
+        # One more GiB of RAM ends the hole at 1013 GiB, past the trigger: AMD relocates to
+        # end at 2033 GiB and needs 41 bits, while Intel keeps the 40 the hole itself needs.
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=947 * 1024, hole64_gb=64), 40)
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=947 * 1024, hole64_gb=64, amd_host=True), 41)
+
+    def test_host_is_amd_reads_cpuinfo_vendor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            info = Path(td, "cpuinfo")
+            info.write_text("processor\t: 0\nvendor_id\t: AuthenticAMD\n")
+            self.assertTrue(vfio.host_is_amd(cpuinfo=str(info)))
+            info.write_text("processor\t: 0\nvendor_id\t: GenuineIntel\n")
+            self.assertFalse(vfio.host_is_amd(cpuinfo=str(info)))
+            self.assertFalse(vfio.host_is_amd(cpuinfo=str(Path(td, "missing"))))
+
+    def test_default_ram_phys_bits_by_gpu_count(self) -> None:
+        # Default 6 GiB RAM: the hole starts 1 GiB above it. One GPU needs 39 bits; two and
+        # more are floored to 40 (the 39-bit aperture edge does not work for multi-GPU guests)
+        # (see HostApertureTests).
+        with tempfile.TemporaryDirectory() as td:
+            bits = {n: vfio.required_guest_phys_bits(
+                        ram_mb=6144,
+                        hole64_gb=vfio.hole64_gb_for([f"0000:{bus:02x}:00.0" for bus in range(n)], sysfs=td))
+                    for n in range(1, 9)}
+        self.assertEqual(bits, {1: 39, 2: 40, 3: 40, 4: 40, 5: 40, 6: 40, 7: 40, 8: 40})
 
 
 class HostApertureTests(unittest.TestCase):
@@ -657,6 +952,36 @@ class HostApertureTests(unittest.TestCase):
                 vfio.check_host_aperture(40, sys_class=root)
         with tempfile.TemporaryDirectory() as td:
             vfio.check_host_aperture(57, sys_class=td)
+
+    def test_three_gpus_need_40_bits_at_default_ram(self) -> None:
+        # Three GPUs at default 6 GiB RAM: the 384 GiB hole ends at 394 GiB, so the computed
+        # 39 bits are floored to 40 for a multi-GPU guest.
+        # A 39-bit DMAR refuses it; a 40-bit DMAR (MGAW field 39) accepts it.
+        # Each _dmar() call builds its own dmar0/, so the 39- and 40-bit apertures need their own trees.
+        with tempfile.TemporaryDirectory() as sysfs, contextlib.ExitStack() as stack:
+            cls39 = stack.enter_context(tempfile.TemporaryDirectory())
+            cls40 = stack.enter_context(tempfile.TemporaryDirectory())
+            bits = vfio.required_guest_phys_bits(
+                ram_mb=6144,
+                hole64_gb=vfio.hole64_gb_for([f"0000:{bus:02x}:00.0" for bus in range(3)], sysfs=sysfs))
+            self.assertEqual(bits, 40)
+            with self.assertRaisesRegex(RuntimeError, "40-bit.*39-bit"):
+                vfio.check_host_aperture(bits, sys_class=self._dmar(cls39, ["d2008c40660462"]))
+            vfio.check_host_aperture(bits, sys_class=self._dmar(cls40, ["d2008c40670462"]))
+
+    def test_intel_single_gpu_944g_ram_passes_40_bit_aperture(self) -> None:
+        # One GPU, 944 GiB RAM, 64 GiB hole: 40 bits, on Intel and on AMD (the hole ends at
+        # 1010 GiB, short of the relocation trigger). A 40-bit DMAR (MGAW field 39) accepts it.
+        # One more GiB of RAM relocates on AMD to 41 bits, which that aperture refuses.
+        with tempfile.TemporaryDirectory() as cls:
+            root = self._dmar(cls, ["d2008c40670462"])
+            bits = vfio.required_guest_phys_bits(ram_mb=944 * 1024, hole64_gb=64)
+            self.assertEqual(bits, 40)
+            self.assertEqual(vfio.required_guest_phys_bits(ram_mb=944 * 1024, hole64_gb=64, amd_host=True), 40)
+            vfio.check_host_aperture(bits, sys_class=root)
+            with self.assertRaisesRegex(RuntimeError, "41-bit.*40-bit"):
+                vfio.check_host_aperture(
+                    vfio.required_guest_phys_bits(ram_mb=947 * 1024, hole64_gb=64, amd_host=True), sys_class=root)
 
     @staticmethod
     def _sysfs(td: str, units: dict[str, str], owners: dict[str, str]) -> tuple[str, str]:
