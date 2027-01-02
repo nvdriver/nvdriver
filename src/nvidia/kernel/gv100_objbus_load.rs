@@ -67,10 +67,12 @@
 //!   (stock divergence SD-5211).
 //! - Only region 0x1000 is provided. Any other region fails closed with
 //!   NOT_SUPPORTED rather than guessing a table.
-//! - `_nv036619rm` (`os_is_vgx_hyper`) returns false: it is an OS-level
-//!   vGPU-host check with no BAR0 access (reports/
-//!   nvidia-580-artificial-restrictions-rea.md), and the traced board is
-//!   bare metal, so the traced run never writes register 0x1538 from it.
+//! - `_nv036619rm` (`os_is_vgx_hyper`) returns false. In stock it is the
+//!   compile-time `NV_VGX_HYPER` flag, false on the bare-metal build the
+//!   trace came from; the provider does not consult nvdriver's own
+//!   `BuildProduct` answer, and with OBJBUS+461 zero on GV100 the flag
+//!   changes no write, so the traced run never writes register 0x1538 from
+//!   it (stock divergence SD-5201c).
 use core::ffi::c_void;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
