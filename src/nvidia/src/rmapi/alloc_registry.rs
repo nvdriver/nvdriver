@@ -142,7 +142,10 @@ impl AllocLedger {
     /// Recheck existing charges after a trim, including any change in pool claims.
     pub const fn within_limits(&self, pool_pages: u64, total_max: u64, mem_max: u64) -> bool {
         self.driver_pages(pool_pages) <= mem_max
-            && self.footprint().saturating_add(self.unclaimed_pool(pool_pages)) <= total_max
+            && self
+                .footprint()
+                .saturating_add(self.unclaimed_pool(pool_pages))
+                <= total_max
     }
 
     /// Admits `count` pages that cannot come from the page pool - pinned user pages, a page array, a DMA map - and

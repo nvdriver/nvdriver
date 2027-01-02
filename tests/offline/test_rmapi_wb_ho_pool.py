@@ -59,6 +59,7 @@ typedef u64 dma_addr_t;
 #define PAGE_SIZE (1ULL << PAGE_SHIFT)
 #define DEFAULT_SEEKS 2
 #define MAX_PAGE_ORDER 10U
+#define NV_RS_PCI_TEST_EDU 1
 #define GFP_KERNEL 0x01U
 #define __GFP_NOWARN 0x02U
 #define __GFP_ZERO 0x04U

@@ -6878,8 +6878,14 @@ static u64 nv_rs_rmapi_free_partial_alloc(struct page **pages, u64 filled,
  * Only a failed run can spend its page count on recovery. Retry once after actual reclaim. */
 static struct page *nv_rs_rmapi_alloc_run(unsigned int order, u64 count)
 {
-    struct page *head = nv_rs_alloc_zeroed_order(order, GFP_KERNEL);
+    struct page *head;
 
+#ifndef NV_RS_PCI_TEST_EDU
+    /* Without split_page() a higher order cannot succeed even after reclaim. */
+    if (order > 0)
+        return NULL;
+#endif
+    head = nv_rs_alloc_zeroed_order(order, GFP_KERNEL);
     if (!head && nv_rs_rmapi_free_idle_pooled(count, true))
         head = nv_rs_alloc_zeroed_order(order, GFP_KERNEL);
     return head;

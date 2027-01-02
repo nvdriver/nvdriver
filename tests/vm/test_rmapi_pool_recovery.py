@@ -70,11 +70,15 @@ static void __free_page(struct page *p)
         fixture += function("static inline void nv_rs_pool_sync_credit_locked(")
         fixture += function("static u64 nv_rs_rmapi_trim_page_pools_impl(")
         fixture += function("static bool nv_rs_rmapi_free_idle_pooled(")
-        fixture += function("static struct page *nv_rs_rmapi_alloc_run(")
+        run = function("static struct page *nv_rs_rmapi_alloc_run(")
+        fixture += run.replace("nv_rs_rmapi_alloc_run(", "production_run(")
+        fixture += "\n#define NV_RS_PCI_TEST_EDU 1\n" + run
         fixture += r"""
 int main(void)
 {
     pool = 10;
+    assert(production_run(2, 4) == NULL);
+    assert(attempts == 0 && freed == 0 && pool == 10);
     pushes = 3;
     assert(nv_rs_rmapi_alloc_run(2, 4) == &page);
     assert(attempts == 2 && freed == 4 && pool == 9);
