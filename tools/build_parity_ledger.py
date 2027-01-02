@@ -1504,7 +1504,7 @@ def audit_firmware_commands() -> list[dict]:
             "status": "PORTED" if has_ce_acr else "MISSING",
             "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv016753rm CE shadow-copy branch -> _nv044027rm flags=0x40)",
             "rust_location": "src/nvidia/src/gpu/acr_load.rs::gather" if has_ce_acr else None,
-            "verification": "cargo test gpu::acr_load_tests::gather_copy_engine_branch_matches_nv016753rm" if has_ce_acr else None,
+            "verification": "cargo test gpu::acr_load::tests::gather_copy_engine_branch_matches_nv016753rm" if has_ce_acr else None,
             "note": "Copy-engine-assisted ACR shadow-copy branch (_nv016753rm OBJACR+0x385 -> TRANSFER_FLAGS_USE_CE 0x40)",
         }
     )
