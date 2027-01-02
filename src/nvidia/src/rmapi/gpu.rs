@@ -4081,13 +4081,17 @@ impl GpuFacts {
     /// After attach, PRI-faulting brand/fuse reads intentionally leave `QUADRO` clear (stock
     /// divergence SD-165), matching `0x00800294` and `gpuFlags` bit 4 until a later open succeeds.
     pub(super) fn gr_max_clips(&self) -> u32 {
-        if self.brand_caps & super::brand_caps::QUADRO != 0
-            || (self.is_gv100() && !self.attach_regs_attempted)
-        {
+        if self.has_quadro_graphics() {
             8
         } else {
             1
         }
+    }
+
+    /// `OBJGPU+0x541b` as `_nv033663rm` reads it for `MAXCLIPS` and the GR caps.
+    fn has_quadro_graphics(&self) -> bool {
+        self.brand_caps & super::brand_caps::QUADRO != 0
+            || (self.is_gv100() && !self.attach_regs_attempted)
     }
 
     /// The status of `0x90e70113`, the last flush of the InfoROM's BBX object. Stock 580.196.07 answers `NOT_SUPPORTED`
@@ -4608,7 +4612,7 @@ impl GpuFacts {
     }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
-        matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
+        matches!(self.arch()[0], 0x0e0 | 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
     }
     /// An Ampere GA10x GPU (GA102..GA107), driven through GSP-RM.
     pub fn is_ga10x(&self) -> bool {
@@ -4999,7 +5003,60 @@ impl GpuFacts {
     }
     /// Current performance state index (`0` for `P0`, `8` for `P8`) for this GPU.
     pub fn current_pstate_index(&self) -> u32 {
-        Self::pstate_index_for(self.live_pstate_low_power, self.live_gpc_khz, self.boot0)
+        self.pstate_index_at(self.live_pstate_low_power, self.live_gpc_khz)
+    }
+
+    /// [`Self::pstate_index_for`] for this board at the live GPC clock `live_gpc_khz`. On a Tesla
+    /// P4 whose VBIOS P-state table was read ([`Self::tesla_clocks`]) the clocks are compared with
+    /// that table's P8 level instead ([`Self::tesla_p4_pstate_index`]).
+    pub fn pstate_index_at(&self, low_power: bool, live_gpc_khz: u32) -> u32 {
+        if low_power {
+            return Self::pstate_index_for(true, live_gpc_khz, self.boot0);
+        }
+        self.tesla_p4_pstate_index(live_gpc_khz)
+            .unwrap_or_else(|| Self::pstate_index_for(false, live_gpc_khz, self.boot0))
+    }
+
+    /// Tesla P4: P8 while the live clocks are those of the VBIOS P8 level, else P0 (stock divergence
+    /// SD-5487). `None` without the P-state table or a GPC reading.
+    ///
+    /// The P4's P0 level starts at the P8 graphics clock (P-state table 5.0: GPC2CLK 911 MHz in P8,
+    /// 911..3062 MHz in P0 [D], equal to stock's `0x2080a0a7` [O]), so the GPC clock alone cannot
+    /// tell the two apart, and the NDIV-74 cutoff of [`Self::p8_ceiling_khz`] (936 MHz) called a P0
+    /// at the 885 MHz base clock P8. The memory clock is the one that differs: 405 MHz in P8,
+    /// 3003 MHz in P0 [D][O]. So the board is in P8 only when its graphics clock is at most the P8
+    /// maximum and its memory clock, when one was read, is nearer the P8 than the P0 memory clock.
+    /// The graphics clock is the NAFLL request word, which can read one NDIV step above the clock
+    /// stock shows ([`crate::gpu::nafll_clock`]); two steps of margin allow for that.
+    fn tesla_p4_pstate_index(&self, live_gpc_khz: u32) -> Option<u32> {
+        /// Two NDIV steps of the GP10x NAFLL (`405 MHz / 32` each), in kHz.
+        const GPC_MARGIN_KHZ: u32 = 2 * 405_000 / 32;
+        const GPC2CLK: usize = 0;
+        const MCLK: usize = 2;
+        if !self.is_tesla_p4() || live_gpc_khz == 0 {
+            return None;
+        }
+        let [p8, p0] = &self.tesla_clocks()?.pstates;
+        // GPC2CLK MHz is twice the GPC clock: MHz * 1000 / 2 kHz.
+        let p8_gpc_max_khz = u32::from(p8[GPC2CLK][1]) * 500;
+        let (p8_mclk_max, p0_mclk_min) = (u32::from(p8[MCLK][1]), u32::from(p0[MCLK][0]));
+        if p8_gpc_max_khz == 0 || p8_mclk_max == 0 || p0_mclk_min <= p8_mclk_max {
+            return None;
+        }
+        let mclk_split_khz = (p8_mclk_max + p0_mclk_min) * 500;
+        let gpc_is_p8 = live_gpc_khz <= p8_gpc_max_khz + GPC_MARGIN_KHZ;
+        let mclk_is_p8 = self
+            .live_mclk_sample_khz()
+            .is_none_or(|khz| khz <= mclk_split_khz);
+        Some(if gpc_is_p8 && mclk_is_p8 { 8 } else { 0 })
+    }
+
+    /// The memory clock of the last successful live reading (kHz); `None` before one, or when the
+    /// last reading failed. The architecture seed is never one.
+    pub fn live_mclk_sample_khz(&self) -> Option<u32> {
+        (self.live_mclk_observed && self.mclk_state == crate::gpu::telemetry_validity::State::Valid)
+            .then_some(self.live_mclk_khz)
+            .filter(|&khz| khz != 0)
     }
 }
 
@@ -5023,6 +5080,9 @@ pub struct SystemProps {
     pub cpu_info: crate::rmapi::client::HostCpuInfo,
     /// Enable the GV100-only 0x20801210 compute-mode context-image write.
     pub v100_cilp: bool,
+    /// Opt-in `v100_bar1_p2p`: PCIe peer video memory of a GV100 pair maps through the owner's BAR1
+    /// identity window instead of the P2P mailbox (stock divergence SD-5488).
+    pub v100_bar1_p2p: bool,
     /// `OBJSYS::rmInstanceId`: the wall-clock time of the module load in microseconds, reported by 0x139.
     pub rm_instance_id: u64,
 }
@@ -5038,6 +5098,7 @@ impl SystemProps {
             cpu_info_valid: false,
             cpu_info: crate::rmapi::client::HostCpuInfo::new(),
             v100_cilp: false,
+            v100_bar1_p2p: false,
             rm_instance_id: 0,
         }
     }
@@ -5278,6 +5339,33 @@ fn pex_counter_reader_established(kind: Kind, gpu: &GpuFacts) -> bool {
 /// overrides. The same board is the one where stock 580.178.04 enables no NVLink link [O].
 pub(crate) fn is_gp100_recorded_board(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8
+}
+
+/// Dispatches GP100 P-state and virtual P-state table controls (`0x2080a0a4/a6/a7/a8`), passing
+/// VBIOS clocks by reference for non-recorded GP100 boards (#5430) outside `Bound::control`'s
+/// stack frame.
+#[inline(never)]
+fn dispatch_gp100_perf_table(method_id: u32, gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    let clocks = if is_gp100_recorded_board(gpu) {
+        None
+    } else {
+        gpu.vbios_clocks.as_ref()
+    };
+    match method_id {
+        CMD_PERF_VPSTATES_GET_INFO => {
+            crate::rmapi::nvml_ctrl::perf_vpstates_info_gp100_with_clocks(clocks, params)
+        }
+        CMD_PERF_VPSTATES_GET_CONTROL => {
+            crate::rmapi::nvml_ctrl::perf_vpstates_control_gp100_with_clocks(clocks, params)
+        }
+        CMD_PERF_PSTATES_GET_INFO => {
+            crate::rmapi::nvml_ctrl::perf_pstates_info_gp100_with_clocks(clocks, params)
+        }
+        CMD_PERF_PSTATES_GET_STATUS => {
+            crate::rmapi::nvml_ctrl::perf_pstates_status_gp100_with_clocks(clocks, params)
+        }
+        _ => status::NOT_SUPPORTED,
+    }
 }
 
 /// `0x2080a097` on GP100 and GP102: the two words stock puts after a domain's percentage on a
@@ -6976,6 +7064,7 @@ pub fn write_uuid_text(out: &mut [u8], prefix: &[u8], uuid: &[u8; 16]) -> usize 
 /// Returns `(sms_per_tpc, sm_version)` for pre-GSP architectures (Maxwell/Pascal/Volta).
 pub const fn gr_arch_sm_params(arch: [u32; 3]) -> (u32, u32) {
     match (arch[0], arch[1]) {
+        (0x0e0, _) => (1, 0x300),   // GK10x (SM 3.0)
         (0x110, _) => (1, 0x500),   // GM10x (SM 5.0)
         (0x120, _) => (1, 0x502),   // GM20x (SM 5.2)
         (0x130, 0) => (1, 0x600),   // GP100 (SM 6.0)
@@ -7095,6 +7184,11 @@ fn fill_gr_info(
     max_clips: u32,
     entries: &mut [[u8; 8]],
 ) -> NvStatus {
+    // Only GK104 (impl 4) has a verified GR info table; do not fall back to generic
+    // GV100 topology limits on GK106/GK107.
+    if arch[0] == 0x0e0 && arch[1] != 4 {
+        return status::NOT_SUPPORTED;
+    }
     // Both pointer-based controls copy their temporary list back only after every index succeeds.
     if entries.iter().any(|entry| get(entry, 0) > 0x39) {
         return status::INVALID_ARGUMENT;
@@ -7127,17 +7221,20 @@ fn fill_gr_info(
             0x18 | 0x1a | 0x35 => 0x1,
             0x1b | 0x25 => 0x10,
             0x1c | 0x1e => 0x3,
-            // GPU_CORE_COUNT, `_nv032881rm` / `_nv032882rm`: the same rule on every chip.
+            // GPU_CORE_COUNT: Kepler SMX has 192 CUDA cores/SM; later chips use 128/TPC.
+            0x1d if arch[0] == 0x0e0 => sm_count * 192,
             0x1d => tpc_count * 128,
             0x20 | 0x28 | 0x2b | 0x2d => 0x2,
-            // TENSOR_CORE_COUNT, `_nv033141rm`: none on Maxwell and Pascal.
-            0x23 if matches!(arch[0], 0x110 | 0x120 | 0x130) => 0,
+            // TENSOR_CORE_COUNT, `_nv033141rm`: none on Kepler, Maxwell, and Pascal.
+            0x23 if matches!(arch[0], 0x0e0 | 0x110 | 0x120 | 0x130) => 0,
             0x23 => sm_count * 8,
             0x2c | 0x2e => 0x40,
             0x34 => 0xf,
             _ => 0,
         };
         let val = match (arch, gm107_gr_info(idx, sm_count)) {
+            // Implementation 4 is GK104; the GK104 table does not describe GK106 or GK107.
+            ([0x0e0, 4, _], _) => super::r470_compat::gk104_gr_info(idx, sm_count).unwrap_or(val),
             ([0x110, 7, _], Some(gm107)) => gm107,
             ([0x130, chip, _], _) => pascal_gr_info(chip, idx).unwrap_or(val),
             _ => val,
@@ -7164,8 +7261,8 @@ const GR_CAPS_PRE_GSP: [u8; GR_CAPS_TBL_SIZE] = [
 /// - chip bits [A]: Graphics properties that the NVOC initializer `_nv005781rm` sets per ChipHal
 ///   index (`0x158f`: byte 12 bit 0; `0x15a1`/`0x15aa`/`0x15a9`/`0x15b7`/`0x15be`/`0x15bf`: byte
 ///   20; `0x15b8`/`0x15b9`: byte 21), read by emulating the initializer for every index;
-/// - platform bits: `_nv033663rm` sets `0x158b` (byte 1 bit 6) unless the GPU platform property
-///   used by that builder is set, then `0x1589`/`0x158a` (byte 1 bits 2, 3; one 16-bit store).
+/// - platform bits: 580.178.04 `_nv033663rm` sets `0x158b` (byte 1 bit 6) when `OBJGPU+0x541b`
+///   (`brand_caps::QUADRO`) is clear, else `0x1589`/`0x158a` (byte 1 bits 2, 3; one 16-bit store) [D].
 ///   The `0x542b` and
 ///   `0x542d` branding offsets below are from 580.196.07; they are not the 580.178.04 fields.
 ///   In 580.178.04, `_nv032908rm`
@@ -7175,26 +7272,35 @@ const GR_CAPS_PRE_GSP: [u8; GR_CAPS_TBL_SIZE] = [
 /// [O] Stock tables match on a GTX 850M (GM107, 580.196.11) and a GTX 1060 3GB (GP106, 580.196.07;
 /// both with the later-version platform properties clear), and on GV100, whose bytes 1 and 18 are
 /// what that later-version builder gives with its `0x542b`/`0x542d` branding properties set
-/// (reports/native-hello-original-580/rea-ioctl-nested-single-gpu.json).
+/// (reports/native-hello-original-580/rea-ioctl-nested-single-gpu.json). A Tesla M10 (GM107, 580.196.11), which has
+/// the Quadro bit and the VGX fuse, matches too [O].
 /// The other chips are derived only; runtime writers of `0x15a0` (`_nv041978rm`) and `0x18e0`
 /// (`_nv031721rm`) were not traced.
 fn pre_gsp_gr_caps(
     chip: Option<&crate::gpu::legacy_hal::chip::ChipProfile>,
     is_vgx: bool,
+    quadro: bool,
 ) -> [u8; GR_CAPS_TBL_SIZE] {
     use crate::gpu::legacy_hal::chip::ChipId;
     // (byte, bits) pairs.
     let bits: &[(usize, u8)] = match chip.map(|profile| profile.id) {
-        Some(ChipId::Gm107 | ChipId::Gm108) => &[(1, 0x40), (20, 0x18)],
-        Some(ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206) => &[(1, 0x40), (12, 0x01), (20, 0x01)],
-        Some(ChipId::Gp100) => &[(1, 0x40), (12, 0x01), (20, 0xe0)],
-        Some(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106) => &[(1, 0x40), (12, 0x01), (21, 0x03)],
-        Some(ChipId::Gp107 | ChipId::Gp108) => &[(1, 0x40), (12, 0x01), (21, 0x02)],
+        Some(ChipId::Gm107 | ChipId::Gm108) => &[(20, 0x18)],
+        Some(ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206) => &[(12, 0x01), (20, 0x01)],
+        Some(ChipId::Gp100) => &[(12, 0x01), (20, 0xe0)],
+        Some(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106) => &[(12, 0x01), (21, 0x03)],
+        Some(ChipId::Gp107 | ChipId::Gp108) => &[(12, 0x01), (21, 0x02)],
         // Kepler caps are 470-derived and not ported; never borrow Maxwell/Pascal bits.
         Some(ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107) => &[],
-        None => &[(1, 0x0c), (12, 0x01), (18, 0x80)],
+        None => &[(12, 0x01), (18, 0x80)],
     };
     let mut caps = GR_CAPS_PRE_GSP;
+    // Kepler keeps its empty set, see above.
+    if !matches!(
+        chip.map(|p| p.id),
+        Some(ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107)
+    ) {
+        caps[1] |= if quadro { 0x0c } else { 0x40 };
+    }
     for &(byte, mask) in bits {
         caps[byte] |= mask;
     }
@@ -7610,7 +7716,7 @@ pub fn ce_all_caps_for_arch(
     params: &mut [u8],
 ) -> NvStatus {
     match arch[0] {
-        0x110 | 0x120 => {
+        0x0e0 | 0x110 | 0x120 => {
             clear(params);
             let mut present = (!mapping.stubbed()) & 0x07;
             if present == 0 {
@@ -20139,7 +20245,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // The caller goes on as if its flush was done, so a failed one is an error. GPUs with GSP-RM and
             // Kepler keep the reply that does nothing.
-            ctrl_ext7::CMD_SUBDEV_130E if gpu.is_pre_gsp() => {
+            ctrl_ext7::CMD_SUBDEV_130E if gpu.is_pre_gsp() && gpu.arch()[0] != 0x0e0 => {
                 match ctrl_ext7::flush_gpu_cache_evicts_sysmem(params) {
                     Ok(true) => match self.engine.evict_sysmem_from_l2(entry.gpu_id) {
                         Ok(()) => status::OK,
@@ -20661,17 +20767,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
-            CMD_PERF_VPSTATES_GET_INFO if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::perf_vpstates_info_gp100(params)
-            }
-            CMD_PERF_VPSTATES_GET_CONTROL if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::perf_vpstates_control_gp100(params)
-            }
-            CMD_PERF_PSTATES_GET_INFO if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::perf_pstates_info_gp100(params)
-            }
-            CMD_PERF_PSTATES_GET_STATUS if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::perf_pstates_status_gp100(params)
+            CMD_PERF_VPSTATES_GET_INFO
+            | CMD_PERF_VPSTATES_GET_CONTROL
+            | CMD_PERF_PSTATES_GET_INFO
+            | CMD_PERF_PSTATES_GET_STATUS
+                if gpu.is_gp100() =>
+            {
+                dispatch_gp100_perf_table(method.id, gpu, params)
             }
             CMD_PERF_VPSTATES_GET_INFO | CMD_PERF_VPSTATES_GET_CONTROL => {
                 let info = method.id == CMD_PERF_VPSTATES_GET_INFO;
@@ -21391,26 +21493,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     gpu.vp_mclk_khz()
                 };
-                // GP100: the selector branch keeps 0x800 (base) apart from 0x400/0x10000 even
-                // though both show index 2 (`virtual_pstate_index`). A selector-0 query follows
-                // the GPCCLK row (index 2 is base, index 1 or 3 boost), so the GPC2CLK value
-                // and the GPCCLK rating name the same row.
-                let gpc2_khz = if is_gp100_recorded_board(gpu) {
-                    match vp {
-                        0x0000_0400 | 0x0001_0000 => {
-                            crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ
-                        }
-                        0x0000_0000 => match idx {
-                            1 | 3 => crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ,
-                            _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
-                        },
-                        _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
-                    }
-                } else {
-                    match idx {
+                // GP100 (recorded board 10de:15f8): the selector branch keeps 0x800 (base) apart
+                // from 0x400/0x10000 even though both show index 2 (`virtual_pstate_index`). A
+                // selector-0 query follows the GPCCLK row (index 2 is base, index 1 or 3 boost).
+                // Other GP100 boards (e.g. SXM2 10de:15f9, #5430) take the `uses_2x_clock_domains`
+                // arm below (`gpc_khz * 2`) so GPC2CLK agrees with the VBIOS GPCCLK rating.
+                let recorded_gpc2_khz = match vp {
+                    0x0000_0400 | 0x0001_0000 => crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ,
+                    0x0000_0000 => match idx {
                         1 | 3 => crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ,
                         _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
-                    }
+                    },
+                    _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
                 };
                 for i in 0..count {
                     let base = 20 + i * 16;
@@ -21423,7 +21517,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         crate::gpu::gp100_clock_domains::GPC2CLK
                             if is_gp100_recorded_board(gpu) =>
                         {
-                            gpc2_khz
+                            recorded_gpc2_khz
                         }
                         GP100_GPC2CLK if uses_2x_clock_domains(gpu) => gpc_khz.saturating_mul(2),
                         0x0000_0001 => gpc_khz,  // GPCCLK
@@ -21835,7 +21929,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     status::INVALID_STATE
                 },
-                &pre_gsp_gr_caps(None, false),
+                &pre_gsp_gr_caps(None, false, gpu.has_quadro_graphics()),
             ),
             ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2 if gpu.is_gv100() => {
                 // Device V2 (_nv022236rm) skips the copy if a prior subdevice supplied the table.
@@ -21846,14 +21940,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else if populated {
                     status::OK
                 } else {
-                    gr_caps_v2(&pre_gsp_gr_caps(None, false), params)
+                    gr_caps_v2(
+                        &pre_gsp_gr_caps(None, false, gpu.has_quadro_graphics()),
+                        params,
+                    )
                 }
             }
             // Maxwell/Pascal (580.196.07 `_nv022239rm`, `_nv022238rm`, `_nv058167rm` [A]).
             ctrl_ext3::CMD_DEV_GR_1102 | ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2
                 if gpu.maxwell_pascal_chip().is_some() =>
             {
-                let caps = pre_gsp_gr_caps(gpu.maxwell_pascal_chip(), gpu.is_vgx);
+                let caps = pre_gsp_gr_caps(
+                    gpu.maxwell_pascal_chip(),
+                    gpu.is_vgx,
+                    gpu.has_quadro_graphics(),
+                );
                 let ready = if gpu.gr_fs.is_some() {
                     status::OK
                 } else {
@@ -21867,9 +21968,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     gr_caps_v2_pre_gsp(&caps, params)
                 }
             }
-            // Any other GPU keeps the GV100 table it answered before.
+            // Any other GPU keeps the GV100 table it answered before: byte 1 stays `0x2e` for any brand.
             CMD_GR_CAPS_V2 => match &gpu.gr_fs {
-                Some(_) => gr_caps_v2(&pre_gsp_gr_caps(None, false), params),
+                Some(_) => gr_caps_v2(&pre_gsp_gr_caps(None, false, true), params),
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {
@@ -24376,5 +24477,39 @@ mod lowest_indexed_slot_tests {
             );
             assert_eq!(word(&params, 24), 1 << 27, "parent {parent:#x}");
         }
+    }
+
+    #[test]
+    fn kepler_gr_sm_params_and_info_match_gk104() {
+        let gk104 = [0x0e0, 4, 0xa1];
+        assert_eq!(gr_arch_sm_params(gk104), (1, 0x300));
+        // K4200: 7 SMs (4 GPCs, TPC masks [2, 2, 2, 1]) -> 7 * 192 = 1344 cores, 0 tensor cores.
+        let fs = GrFloorsweeping {
+            gpc_mask: 0xf,
+            tpc_masks: [0x3, 0x3, 0x3, 0x1, 0, 0, 0, 0],
+        };
+        let mut entries = [[0u8; 8]; 3];
+        put(&mut entries[0], 0, 0x0c); // SM_VERSION
+        put(&mut entries[1], 0, 0x1d); // GPU_CORE_COUNT
+        put(&mut entries[2], 0, 0x23); // TENSOR_CORE_COUNT
+        assert_eq!(fill_gr_info(gk104, &fs, 0, &mut entries), status::OK);
+        assert_eq!(get(&entries[0], 4), 0x300);
+        assert_eq!(get(&entries[1], 4), 1344);
+        assert_eq!(get(&entries[2], 4), 0);
+    }
+
+    #[test]
+    fn kepler_gk107_does_not_take_gk104_gr_info() {
+        let gk107 = [0x0e0, 7, 0xa1];
+        let fs = GrFloorsweeping {
+            gpc_mask: 0x3,
+            tpc_masks: [0x3, 0x3, 0, 0, 0, 0, 0, 0],
+        };
+        let mut entries = [[0u8; 8]; 1];
+        put(&mut entries[0], 0, 0x14); // LITTER_NUM_GPCS
+        assert_eq!(
+            fill_gr_info(gk107, &fs, 0, &mut entries),
+            status::NOT_SUPPORTED
+        );
     }
 }

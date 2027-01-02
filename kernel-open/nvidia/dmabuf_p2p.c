@@ -1916,15 +1916,12 @@ static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev,
         bar1_start = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
 
     mutex_lock(&nv_rs_dmabuf_revoke_lock);
-    mutex_lock(&nv_rs_dmabuf_list_lock);
-    /* The live count is checked under list_lock: a first create holds that lock from its
-     * admission check through insertion and count increment, so either the revoke scan sees
-     * the new dma-buf or the creator sees admission already closed. */
     if (!atomic_read(&nv_rs_dmabuf_live_count)) {
-        mutex_unlock(&nv_rs_dmabuf_list_lock);
         mutex_unlock(&nv_rs_dmabuf_revoke_lock);
         return;
     }
+
+    mutex_lock(&nv_rs_dmabuf_list_lock);
     list_for_each_entry_safe(priv, tmp, &nv_rs_dmabuf_list, list) {
         if (!nv_rs_dmabuf_matches_revoke(priv, pdev, scope, bar1_start, static_end))
             continue;
