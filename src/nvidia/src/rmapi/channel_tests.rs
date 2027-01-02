@@ -4508,6 +4508,61 @@ fn rc_retry_delivers_the_latest_recovery_record() {
     assert_eq!(world.os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
 }
 
+/// Xid 48 stays in the error notifier of a stopped channel, whichever error comes later, also if the
+/// program writes over the notifier or the writes wait.
+#[test]
+fn an_ecc_error_stays_in_the_notifier_of_a_stopped_channel() {
+    let cases = [
+        (&[13, 48][..], 48),
+        (&[48, 13], 48),
+        (&[48, 31], 48),
+        (&[31, 13], 13),
+    ];
+    for (codes, kept) in cases {
+        for busy in [false, true] {
+            let (mut world, code) = notifier_world();
+            world.os.busy_write = busy;
+            for &xid in codes {
+                world.os.stored.insert(code, vec![0; 4]);
+                recover_ch0(&mut world, xid);
+            }
+            if busy {
+                assert_eq!(world.os.stored[&code], [0; 4]);
+                world.os.busy_write = false;
+                let channels = &mut world.node.classes.channels;
+                channels.retry_xid_notifications(&mut world.os);
+            }
+            let written = &world.os.stored[&code];
+            assert_eq!(*written, u32::to_le_bytes(kept), "{codes:?} {busy}");
+        }
+    }
+}
+
+/// The next start of the channel, or a new channel in its place, ends the rule for Xid 48.
+#[test]
+fn an_ecc_error_does_not_outlive_the_stop_of_the_channel() {
+    for freed in [false, true] {
+        let (mut world, _) = notifier_world();
+        recover_ch0(&mut world, 48);
+        if freed {
+            assert_eq!(world.free(CH0), 0);
+            let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+            assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+        } else {
+            assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+        }
+        recover_ch0(&mut world, 13);
+        let channel = world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .unwrap();
+        let code = (channel.notifier.unwrap().pages, 8);
+        assert_eq!(world.os.stored[&code], 13u32.to_le_bytes(), "{freed}");
+    }
+}
+
 /// A scheduled group with the channels [`CH0`] and [`CH1`], and the place of the Xid in the notifier
 /// of the first.
 fn notifier_world() -> (World, (OsToken, u64)) {
@@ -4683,6 +4738,56 @@ fn a_stop_counts_only_if_each_channel_of_the_group_is_confirmed() {
             );
         }
     }
+}
+
+/// A stopped channel gets only a report as long as its whole group is off. After two recoveries the
+/// next schedule of the group starts a new channel, but not yet the stopped ones.
+#[test]
+fn a_stopped_channel_gets_no_mere_report_while_another_of_its_group_runs() {
+    const NEW: u32 = CH1 + 0x100;
+    let (mut world, _) = notifier_world();
+    let report = |world: &mut World| {
+        let (engine, os) = (&mut world.engine, &mut world.os);
+        let channels = &mut world.node.classes.channels;
+        let ch = channels.channel(world.client, CH0).unwrap();
+        channels.report_stopped_instance(engine, os, ch.gpu, ch.instance.address, 48, 1)
+    };
+    recover_ch0(&mut world, 13);
+    recover_ch0(&mut world, 13);
+    assert!(report(&mut world).is_some());
+    let params = ChannelParams::workload(2, 0, SHARE);
+    assert_eq!(world.channel(TSG, NEW, &params).0, 0);
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(world.client, NEW, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let channels = &world.node.classes.channels;
+    let [old, new] = [CH0, NEW].map(|h| channels.channel(world.client, h).unwrap());
+    assert_eq!((old.enabled, new.enabled), (false, true));
+    assert!(report(&mut world).is_none());
+    let channels = &world.node.classes.channels;
+    assert!(!channels.stop_confirmed(new.gpu, new.instance.address));
+}
+
+/// A channel that was allocated after the stop and never started does not hold up the report. A second
+/// recovery in its place would keep the stopped channel off at the next schedule of the group.
+#[test]
+fn a_channel_that_never_started_does_not_hold_up_a_report() {
+    const NEW: u32 = CH1 + 0x100;
+    let (mut world, _) = notifier_world();
+    recover_ch0(&mut world, 13);
+    let params = ChannelParams::workload(2, 0, SHARE);
+    assert_eq!(world.channel(TSG, NEW, &params).0, 0);
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(world.client, NEW, true));
+    let ch = channels.channel(world.client, CH0).unwrap();
+    let (gpu, inst) = (ch.gpu, ch.instance.address);
+    let (engine, os) = (&mut world.engine, &mut world.os);
+    let reported = channels.report_stopped_instance(engine, os, gpu, inst, 48, 1);
+    assert!(reported.is_some());
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let channels = &world.node.classes.channels;
+    let enabled = [CH0, NEW].map(|h| channels.channel(world.client, h).unwrap().enabled);
+    assert_eq!(enabled, [true; 2]);
 }
 
 /// A channel whose disable failed can be loaded again after the preempt. The recovery does not

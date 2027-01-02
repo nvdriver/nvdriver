@@ -4809,6 +4809,56 @@ mod tests {
         }
     }
 
+    /// The request to stop a channel says MMU_NACK (warp error `0x20`) only if there is no other error,
+    /// because it is dropped then for the MMU fault. The place is the one of the other error. "Multiple
+    /// warp errors" (bit 2) of an SM with an MMU_NACK is none.
+    #[test]
+    fn an_mmu_nack_hides_no_other_error() {
+        const NACK: (u32, u32) = (HERE + 0x730, 0x20);
+        // (errors, Xid, warp ESR of the request, GPC and TPC of the detail)
+        let cases: [(&[(u32, u32)], u32, u32, u32); 21] = [
+            (&[NACK], 13, 0x20, 0x12),
+            (&[(HERE + 0x7b0, 0x20)], 13, 0x20, 0x12),
+            (&[NACK, (HERE + 0x734, 4)], 13, 0x20, 0x12),
+            (
+                &[NACK, (HERE + 0x7b0, 0x20), (THERE + 0x730, 0x20)],
+                13,
+                0x20,
+                0x12,
+            ),
+            // Another warp error: on the other SM, on a later TPC, on an earlier one.
+            (&[NACK, (HERE + 0x7b0, 0xe)], 13, 0xe, 0x12),
+            (&[(HERE + 0x730, 0xe), (HERE + 0x7b0, 0x20)], 13, 0xe, 0x12),
+            (&[NACK, (THERE + 0x7b0, 0xf)], 13, 0xf, 0x23),
+            (&[(HERE + 0x730, 0xe), (THERE + 0x730, 0x20)], 13, 0xe, 0x12),
+            // A `trap` on the same SM, the other SM and another TPC; an error in a trap handler.
+            (&[NACK, (HERE + 0x734, 0x20)], 13, 0, 0x12),
+            (&[NACK, (HERE + 0x7b4, 0x20)], 13, 0, 0x12),
+            (&[NACK, (THERE + 0x734, 0x20)], 13, 0, 0x23),
+            (&[NACK, (HERE + 0x734, 0x104)], 13, 0, 0x12),
+            // Bit 2 of an SM without an MMU_NACK.
+            (&[NACK, (HERE + 0x7b4, 4)], 13, 0, 0x12),
+            // PROP, ZCULL, SETUP, PES, PE, MPC and the front end.
+            (&[NACK, (GPC1 + 0x420, 1)], 13, 0, 0x1f),
+            (&[NACK, (GPC1 + 0x900, 1)], 13, 0, 0x1f),
+            (&[NACK, (GPC1 + 0x824, 1)], 13, 0, 0x1f),
+            (&[NACK, (GPC1 + 0x3038, 1)], 13, 0, 0x1f),
+            (&[NACK, (HERE + 0x84, 1)], 13, 0, 0x12),
+            (&[NACK, (THERE + 0x430, 1)], 13, 0, 0x23),
+            (&[NACK, (0x40_4000, 1)], 13, 0, 0x12),
+            // An uncorrectable ECC error has its own Xid.
+            (&[NACK, (THERE + 0x358, 0x2000)], 48, 0, 0x23),
+        ];
+        for (errors, xid, warp_esr, place) in cases {
+            let mut gpu = error_gpu(errors, &[], Ok(0));
+            let found = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+            assert_eq!(found.fatal_xid_code(), Some(xid), "{errors:x?}");
+            assert_eq!(found.requested_warp_esr(), warp_esr, "{errors:x?}");
+            assert_eq!(found.gpc_detail >> 24, place, "{errors:x?}");
+            assert!(gpu.errors.is_empty(), "{errors:x?}");
+        }
+    }
+
     /// The PE error behind an unread TPC word is reported before the cleanup of all resets it. The
     /// reset and enable bits are no error.
     #[test]

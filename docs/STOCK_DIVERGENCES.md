@@ -3165,6 +3165,25 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Status**: Open. Handler and helpers are unwired in production; `gp100_cilp` defaults off and its parameter and
   production opt-in wiring are deferred.
 
+### SD-2825d: a later error of a stopped channel does not replace Xid 48 in the error notifier
+
+- **Stock:** the last error wins. The error recovery of 580.178.04 (`_nv053789rm`, then `_nv053785rm`) does not ask if
+  the channel already had an error. It writes the error notifier of each channel of the group again (`_nv042146rm`,
+  `_nv042148rm`, `_nv046720rm`), and `_nv046736rm` stores the new code over the old one.
+- **nvdriver:** after an Xid 48 (uncorrectable ECC error) the notifier keeps 48 until the channel starts again. The time
+  and the engine are those of the later error. The log has a line for each error. An Xid 13 and an Xid 48 of one context
+  that wait together for the recovery are one request: Xid 48, with the place of the ECC error (the first one, if
+  several TPCs have one; stock logs each). When the sweep of a
+  recovery for another Xid finds an uncorrectable ECC error in the channel that it stops, it queues an Xid 48 for that
+  channel: the log gets a second line, and the notifier changes from the first code to 48. If the first recovery
+  confirmed the stop and no channel of the group started since, the Xid 48 is only reported: it does not stop, preempt
+  or reset anything again, and does not turn on a PGRAPH interrupt that the storm breaker turned off.
+- **Why:** the ECC error is the one that a program must not run on after. A shader error that follows it can be its result.
+- **Stock's likely reason:** guess: a stopped channel seldom has a second error, so no rule was made for it.
+- **Suspect it when:** the error notifier of a channel says 48 and the last Xid of that channel in the log is another one.
+- **Code:** `src/nvidia/src/rmapi/channel.rs` (`notify_rc_group`, comment `Stock divergence SD-2825d`).
+- **Status:** open.
+
 ## Timer
 
 ### SD-5220: Non-GPL adapter fallbacks for pre-6.9 primary-GPU detection, jiffy-backed nano timers, and coarse monotonic clock

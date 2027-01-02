@@ -16656,6 +16656,38 @@ unsafe fn rc_recover_fault_inner(
                 return u32::from(second);
             }
         }
+        // An ECC error of a channel that a recovery already stopped, such as one that its own sweep
+        // found, needs only its report. A second recovery would pause the other programs again, or reset
+        // the graphics engine again. A start of the channel in between takes the confirmation away.
+        // SAFETY: the lock serializes the node and the engine pool; both borrows end with this block.
+        if deferred && xid_code == nv_rs_core::gpu::rc_recovery::xid::DOUBLE_BIT_ECC {
+            let table = &mut (*ptr).classes.channels;
+            if let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id)
+                && engine.runtime_gen == expected_runtime_gen
+                && let Some((chid, tsg, _, notified)) = table.report_stopped_instance(
+                    engine,
+                    &mut KernelOs,
+                    gpu_id,
+                    inst_ptr,
+                    xid_code,
+                    1, // NV2080_ENGINE_TYPE_GRAPHICS
+                )
+            {
+                let gr_reset = crate::rmapi_engine::is_gr_reset_in_flight(engine.pci);
+                let (gr, fecs, status) = engine.rc_diag_snapshot(gr_reset);
+                for (out, value) in [(ch_out, chid), (tsg_out, tsg)] {
+                    if !out.is_null() {
+                        ptr::write(out, value);
+                    }
+                }
+                if !diag_out.is_null() {
+                    ptr::write(diag_out, gr);
+                    ptr::write(diag_out.add(1), fecs);
+                    ptr::write(diag_out.add(2), status);
+                }
+                return notified;
+            }
+        }
         // The interrupt could only guess the group of a context-switch timeout. Under this one hold
         // of the RMAPI lock neither the instance nor the hardware group id changes its owner
         // between the check and the teardown. SAFETY: the lock serializes the node and the engine
@@ -16682,6 +16714,7 @@ unsafe fn rc_recover_fault_inner(
             false
         };
         let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
+        follow_up_faults.ecc_reported = xid_code == nv_rs_core::gpu::rc_recovery::xid::DOUBLE_BIT_ECC;
         let (
             stale,
             eng_runtime_gen,

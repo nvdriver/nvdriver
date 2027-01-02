@@ -30,6 +30,7 @@
 use crate::fifo::{self, RamfcParameters};
 use crate::gpu::cilp_preempt::ComputePreemptMode;
 use crate::gpu::legacy_hal::chip::ChipId;
+use crate::gpu::rc_recovery::xid;
 use crate::gpu::sm_errors::{self, SmError, SmErrorWords};
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
@@ -2379,6 +2380,11 @@ pub struct Channel {
     pub(super) roots: Option<usize>,
     pub notifier: Option<Notifier>,
     pending_xid: Option<XidNotification>,
+    /// A recovery wrote Xid 48 to the notifier, and the channel did not start again since. Each later
+    /// error of the stopped channel writes 48 again (stock divergence SD-2825d).
+    ecc_error: bool,
+    /// The channel was switched on at least once, or a try to do so was made: it can have run.
+    started: bool,
     /// A recovery turned the channel off and confirmed that its whole group left the hardware, and
     /// the channel did not start again since. `enabled` alone does not say that: a recovery clears
     /// it first.
@@ -2480,11 +2486,12 @@ pub fn restarts() -> u64 {
 impl Channel {
     /// Records that the channel was switched on or off. Either way no enable is owed any more,
     /// and a pending compute-preemption restore no longer applies.
-    /// A confirmed stop of the time before a start says nothing about the channel after it.
+    /// The errors and the confirmed stop of the time before a start say nothing about the channel after it.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         self.enable_owed = false;
         self.compute_preemption_restore_pending = false;
+        self.ecc_error &= !enabled;
         self.stop_confirmed &= !enabled;
         self.stopped_by_mmu_fault &= !enabled;
     }
@@ -2496,6 +2503,8 @@ impl Channel {
         if self.stop_confirmed {
             self.restart = RESTARTS.fetch_add(1, Ordering::AcqRel) + 1;
         }
+        self.started = true;
+        self.ecc_error = false;
         self.stop_confirmed = false;
         self.stopped_by_mmu_fault = false;
     }
@@ -4110,6 +4119,8 @@ impl<A: RmAlloc> Table<A> {
             roots,
             notifier,
             pending_xid: None,
+            ecc_error: false,
+            started: false,
             stop_confirmed: false,
             stopped_by_mmu_fault: false,
             restart: 0,
@@ -6894,6 +6905,48 @@ impl<A: RmAlloc> Table<A> {
         Some((fault_chid, group_id, runlist, delivery.written))
     }
 
+    /// Reports `xid_code` for a channel that a recovery already stopped, as the end of
+    /// [`Self::rc_recover_by_instance`] does, and leaves the hardware alone: there is nothing left to
+    /// stop, and other channels can run on the engine by now. `None` if the stop of its group is not
+    /// confirmed or a channel of the group started again.
+    pub fn report_stopped_instance(
+        &mut self,
+        engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        instance_address: u64,
+        xid_code: u32,
+        engine_type: u16,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let (client, group, chid, runlist) = self
+            .channels
+            .iter()
+            .flatten()
+            .find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.stop_confirmed)
+            .map(|ch| (ch.client, ch.group, ch.id, ch.runlist))?;
+        // Another channel of the group can have started again without this one. One that never started, as a
+        // channel allocated after the stop, has nothing to stop: a recovery for it would only hold this channel
+        // off longer.
+        if !self
+            .members(client, group)
+            .all(|ch| ch.stop_confirmed || !ch.started)
+        {
+            return None;
+        }
+        let group_id = self.group(client, group)?.id;
+        self.keep_sm_errors(engine, gpu, instance_address);
+        let mut delivery = XidDelivery::default();
+        self.notify_rc_group(
+            engine,
+            os,
+            gpu,
+            (client, group),
+            (xid_code, engine_type, None),
+            &mut delivery,
+        );
+        Some((chid, group_id, runlist, delivery.written))
+    }
+
     /// Attempts queued notifications before runtime invalidation, consuming each queue marker.
     /// Pending counts sysmem writes handed to the DMA-unmap retry worker.
     pub fn notify_retiring_fault_groups(
@@ -6925,7 +6978,7 @@ impl<A: RmAlloc> Table<A> {
         (xid_code, engine_type, fault_chid): (u32, u16, Option<u32>),
         delivery: &mut XidDelivery,
     ) {
-        let xid = XidNotification {
+        let mut xid = XidNotification {
             time: engine.timestamp(gpu),
             code: xid_code,
             engine_type,
@@ -6941,6 +6994,13 @@ impl<A: RmAlloc> Table<A> {
             ch.stopped_by_mmu_fault |= stop_confirmed
                 && Some(ch.id) == fault_chid
                 && xid_code == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
+            // Stock divergence SD-2825d: a later error of a stopped channel does not hide its ECC error.
+            ch.ecc_error |= xid_code == xid::DOUBLE_BIT_ECC;
+            xid.code = if ch.ecc_error {
+                xid::DOUBLE_BIT_ECC
+            } else {
+                xid_code
+            };
             let Some(notifier) = ch.notifier else {
                 continue;
             };
@@ -8534,6 +8594,8 @@ mod unit_tests {
                 roots: None,
                 notifier: None,
                 pending_xid: None,
+                ecc_error: false,
+                started: false,
                 stop_confirmed: false,
                 stopped_by_mmu_fault: false,
                 restart: 0,
@@ -8947,6 +9009,8 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
+            started: false,
             stop_confirmed: false,
             stopped_by_mmu_fault: false,
             restart: 0,
@@ -9257,6 +9321,8 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
+            started: false,
             stop_confirmed: false,
             stopped_by_mmu_fault: false,
             restart: 0,
@@ -9505,6 +9571,8 @@ mod unit_tests {
                 roots: None,
                 notifier: None,
                 pending_xid: None,
+                ecc_error: false,
+                started: false,
                 stop_confirmed: false,
                 stopped_by_mmu_fault: false,
                 restart: 0,
@@ -9765,6 +9833,8 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
+            started: false,
             stop_confirmed: false,
             stopped_by_mmu_fault: false,
             restart: 0,
@@ -9853,6 +9923,8 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
+            started: false,
             stop_confirmed: false,
             stopped_by_mmu_fault: false,
             restart: 0,
@@ -10217,6 +10289,8 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
+            started: false,
             stop_confirmed: false,
             stopped_by_mmu_fault: false,
             restart: 0,
@@ -10270,6 +10344,8 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
+            started: false,
             stop_confirmed: false,
             stopped_by_mmu_fault: false,
             restart: 0,
@@ -10406,6 +10482,8 @@ mod unit_tests {
                     entries: 16,
                     notifier: None,
                     pending_xid: None,
+                    ecc_error: false,
+                    started: false,
                     stop_confirmed: false,
                     stopped_by_mmu_fault: false,
                     restart: 0,

@@ -48,12 +48,22 @@ class MmuFaultLine(unittest.TestCase):
                 "NVRM: Xid (PCI:0000:0a:00.0): 13, Channel 00000008, TSG 3, "
                 f"ExDetail 0xdeadbe0000 warp_esr=0x10100 (inst=0x12345000 {TAIL}",
                 # Requests that find no channel to stop. An MMU_NACK belongs to the Xid 31 of its fault: no Xid.
-                # An MMU fault keeps its line. The others get none, as before.
+                # An MMU fault keeps its own line.
                 "recover xid=13 info=0x20",
                 "NVRM: GPU 0000:0a:00.0: inst=0x12345000 warp_esr=0x20: "
                 "MMU_NACK, the answer to a cancelled MMU fault, stops no channel",
+                # No context was read: instance 0, and no recovery is asked for.
+                "NVRM: GPU 0000:0a:00.0: inst=0x0 warp_esr=0x20: "
+                "MMU_NACK, the answer to a cancelled MMU fault, stops no channel",
                 "recover xid=13 info=0xe",
+                "NVRM: Xid (PCI:0000:0a:00.0): 13, no channel to stop, ExDetail 0xdeadbe0000 warp_esr=0xe",
                 "recover xid=48 info=0x20",
+                "NVRM: Xid (PCI:0000:0a:00.0): 48, no channel to stop, ExDetail 0xdeadbe0000 warp_esr=0x20",
+                # An Xid 32 and an Xid 80 hold the PBDMA registers.
+                "recover xid=32 info=0x4",
+                "NVRM: Xid (PCI:0000:0a:00.0): 32, no channel to stop, pbdma_mask=0x4 intr0=0xde intr1=0xadbe0000",
+                "recover xid=80 info=0x4",
+                "NVRM: Xid (PCI:0000:0a:00.0): 80, no channel to stop, pbdma_mask=0x4 intr0=0xde intr1=0xadbe0000",
                 "recover xid=31 info=0x10100",
                 f"NVRM: Xid (PCI:0000:0a:00.0): 31, {TEXT} (info=0x10100 inst=0x12345000) "
                 "stops no channel: its channel is gone or started again since",
@@ -61,8 +71,11 @@ class MmuFaultLine(unittest.TestCase):
                 "recover xid=31 info=0x10100",
                 f"NVRM: GPU 0000:0a:00.0: another fault of a channel that its Xid 31 stopped: {TEXT} "
                 "(info=0x10100 inst=0x12345000)",
+                # On a GP104, and on a GPU that is gone, 0x20 is a warp error of its own.
                 "recover xid=13 info=0x20",
+                "NVRM: Xid (PCI:0000:0a:00.0): 13, no channel to stop, ExDetail 0xdeadbe0000 warp_esr=0x20",
                 "recover xid=13 info=0x20",
+                "NVRM: Xid (PCI:0000:0a:00.0): 13, no channel to stop, ExDetail 0xdeadbe0000 warp_esr=0x20",
                 "recover xid=13 info=0x20",
                 "recover xid=13 info=0xe",
             ],
@@ -139,13 +152,16 @@ int main(void)
     }
     gone = true;
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0x20, 5, &retry, NULL) == 0);
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0, 0xdeadbe0000ull, 13, 0x20, 5, &retry, NULL) == 0);
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0xe, 5, &retry, NULL) == 0);
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 48, 0x20, 5, &retry, NULL) == 0);
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 32, 0x4, 5, &retry, NULL) == 0);
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 80, 0x4, 5, &retry, NULL) == 0);
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 31, 0x10100, 5, &retry, NULL) == 0);
     second = true;
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 31, 0x10100, 5, &retry, NULL) == 0);
     second = false;
-    /* On a GP104 0x20 is a warp error of its own, and a gone request of it logs nothing, as each other one.
+    /* On a GP104 0x20 is a warp error of its own, and a gone request of it logs its Xid, as each other one.
      * The same for a GPU that is gone. */
     nv_rs_rmapi_gpu_nodes[1].boot0 = 0x134000a1;
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0x20, 5, &retry, NULL) == 0);
