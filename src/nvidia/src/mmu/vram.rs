@@ -2401,6 +2401,23 @@ mod tests {
     }
 
     #[test]
+    fn ga100_startup_uses_the_stock_heap_reservation() {
+        use crate::gpu::{chip_arch::BootId, fb_heap_gmc};
+
+        let boot = BootId::decode(0, 0x17000000);
+        let profile = boot.profile().unwrap();
+        let usable = 40 << 30;
+        let extra = fb_heap_gmc::stock_extra_context(profile.family, profile.boot42_impl, usable);
+        assert_eq!(extra, Some(0));
+
+        // 43 MiB fixed, 85 MiB of PTEs, 448 KiB of runlists and a 512 KiB access map.
+        assert_eq!(
+            fb_heap_gmc::reserved_heap(usable, 0x8_0000, extra.unwrap()),
+            0x80f_0000
+        );
+    }
+
+    #[test]
     fn kepler_fb_bytes_sums_only_the_ptop_fbpa_count() {
         const KEPLER_REGS: &[(u32, u32)] = &[
             (0x0002_2438, 0x1),

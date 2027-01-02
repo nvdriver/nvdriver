@@ -8508,11 +8508,9 @@ mod tests {
         assert_eq!(client_extent, 42_342_547_456);
         assert!(client_extent > 42_336_256_000);
 
-        // Preserve #1172's GA100 detection in ga10x.rs for ce_pce_lce_update / ce_class_db.
-        let gpu = include_str!("../../kernel/ga10x.rs");
-        assert!(gpu.contains(
-            "p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl == 0"
-        ));
+        // Preserve #1172's GA100 detection in gsp_runtime_plan.rs for the copy-engine selection.
+        let runtime_plan = include_str!("gsp_runtime_plan.rs");
+        assert!(runtime_plan.contains("p.family == ArchFamily::Ampere && p.boot42_impl == 0"));
     }
 
     #[test]
@@ -10544,8 +10542,15 @@ mod tests {
         );
         // the kernel sends it at boot on GA100 before the class DB sync, which then decides the exposed engines
         let glue = include_str!("../../kernel/ga10x.rs");
-        assert!(glue.contains("self.ce_pce_lce_update();"));
-        assert!(glue.contains("self.mem.ce_class_db = ga100"));
+        assert!(glue.contains("Stage::CopyPceLce => self.ce_pce_lce_update(),"));
+        assert!(glue.contains("self.mem.ce_class_db = copy != CopySetup::Legacy;"));
+        let plan = include_str!("gsp_runtime_plan.rs");
+        assert!(plan.contains("provider(Stage::CopyPceLce)?;"));
+        assert!(plan.contains("provider(Stage::CopyClassDatabase)?;"));
+        assert!(
+            plan.find("provider(Stage::CopyPceLce)?;").unwrap()
+                < plan.find("provider(Stage::CopyClassDatabase)?;").unwrap()
+        );
     }
 
     #[test]

@@ -5603,215 +5603,228 @@ impl Ga10xGpu {
         self.host_page_size = pci.page_size;
         // GSP boot succeeded and the existing owner has obtained these facts.
         unsafe { (*self.gsp).observe_startup(&pci, &info) };
-        let ga100 = self.boot_id().profile().is_some_and(|p| {
-            p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl == 0
-        });
+        use nv_rs_core::gpu::gsp_runtime_plan::{CopySetup, Stage, StartupPlan, TelemetrySetup};
+        let plan = StartupPlan::for_existing_boot(self.boot_id(), self.gmc());
+        let arch = self.boot_id().arch_family();
         let has_pma = info.pma != Default::default();
         let r580_pma = has_pma && !self.gmc();
-        let r580_access_map = if r580_pma {
-            self.user_register_access_map(&info)?
-        } else {
-            0
-        };
-        self.query_gr_buffer_info(&info)?;
-        let arch = self.boot_id().arch_family();
-        let v3 = arch.map(|f| f.mmu_format()) == Some(nv_rs_core::gpu::chip_arch::MmuFormat::Ver3);
-        let (gr_global_bytes, gr_global_max_align) =
-            fw::gr_global_vram_footprint(&self.gr_size, &self.gr_align);
-        let ctx = self.ctx_sizes();
-        let gr_ctx_bytes = fw::align_up(ctx[0], 0x1000)
-            + fw::align_up(ctx[1], 0x1000)
-            + fw::align_up(ctx[2], 0x1000);
-        // the stock CPU-RM's reserved heap where it is modeled: the default kernel-side area withholds the same
-        // (stock divergence SD-177). The access map it includes is GSP-RM's answer; without one the area keeps its
-        // own sizing.
-        let usable = info.heap_limit.saturating_add(1).saturating_sub(info.heap_base);
-        let stock_extra = self
-            .boot_id()
-            .profile()
-            .and_then(|p| nv_rs_core::gpu::fb_heap_gmc::stock_extra_context(p.family, p.boot42_impl, usable));
-        let early_access_map = match stock_extra {
-            Some(_) if r580_pma => Some(r580_access_map),
-            Some(_) => self.user_register_access_map(&info).ok(),
-            None => None,
-        };
-        let stock_reserved_heap = match (stock_extra, early_access_map) {
-            (Some(extra), Some(map)) => nv_rs_core::gpu::fb_heap_gmc::reserved_heap(usable, map, extra),
-            _ => 0,
-        };
-        let pool = crate::ga10x_mem::PoolFootprint {
-            gr_global_bytes,
-            gr_global_max_align,
-            gr_ctx_bytes,
-            has_display: !self.display_fused_off(),
-            stock_reserved_heap,
-        };
-        self.sys.open(self.pci, self.host_page_size)?;
-        let zero_fb = !self.gsp.is_null()
-            && fw::is_zero_fb_family(unsafe { (*self.gsp).fw_family })
-            && info.fb_length == 0;
-        if zero_fb {
-            self.mem
-                .init_zero_fb(self.pci, info, v3, pool.has_display, &mut self.sys)?;
-        } else {
-            self.mem
-                .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
-            // The 580 GSP-RM path does not decode a region table (`pma` all zero); Turing's stock CPU-RM total memory
-            // still follows from its heap range and `turing_total_from_usable`.
-            self.mem.turing_580_total = self.mem.info.pma == Default::default()
-                && arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
-            if self.mem.turing_580_total {
-                self.mem.cap_client_to_stock_total();
-            }
-        }
-        self.mem
-            .record_ad102_580_total(pci.device, self.gmc(), early_access_map);
-        self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
-        if r580_pma {
-            self.mem.access_map = r580_access_map;
-            self.mem.pma_extra_context =
-                nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE;
-        } else if has_pma {
-            self.mem.access_map = match early_access_map {
-                Some(map) => map,
-                None => self.user_register_access_map(&info)?,
-            };
-            use nv_rs_core::gpu::{chip_arch::ArchFamily, fb_heap_gmc};
-            self.mem.pma_extra_context = match arch {
-                Some(ArchFamily::Blackwell2) => fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE,
-                Some(ArchFamily::Turing) => fb_heap_gmc::TURING_CONTEXT_RESERVE,
-                _ => 0,
-            };
-            if arch == Some(ArchFamily::Turing) {
-                // The context reserve makes stock's reserved heap larger than the kernel-side pool of `init`.
-                self.mem.cap_client_to_stock_total();
-            }
-        }
-        // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
-        self.mem.ce_class_db = ga100
-            || matches!(
-            arch,
-            Some(
-                nv_rs_core::gpu::chip_arch::ArchFamily::Turing
-                    | nv_rs_core::gpu::chip_arch::ArchFamily::Ada
-                    | nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2
-            )
-        );
-        ga10x_gsp::note(
-            self.pci,
-            b"heap split: user video memory from, to, kernel-side from, to\0",
-            self.mem.client_base,
-            self.mem.client_last,
-            self.mem.int_floor,
-            self.mem.int_top,
-        );
-        if self.mem.pma_total() != 0 {
-            ga10x_gsp::note(
-                self.pci,
-                b"heap split: stock CPU-RM heap size\0",
-                self.mem.pma_total(),
-                0,
-                0,
-                0,
-            );
-        }
-        if zero_fb {
-            ga10x_gsp::note(
-                self.pci,
-                b"ZERO_FB: BAR1 VRAM identity window disabled; using coherent sysmem pool\0",
-                self.mem.int_floor,
-                self.mem.int_top.saturating_sub(self.mem.int_floor),
-                0,
-                0,
-            );
-        } else {
-            crate::ga10x_mem::bar1_identity(self)?;
-            crate::ga10x_bar2::open(self);
-        }
-        self.alloc_gr_global_buffers()?;
-        self.device_info()?;
-        self.pci_device_id = pci.device;
-        self.pci_subsys_vendor = pci.subsystem_vendor;
-        self.pci_subsys_device = pci.subsystem_device;
-        self.class_list_580_boot(&pci)?;
-        // Allocate 64 KiB Display Instance Memory in VRAM (`instmemGetSize_v03_00`) and register
-        // with GSP-RM via `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (`0x2080_0a49`, 24 B).
-        if !self.display_fused_off()
-            && let Some(pa) = self.mem.alloc(0x1_0000, 0x1_0000)
-        {
-            let _ = self.mem.fill(pa, 0, 0x1_0000);
-            if self.fb_flush().is_err() {
-                self.mem.free(pa, 0x1_0000);
-            } else {
-                let mut p = [0u8; 24];
-                let _ = fw::wr64(&mut p, 0x00, pa);
-                let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
-                let _ = fw::wr32(
-                    &mut p,
-                    0x10,
-                    if self.mem.zero_fb {
-                        nv_rs_core::gpu::kchan::ADDR_SYSMEM
+        let mut r580_access_map = 0;
+        let mut zero_fb = false;
+        plan.execute(|stage| {
+            match stage {
+                Stage::PrepareMemory => {
+                    r580_access_map = if r580_pma {
+                        self.user_register_access_map(&info)?
                     } else {
-                        nv_rs_core::gpu::kchan::ADDR_FBMEM
-                    },
-                );
-                let _ = fw::wr32(&mut p, 0x14, nv_rs_core::gpu::kchan::MEMORY_UNCACHED);
-                let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-                let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
-                let note_rc = match rc {
-                    Ok(0) => 0u64,
-                    Ok(st) => u64::from(st),
-                    Err((e, _)) => e as u64,
-                };
-                ga10x_gsp::note(
-                    self.pci,
-                    b"display instmem: pa, size, rc\0",
-                    pa,
-                    0x1_0000,
-                    note_rc,
-                    0,
-                );
-                self.settle_display_instmem(pa, rc);
+                        0
+                    };
+                    self.query_gr_buffer_info(&info)?;
+                }
+                Stage::SystemMemory => self.sys.open(self.pci, self.host_page_size)?,
+                Stage::Memory { v3, copy } => {
+                    let (gr_global_bytes, gr_global_max_align) =
+                        fw::gr_global_vram_footprint(&self.gr_size, &self.gr_align);
+                    let ctx = self.ctx_sizes();
+                    let gr_ctx_bytes = fw::align_up(ctx[0], 0x1000)
+                        + fw::align_up(ctx[1], 0x1000)
+                        + fw::align_up(ctx[2], 0x1000);
+                    // the stock CPU-RM's reserved heap where it is modeled: the default kernel-side area withholds the same
+                    // (stock divergence SD-177). The access map it includes is GSP-RM's answer; without one the area keeps its
+                    // own sizing.
+                    let usable = info.heap_limit.saturating_add(1).saturating_sub(info.heap_base);
+                    let stock_extra = self
+                        .boot_id()
+                        .profile()
+                        .and_then(|p| nv_rs_core::gpu::fb_heap_gmc::stock_extra_context(p.family, p.boot42_impl, usable));
+                    let early_access_map = match stock_extra {
+                        Some(_) if r580_pma => Some(r580_access_map),
+                        Some(_) => self.user_register_access_map(&info).ok(),
+                        None => None,
+                    };
+                    let stock_reserved_heap = match (stock_extra, early_access_map) {
+                        (Some(extra), Some(map)) => {
+                            nv_rs_core::gpu::fb_heap_gmc::reserved_heap(usable, map, extra)
+                        }
+                        _ => 0,
+                    };
+                    let pool = crate::ga10x_mem::PoolFootprint {
+                        gr_global_bytes,
+                        gr_global_max_align,
+                        gr_ctx_bytes,
+                        has_display: !self.display_fused_off(),
+                        stock_reserved_heap,
+                    };
+                    // SAFETY: boot_rm owns the live GSP and checks the pointer before reading its family.
+                    zero_fb = !self.gsp.is_null()
+                        && fw::is_zero_fb_family(unsafe { (*self.gsp).fw_family })
+                        && info.fb_length == 0;
+                    if zero_fb {
+                        self.mem
+                            .init_zero_fb(self.pci, info, v3, pool.has_display, &mut self.sys)?;
+                    } else {
+                        self.mem
+                            .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
+                        // The 580 GSP-RM path does not decode a region table (`pma` all zero); Turing's stock CPU-RM total memory
+                        // still follows from its heap range and `turing_total_from_usable`.
+                        self.mem.turing_580_total = self.mem.info.pma == Default::default()
+                            && arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
+                        if self.mem.turing_580_total {
+                            self.mem.cap_client_to_stock_total();
+                        }
+                    }
+                    self.mem
+                        .record_ad102_580_total(pci.device, self.gmc(), early_access_map);
+                    self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
+                    if r580_pma {
+                        self.mem.access_map = r580_access_map;
+                        self.mem.pma_extra_context =
+                            nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE;
+                    } else if has_pma {
+                        self.mem.access_map = match early_access_map {
+                            Some(map) => map,
+                            None => self.user_register_access_map(&info)?,
+                        };
+                        use nv_rs_core::gpu::{chip_arch::ArchFamily, fb_heap_gmc};
+                        self.mem.pma_extra_context = match arch {
+                            Some(ArchFamily::Blackwell2) => fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE,
+                            Some(ArchFamily::Turing) => fb_heap_gmc::TURING_CONTEXT_RESERVE,
+                            _ => 0,
+                        };
+                        if arch == Some(ArchFamily::Turing) {
+                            // The context reserve makes stock's reserved heap larger than the kernel-side pool of `init`.
+                            self.mem.cap_client_to_stock_total();
+                        }
+                    }
+                    // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
+                    self.mem.ce_class_db = copy != CopySetup::Legacy;
+                    ga10x_gsp::note(
+                        self.pci,
+                        b"heap split: user video memory from, to, kernel-side from, to\0",
+                        self.mem.client_base,
+                        self.mem.client_last,
+                        self.mem.int_floor,
+                        self.mem.int_top,
+                    );
+                    if self.mem.pma_total() != 0 {
+                        ga10x_gsp::note(
+                            self.pci,
+                            b"heap split: stock CPU-RM heap size\0",
+                            self.mem.pma_total(),
+                            0,
+                            0,
+                            0,
+                        );
+                    }
+                }
+                Stage::Bar1 => {
+                    if zero_fb {
+                        ga10x_gsp::note(
+                            self.pci,
+                            b"ZERO_FB: BAR1 VRAM identity window disabled; using coherent sysmem pool\0",
+                            self.mem.int_floor,
+                            self.mem.int_top.saturating_sub(self.mem.int_floor),
+                            0,
+                            0,
+                        );
+                    } else {
+                        crate::ga10x_mem::bar1_identity(self)?;
+                        crate::ga10x_bar2::open(self);
+                    }
+                }
+                Stage::Graphics => self.alloc_gr_global_buffers()?,
+                Stage::DeviceInfo => {
+                    self.device_info()?;
+                    self.pci_device_id = pci.device;
+                    self.pci_subsys_vendor = pci.subsystem_vendor;
+                    self.pci_subsys_device = pci.subsystem_device;
+                    self.class_list_580_boot(&pci)?;
+                }
+                Stage::Display => {
+                    // Allocate 64 KiB Display Instance Memory in VRAM (`instmemGetSize_v03_00`) and register
+                    // with GSP-RM via `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (`0x2080_0a49`, 24 B).
+                    if !self.display_fused_off()
+                        && let Some(pa) = self.mem.alloc(0x1_0000, 0x1_0000)
+                    {
+                        let _ = self.mem.fill(pa, 0, 0x1_0000);
+                        if self.fb_flush().is_err() {
+                            self.mem.free(pa, 0x1_0000);
+                        } else {
+                            let mut p = [0u8; 24];
+                            let _ = fw::wr64(&mut p, 0x00, pa);
+                            let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
+                            let _ = fw::wr32(
+                                &mut p,
+                                0x10,
+                                if self.mem.zero_fb {
+                                    nv_rs_core::gpu::kchan::ADDR_SYSMEM
+                                } else {
+                                    nv_rs_core::gpu::kchan::ADDR_FBMEM
+                                },
+                            );
+                            let _ = fw::wr32(&mut p, 0x14, nv_rs_core::gpu::kchan::MEMORY_UNCACHED);
+                            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+                            let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
+                            let note_rc = match rc {
+                                Ok(0) => 0u64,
+                                Ok(st) => u64::from(st),
+                                Err((e, _)) => e as u64,
+                            };
+                            ga10x_gsp::note(
+                                self.pci,
+                                b"display instmem: pa, size, rc\0",
+                                pa,
+                                0x1_0000,
+                                note_rc,
+                                0,
+                            );
+                            self.settle_display_instmem(pa, rc);
+                        }
+                    }
+                }
+                Stage::Telemetry(mode) => {
+                    if mode == TelemetrySetup::SuppressedForGmc {
+                        // the PMGR/CLK/PERF telemetry controls are not in the open 615 headers: their 615 layouts are not
+                        // verified, so they are not sent to GSP-RM 615
+                        ga10x_gsp::note(
+                            self.pci,
+                            b"gmc: telemetry (PMGR/CLK/PERF/thermal controls) off: their GMCAPI-release layouts are not verified\0",
+                            0,
+                            0,
+                            0,
+                            0,
+                        );
+                    } else {
+                        self.init_telemetry();
+                    }
+                }
+                Stage::CopyPceLce => self.ce_pce_lce_update(),
+                Stage::CopyClassDatabase => {
+                    self.ce_class_db();
+                    // Only copy-engine flags affect copy-engine admission.
+                    self.mem.ce_stubbed =
+                        nv_rs_core::gpu::gsp_split_turing::stubbed_without_runlist_flags(
+                            self.mem.ce_stubbed,
+                            &self.mem.info.engine_caps,
+                            &self.runlist_valid,
+                        );
+                    ga10x_gsp::note(
+                        self.pci,
+                        b"runlists COPY0, COPY1, COPY4; copy engines not exposed (mask)\0",
+                        u64::from(self.runlist[9]),
+                        u64::from(self.runlist[0xa]),
+                        u64::from(self.runlist[0xd]),
+                        u64::from(self.mem.ce_stubbed),
+                    );
+                }
+                Stage::Events => {
+                    // events are an optimization (libcuda falls back to its own timeouts): a failure only turns them off
+                    if let Err(e) = crate::ga10x_events::setup(self) {
+                        ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
+                    }
+                }
             }
-        }
-        if self.gmc() {
-            // the PMGR/CLK/PERF telemetry controls are not in the open 615 headers: their 615 layouts are not
-            // verified, so they are not sent to GSP-RM 615
-            ga10x_gsp::note(
-                self.pci,
-                b"gmc: telemetry (PMGR/CLK/PERF/thermal controls) off: their GMCAPI-release layouts are not verified\0",
-                0,
-                0,
-                0,
-                0,
-            );
-        } else {
-            self.init_telemetry();
-        }
-        if ga100 {
-            self.ce_pce_lce_update();
-        }
-        if self.mem.ce_class_db {
-            self.ce_class_db();
-            // Only copy-engine flags affect copy-engine admission.
-            self.mem.ce_stubbed = nv_rs_core::gpu::gsp_split_turing::stubbed_without_runlist_flags(
-                self.mem.ce_stubbed,
-                &self.mem.info.engine_caps,
-                &self.runlist_valid,
-            );
-            ga10x_gsp::note(
-                self.pci,
-                b"runlists COPY0, COPY1, COPY4; copy engines not exposed (mask)\0",
-                u64::from(self.runlist[9]),
-                u64::from(self.runlist[0xa]),
-                u64::from(self.runlist[0xd]),
-                u64::from(self.mem.ce_stubbed),
-            );
-        }
-        // events are an optimization (libcuda falls back to its own timeouts): a failure only turns them off
-        if let Err(e) = crate::ga10x_events::setup(self) {
-            ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
-        }
+            Ok::<(), i32>(())
+        })?;
         // optional (`uvm_kchan=1`): a failure only leaves the GPU without the UVM kernel channel
         crate::uvm_kchan::bring_up(self);
         // opt-in (`ga10x_nvlink=probe`) and read-only, and the last request of `boot_rm`: skipped once a request went
