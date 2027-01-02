@@ -560,7 +560,8 @@ fi
 # stock nvidia-drm is loaded, so it runs before the modules below. The nodes tell whether it worked: it skips them
 # without an error when nvidia_rs did not register nvidia-caps. A boot goes on without them.
 /usr/local/sbin/nvidia-rs-bind-dev-nodes --bind --only nvidiactl || true
-if [ ! -c /dev/nvidia-caps/nvidia-cap1 ] || [ ! -c /dev/nvidia-caps/nvidia-cap2 ]; then
+if [ ! -c /dev/nvidia-caps/nvidia-cap1 ] || [ ! -c /dev/nvidia-caps/nvidia-cap2 ] ||
+    [ ! -c /dev/nvidia-caps/nvidia-cap4323 ]; then
     echo "nvidia-rs-boot: the /dev/nvidia-caps nodes are missing or incomplete;" \
         "CUDA may start without its MIG monitor session" >&2
 fi

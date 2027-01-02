@@ -142,7 +142,13 @@ class DesktopStockModulesTests(unittest.TestCase):
                     helper = work / "sbin/nvidia-rs-bind-dev-nodes"
                     helper.write_text(f"#!/bin/sh\necho \"caps $*\" >> /work/steps\nexit {status}\n")
                     helper.chmod(0o755)
-                    proc = _run_boot_loader(work, sandbox_bind_usr_local_sbin_args(work / "sbin"))
+                    mounts = sandbox_bind_usr_local_sbin_args(work / "sbin")
+                    if status == 0:
+                        # The helper can succeed without a registered major. Leave only cap4323 missing.
+                        mounts = [*mounts, "--dir", "/dev/nvidia-caps",
+                                  "--symlink", "/dev/null", "/dev/nvidia-caps/nvidia-cap1",
+                                  "--symlink", "/dev/null", "/dev/nvidia-caps/nvidia-cap2"]
+                    proc = _run_boot_loader(work, mounts)
                     self.assertEqual(proc.returncode, 0, proc.stderr)
                     steps = (work / "steps").read_text().splitlines()
                     at = steps.index("caps --bind --only nvidiactl")
