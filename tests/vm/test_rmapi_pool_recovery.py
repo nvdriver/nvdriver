@@ -22,6 +22,7 @@ class PoolRecovery(unittest.TestCase):
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#define U64_MAX UINT64_MAX
 typedef uint64_t u64;
 struct page { int dummy; };
 struct pool_cfg { int kind; };
@@ -39,7 +40,8 @@ static u64 pool;
 #define LIST_HEAD(name) int name
 #define mutex_lock(lock) ((void)0)
 #define mutex_unlock(lock) ((void)0)
-#define nv_rs_ho_pool_detach_locked(...) 0
+static u64 failed_chunk;
+#define nv_rs_ho_pool_detach_locked(...) failed_chunk
 #define nv_rs_ho_chunk_free_list(...) 0
 #define nv_rs_alloc_reg_pool_popped(pages) (retired += (pages))
 #define nv_rs_sysmem_pool_len() pool
@@ -87,6 +89,11 @@ int main(void)
     assert(attempts == 1 && freed == 0);
 
     attempts = freed = 0;
+    pool = 3;
+    failed_chunk = 4;
+    assert(!nv_rs_rmapi_free_idle_pooled(4, true) && pool == 3);
+    assert(nv_rs_rmapi_free_idle_pooled(4, false) && pool == 0);
+    failed_chunk = freed = 0;
     pool = 64;
     nv_rs_pool_claims[NV_RS_POOL_WB] = 4;
     nv_rs_pool_credit[NV_RS_POOL_WB] = 4;

@@ -275,11 +275,12 @@ impl AllocLedger {
     ) -> Option<u64> {
         let target =
             self.pool_trim_target(count, map_pages, pool_reuse, pool_pages, total_max, mem_max)?;
+        let claim_before = self.pool_claim;
         if !self.reserve(count, false, pool_reuse, target, total_max, mem_max) {
             return None;
         }
         if !self.reserve_map(map_pages, false, target, total_max, mem_max) {
-            self.unreserve(count, false);
+            self.unreserve_with_claim(count, false, self.pool_claim - claim_before);
             return None;
         }
         Some(target)
@@ -360,8 +361,8 @@ impl AllocLedger {
     ///
     /// The count and the map are charged one after the other against the same ledger, so the target has to leave room
     /// for both: with a reusing request the count's pages cancel against the unclaimed pool beside them - the driver
-    /// side after both admissions is `empty_pool_driver + T + map_pages` - and with a fresh one they do not, so it is
-    /// `empty_pool_driver + count + T + map_pages`. At an empty pool the count is fresh either way, which is what the
+    /// side after both admissions is `empty_pool_driver + unclaimed_pool(T) + map_pages` - and with a fresh one they do not, so it is
+    /// `empty_pool_driver + count + unclaimed_pool(T) + map_pages`. At an empty pool the count is fresh either way, which is what the
     /// guard below tests. `empty_pool_driver` counts the pages in-flight reservations have claimed: those are already
     /// reserved, and trimming the pool frees the page from the pool, not the reservation.
     pub const fn pool_trim_target(
@@ -393,7 +394,7 @@ impl AllocLedger {
         // fresh one's stay beside it.
         let count_beside = if pool_reuse { 0 } else { count };
         // The largest pool at which the request still fits `mem_max`: after the trim the driver side is
-        // `empty_pool_driver + count_beside + unclaimed_pool(T) + map_pages`, and unclaimed_pool(T) is T here.
+        // `empty_pool_driver + count_beside + unclaimed_pool(T) + map_pages`, where unclaimed_pool(T) is T minus existing claims.
         let for_mem = mem_max
             .saturating_sub(count_beside)
             .saturating_sub(map_pages)
@@ -408,6 +409,7 @@ impl AllocLedger {
         } else {
             for_total
         };
+        let target = target.saturating_add(self.pool_claim);
         if target >= pool_pages {
             // The pool is already at or under the target: trimming has nothing to offer, so there was never room
             // for the request at this pool. Refuse rather than trim to a target the pool already satisfies.
@@ -1827,7 +1829,9 @@ mod tests {
         // 59 charged + 2 reserved + 2 + 2 = 65 against mem_max 64: trimming cannot help
         assert_eq!(ledger.pool_trim_target(2, 2, true, 3, 1000, 64), None);
         // a request that does fit still gets a target, so the guard is not simply refusing everything
-        assert_eq!(ledger.pool_trim_target(1, 1, true, 3, 1000, 64), Some(2));
+        assert_eq!(ledger.pool_trim_target(1, 1, true, 4, 1000, 64), Some(3));
+        assert_eq!(ledger.pool_trim_target(1, 1, false, 4, 64, 1000), Some(2));
+        assert_eq!(ledger.pool_trim_target(1, 1, true, 3, 1000, 64), None);
     }
 
     /// CodeRabbit on #699 (round seventeen): a request the budget refuses with an empty pool is answered before the
@@ -1887,6 +1891,17 @@ mod tests {
         slots[2] = None;
         assert_eq!(ledger.free_slot_index(&slots), Some(2));
         assert!(ledger.has_free_slot(&slots));
+    }
+
+    #[test]
+    fn trim_target_includes_existing_claims_under_both_limits() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 1];
+        ledger.insert(&mut slots, 0x1000, 30, 30, 0, false).unwrap();
+        assert!(ledger.reserve(32, false, true, 64, 128, 128));
+        assert_eq!(ledger.pool_trim_target(16, 2, true, 64, 128, 256), Some(62));
+        assert_eq!(ledger.reserve_for_trim(16, 2, true, 64, 256, 128), Some(62));
+        assert_eq!(ledger.pool_claim(), 48);
     }
 
     #[test]
@@ -2095,7 +2110,7 @@ mod tests {
         assert!(!ledger.reserve_map(2, false, 96, 1000, 96));
         ledger.unreserve(64, false);
         // Reuse trim target = 94; chunk detach removes 64-page chunk -> 32 pages remain pooled.
-        assert_eq!(ledger.pool_trim_target(64, 2, 96, 1000, 96), Some(94));
+        assert_eq!(ledger.pool_trim_target(64, 2, true, 96, 1000, 96), Some(94));
         // Attempt 1: can_reuse = false (only 32 pooled < 64); fresh 64 fits, 2-page map fails.
         assert!(ledger.reserve(64, false, false, 32, 1000, 96));
         assert!(!ledger.reserve_map(2, false, 32, 1000, 96));

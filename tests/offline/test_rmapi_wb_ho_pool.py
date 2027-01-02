@@ -584,17 +584,12 @@ static unsigned int get_order(unsigned long size)
         order++;
     return order;
 }
-/* Runs once inside `kvmalloc()`: the first point after `os_alloc_pages` admission where the
- * allocation lock is released and another thread can drain a pool the admission counted. */
-static void (*g_on_kvmalloc)(void);
+/* Run once when admission publishes its claims and releases the allocation lock. */
+static void (*g_after_admission)(void);
+static bool is_power_of_2(unsigned long n) { return n != 0 && (n & (n - 1)) == 0; }
 static void *kvmalloc(size_t sz, gfp_t gfp)
 {
-    void (*hook)(void) = g_on_kvmalloc;
     (void)gfp;
-    if (hook) {
-        g_on_kvmalloc = NULL;
-        hook();
-    }
     return malloc(sz);
 }
 static void kvfree(const void *p) { free((void *)p); }
@@ -756,6 +751,10 @@ static bool nv_rs_alloc_reg_reserve_map(u64 map_pages, bool user_pinned, u64 poo
     (void)total_max;
     (void)memory_max;
     g_ledger_map_reserved += map_pages;
+    if (g_after_admission) {
+        g_on_mutex_unlock = g_after_admission;
+        g_after_admission = NULL;
+    }
     return true;
 }
 static bool nv_rs_alloc_reg_insert(struct nv_rs_rmapi_alloc *alloc, u64 pages, u64 res_pages,
@@ -910,13 +909,12 @@ static void nv_rs_sysmem_pool_push_pages(struct page **pages, u64 count, int ret
             __free_page(pages[i]);
     }
 }
-static u64 nv_rs_rmapi_trim_page_pools_impl(unsigned long target, bool preserve_claims);
 
 /* SLICE_POOL */
 
 /* SLICE_O0_POP */
 
-static u64 nv_rs_rmapi_trim_page_pools_impl(unsigned long target, bool preserve_claims)
+static u64 nv_rs_rmapi_trim_page_pools_impl(unsigned long target, bool preserve_claims, u64 limit)
 {
     u64 keep, freed = 0;
 
@@ -924,7 +922,7 @@ static u64 nv_rs_rmapi_trim_page_pools_impl(unsigned long target, bool preserve_
     keep = preserve_claims ? nv_rs_pool_claims[NV_RS_POOL_WB] : 0;
     if (target < keep)
         target = (unsigned long)keep;
-    while (g_wb_o0_pages > (u64)target) {
+    while (g_wb_o0_pages > (u64)target && freed < limit) {
         struct page *page;
 
         (void)nv_rs_sysmem_pool_pop_batch(&page, 1);
@@ -938,31 +936,27 @@ static u64 nv_rs_rmapi_trim_page_pools_impl(unsigned long target, bool preserve_
 
 /* SLICE_TRIM */
 
-static bool nv_rs_rmapi_pool_fit_fresh(u64 need, bool user_pinned)
+static bool nv_rs_alloc_reg_admits_at_an_empty_pool(u64 count, u64 map_pages, u64 total_max, u64 mem_max)
 {
-    u64 total_pool, used, room, target;
-    (void)user_pinned;
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    total_pool = nv_rs_rmapi_total_pool_pages();
-    used = g_ledger_live + g_ledger_reserved + g_ledger_map_reserved + need;
-    if (used > g_ledger_memory_max) {
-        mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        return false;
-    }
-    room = g_ledger_memory_max - used;
-    target = room + g_ledger_pool_claim;
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    if (total_pool <= target)
-        return true;
-    return nv_rs_rmapi_trim_pools_to(target, total_pool, true) ||
-           nv_rs_rmapi_trim_pools_to(target, nv_rs_rmapi_total_pool_pages(), false);
+    u64 used = g_ledger_live + g_ledger_reserved + g_ledger_map_reserved + count + map_pages;
+    return used <= total_max && used <= mem_max;
 }
 
-static bool nv_rs_rmapi_pool_fit_memory_max(u64 count, u64 map_pages, bool can_reuse)
+static bool nv_rs_alloc_reg_reserve_slot(void)
 {
-    if (!can_reuse)
-        return nv_rs_rmapi_pool_fit_fresh(count + map_pages, false);
-    return nv_rs_rmapi_pool_fit_fresh(map_pages, false);
+    return g_reg_next_tok < REG_SLOTS;
+}
+
+static bool nv_rs_alloc_reg_reserve_for_trim(u64 count, u64 map_pages, bool reuse, u64 pool,
+                                             u64 total_max, u64 mem_max, u64 *target)
+{
+    if (!nv_rs_alloc_reg_admits_at_an_empty_pool(count, map_pages, total_max, mem_max))
+        return false;
+    *target = min_t(u64, total_max, mem_max) - g_ledger_live - g_ledger_reserved -
+              g_ledger_map_reserved - map_pages - (reuse ? 0 : count) + g_ledger_pool_claim;
+    if (*target >= pool || !nv_rs_alloc_reg_reserve(count, false, reuse, *target, total_max, mem_max))
+        return false;
+    return nv_rs_alloc_reg_reserve_map(map_pages, false, *target, total_max, mem_max);
 }
 
 /* SLICE_DESTROY */
@@ -1038,6 +1032,10 @@ static void race_alloc(void)
 {
     g_race_status = nv_rs_rmapi_os_alloc_pages(g_race_count, PAGE_SIZE, false, g_race_cache, &g_race_token);
     g_race_hook_ran = true;
+}
+static void __attribute__((unused)) race_fill_slots(void)
+{
+    g_reg_next_tok = REG_SLOTS;
 }
 static void race_alloc_after_first_pop(void)
 {
@@ -1211,7 +1209,7 @@ static void reset_all(void)
     g_wb_o0_pages = 0;
     memset(g_wb_o0_stack, 0, sizeof(g_wb_o0_stack));
     memset(g_o0_pages, 0, sizeof(g_o0_pages));
-    g_on_kvmalloc = NULL;
+    g_after_admission = NULL;
     g_on_o9_alloc = NULL;
     g_on_free_page = NULL;
     g_on_mutex_unlock = NULL;
@@ -1768,6 +1766,7 @@ int main(void)
     reset_all();
     {
         u64 tok_o0_only = 0, tok_mixed = 0;
+        size_t limit;
 
         /* 8a. 16-page WB alloc served 100% from order-0 WB pool reports o0_pooled=16. */
         for (size_t i = 0; i < 16; i++)
@@ -1793,6 +1792,55 @@ int main(void)
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 && g_wb_o0_pages == 0,
               "sc8b: both WB pools consumed cleanly");
         nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_mixed], 50);
+
+        /* 8c. A 64 KiB GPU page takes fresh aligned runs even when the pools could cover it. */
+        reset_all();
+        push_chunk(&nv_rs_wb_ho_pool, 0, 32);
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, 0x10000, false, 0, &tok_mixed) == 0,
+              "sc8c: 64 KiB-page alloc succeeds");
+        CHECK(g_last_telem.ho_pooled == 0 && g_last_telem.o0_pooled == 0 &&
+              g_last_telem.fresh == 32 && nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
+              "sc8c: 64 KiB-page alloc leaves the pools alone");
+        CHECK(page_to_pfn(g_reg_allocs[tok_mixed]->pages[0]) % 16 == 0 &&
+              page_to_pfn(g_reg_allocs[tok_mixed]->pages[16]) % 16 == 0,
+              "sc8c: 64 KiB runs are naturally aligned");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_mixed], 32);
+        /* Without a free chunk of that order it fails whole: single pages would not be aligned. */
+        g_fail_sub_orders = true;
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, 0x10000, false, 0, &tok_mixed) == NV_RS_STATUS_NO_MEMORY,
+              "sc8c: 64 KiB-page alloc fails without an aligned chunk");
+        g_fail_sub_orders = false;
+        /* A second chunk that does not come gives the first one back, and the reservation with it. */
+        limit = ((g_fresh_next + 15) & ~(size_t)15) + 16;
+        g_fresh_limit = limit;
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, 0x10000, false, 0, &tok_mixed) == NV_RS_STATUS_NO_MEMORY,
+              "sc8c: 64 KiB-page alloc fails on its second chunk");
+        CHECK(g_ledger_live == 0 && g_ledger_reserved == 0 && g_fresh_limit == limit + 16,
+              "sc8c: the first chunk and the reservation are returned");
+        g_fresh_limit = FRESH_ARENA_PAGES;
+        /* A split or oversized GPU page is refused, and one that is no power of two or below the kernel's. */
+        CHECK(nv_rs_rmapi_os_alloc_pages(24, 0x10000, false, 0, &tok_mixed) == NV_RS_STATUS_NOT_SUPPORTED &&
+              nv_rs_rmapi_os_alloc_pages(1024, 0x400000, false, 0, &tok_mixed) == NV_RS_STATUS_NOT_SUPPORTED &&
+              nv_rs_rmapi_os_alloc_pages(1, 0, false, 0, &tok_mixed) == NV_RS_STATUS_NOT_SUPPORTED,
+              "sc8c: split, oversized and zero GPU pages are refused");
+        CHECK(nv_rs_rmapi_os_alloc_pages(4, 0x3000, false, 0, &tok_mixed) == NV_RS_STATUS_NOT_SUPPORTED &&
+              nv_rs_rmapi_os_alloc_pages(1, 0x800, false, 0, &tok_mixed) == NV_RS_STATUS_NOT_SUPPORTED,
+              "sc8c: 12 KiB and 2 KiB GPU pages are refused");
+        /* 2 MiB is the largest: one aligned run of 512. */
+        CHECK(nv_rs_rmapi_os_alloc_pages(512, 0x200000, false, 0, &tok_mixed) == 0 &&
+              page_to_pfn(g_reg_allocs[tok_mixed]->pages[0]) % 512 == 0 &&
+              g_reg_allocs[tok_mixed]->pages[511] == g_reg_allocs[tok_mixed]->pages[0] + 511,
+              "sc8c: a 2 MiB GPU page is one aligned run");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_mixed], 512);
+        reset_all();
+        push_chunk(&nv_rs_wb_ho_pool, 0, 32);
+        /* At a full budget the pooled pages do not admit it: they are not the pages it will hold. */
+        g_ledger_memory_max = 32;
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, 0x10000, false, 0, &tok_mixed) == 0 && g_ledger_live == 32 &&
+              nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
+              "sc8c: 64 KiB-page alloc at a full budget takes the pool's room, not its pages");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_mixed], 32);
+        g_ledger_memory_max = 1024;
         CHECK(check_invariants("sc8 done") == 0, "sc8 done invariants");
     }
 
@@ -2548,7 +2596,7 @@ int main(void)
         push_chunk(&nv_rs_pat_pool, 0, 512);
         push_chunk(&nv_rs_pat_pool, 512, 256);
         g_race_ho_pool = &nv_rs_pat_pool;
-        g_on_kvmalloc = race_drain_order8_and_budget;
+        g_after_admission = race_drain_order8_and_budget;
         g_may_release_script = rel_rc;
         g_may_release_script_len = ARRAY_SIZE(rel_rc);
         CHECK(nv_rs_rmapi_os_alloc_pages(768, PAGE_SIZE, false, 2, &tok) == NV_RS_STATUS_NO_MEMORY,
@@ -2571,7 +2619,8 @@ int main(void)
         u64 tok = 0;
 
         reset_all();
-        g_reg_next_tok = REG_SLOTS;
+        /* A competing allocation consumes the last slot after preflight. */
+        g_after_admission = race_fill_slots;
         g_may_release_script = rel_rc;
         g_may_release_script_len = ARRAY_SIZE(rel_rc);
         CHECK(nv_rs_rmapi_os_alloc_pages(16, PAGE_SIZE, false, 2, &tok) == NV_RS_STATUS_NO_MEMORY,
@@ -2665,7 +2714,7 @@ int main(void)
             g_fresh_next = FRESH_ARENA_PAGES - cases[c].fresh_room;
             g_race_o0_keep = prefix;
             g_race_hook_ran = false;
-            g_on_kvmalloc = race_drain_o0_on_kvmalloc;
+            g_after_admission = race_drain_o0_on_kvmalloc;
 
             CHECK(nv_rs_rmapi_os_alloc_pages(count, PAGE_SIZE, false, 0, &tok) == 0,
                   "sc12f: succeeds only by reusing the pooled order-9 chunks");
@@ -3037,7 +3086,7 @@ int main(void)
         CHECK(nv_rs_ho_pool_can_reuse(pool, count, 0) == (fresh == 0), "sc12l: only 768 pages are covered");
         g_race_cache = cache;
         g_race_count = 256;
-        g_on_kvmalloc = race_alloc_after_first_pop;
+        g_after_admission = race_alloc_after_first_pop;
         CHECK(nv_rs_rmapi_os_alloc_pages(count, PAGE_SIZE, false, cache, &tok) == 0, "sc12l: the request succeeds");
         CHECK(g_race_hook_ran && g_race_status == NV_RS_STATUS_NO_MEMORY,
               "sc12l: the other request came in between and found nothing");
@@ -3125,7 +3174,7 @@ int main(void)
             g_reclaim_stalled = true;
             g_race_cache = cases[c / 2].same_pool ? cache : 2 - cache;
             g_race_count = cases[c / 2].other;
-            g_on_kvmalloc = race_alloc;
+            g_after_admission = race_alloc;
             CHECK(nv_rs_rmapi_os_alloc_pages(claimed, PAGE_SIZE, false, cache, &tok) == 0,
                   "sc12n: the claimed request succeeds");
             CHECK(g_race_hook_ran && g_race_status == NV_RS_STATUS_NO_MEMORY,
@@ -3226,7 +3275,7 @@ int main(void)
         g_fresh_limit = 0;
         g_reclaim_stalled = true;
         g_race_ho_pool = pool;
-        g_on_kvmalloc = race_scrub_during_first_pop;
+        g_after_admission = race_scrub_during_first_pop;
         CHECK(nv_rs_rmapi_os_alloc_pages(512, PAGE_SIZE, false, cache, &tok) == 0, "sc12q: the request succeeds");
         CHECK(g_race_hook_ran && g_last_telem.ho_pooled == 512 && g_last_telem.fresh == 0, "sc12q: both chunks used");
         CHECK(g_ledger_live == 512 && g_ledger_reserved == 0 && g_ledger_pool_claim == 0 &&
@@ -3428,7 +3477,7 @@ class RmapiWbHoPoolTests(unittest.TestCase):
         self.assertIn("nv_rs_wb_ho_note_gpu_change(dropped_gsp_gpu, -1);", gpu_add)
         gpu_remove = self._extract(
             text,
-            r"^static void nv_rs_rmapi_node_gpu_remove_dev\(.*?^\}",
+            r"^static int nv_rs_rmapi_node_gpu_remove_dev\(.*?^\}",
             "nv_rs_rmapi_node_gpu_remove_dev",
         )
         self.assertIn("nv_rs_wb_ho_take_gpu_node_locked(&nv_rs_rmapi_gpu_nodes[minor],", gpu_remove)
@@ -3454,6 +3503,10 @@ class RmapiWbHoPoolTests(unittest.TestCase):
             "nv_rs_rmapi_warn_leaked and nv_rs_rmapi_alloc_destroy",
         )
         slice_alloc = self._extract(
+            text,
+            r"^static bool nv_rs_rmapi_admits_at_an_empty_pool\(.*?^static bool nv_rs_rmapi_record_slot_ready\(.*?^\}",
+            "allocation preflight",
+        ) + "\n" + self._extract(
             text,
             r"^static void nv_rs_rmapi_unreserve_alloc_parts\(.*?^u32 nv_rs_rmapi_os_alloc_pages\(.*?^\}",
             "nv_rs_rmapi_os_alloc_pages and unreserve helpers",
