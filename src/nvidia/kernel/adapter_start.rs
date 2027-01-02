@@ -4331,6 +4331,36 @@ where
     }
 }
 
+/// Keep the temporary carve constraints out of the legacy runtime's stack frame.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn start_legacy_pmu_i2c(
+    lease: &GpuLease,
+    fw: &Result<LoadedPack, crate::firmware_pack::Error>,
+    probed_vram_bytes: Option<u64>,
+    vram_bytes: u64,
+) -> Result<crate::gp104_pmu_i2c::Session, crate::gp104_pmu_i2c::StartError> {
+    let pci = lease.pci_token();
+    let mut retired_pages =
+        crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::<u64>::new());
+    let mut reserved_ranges = crate::kernel_vec::AutoKernelVec(
+        crate::kernel_vec::KernelVec::<nv_rs_core::gpu::pmu_i2c::ReservedRange>::new(),
+    );
+    let constraints_ok = crate::rmapi_node::legacy_pmu_i2c_carve_constraints(
+        pci,
+        &mut retired_pages.0,
+        &mut reserved_ranges.0,
+    );
+    crate::gp104_pmu_i2c::Session::start(
+        lease,
+        fw,
+        probed_vram_bytes,
+        vram_bytes,
+        constraints_ok.then_some(retired_pages.0.as_slice()),
+        reserved_ranges.0.as_slice(),
+    )
+}
+
 /// Invalidates live telemetry in its own frame so the call's stack arguments stay out of
 /// [`boot_maxwell_pascal_pre_gsp_inner`].
 ///
@@ -4943,24 +4973,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let mut pmu_i2c_err: Option<i32> = None;
             let mut pmu_i2c = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
                 (Some(_), Some(fw)) => {
-                    let mut retired_pages =
-                        crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::<u64>::new());
-                    let mut reserved_ranges = crate::kernel_vec::AutoKernelVec(
-                        crate::kernel_vec::KernelVec::<nv_rs_core::gpu::pmu_i2c::ReservedRange>::new(),
-                    );
-                    let constraints_ok = crate::rmapi_node::legacy_pmu_i2c_carve_constraints(
-                        pci,
-                        &mut retired_pages.0,
-                        &mut reserved_ranges.0,
-                    );
-                    let res = crate::gp104_pmu_i2c::Session::start(
-                        lease,
-                        fw,
-                        probed_vram_bytes,
-                        vram_bytes,
-                        constraints_ok.then_some(retired_pages.0.as_slice()),
-                        reserved_ranges.0.as_slice(),
-                    );
+                    let res = start_legacy_pmu_i2c(lease, fw, probed_vram_bytes, vram_bytes);
                     match res {
                         Ok(session) => Some(session),
                         Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
