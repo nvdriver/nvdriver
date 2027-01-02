@@ -717,8 +717,8 @@ fn whole_cacheable_req(class: u32, cmd: u32, params: &[u8]) -> bool {
             0x2080_0111 | 0x2080_0119 | 0x2080_0131 | 0x2080_013f | 0x2080_0156 | 0x2080_0169
             | 0x2080_0170 | 0x2080_017e | 0x2080_01a4 | 0x2080_01e6 | 0x2080_1206 | 0x2080_1213
             | 0x2080_1315 | 0x2080_1352 | 0x2080_1363 | 0x2080_1364 | 0x2080_1701 | 0x2080_1801
-            | 0x2080_1803 | 0x2080_182a | 0x2080_182b | 0x2080_1830 | 0x2080_183c | 0x2080_2a09
-            | 0x2080_2a0a | 0x2080_3601 | 0x2080_8162 | 0x2080_a084 => true,
+            | 0x2080_1803 | 0x2080_182b | 0x2080_1830 | 0x2080_183c | 0x2080_2a09 | 0x2080_2a0a
+            | 0x2080_3601 | 0x2080_8162 | 0x2080_a084 => true,
             0x2080_1227 => {
                 params.len() >= 41 && params[24..40].iter().all(|&b| b == 0) && params[40] == 0
             }
@@ -1226,6 +1226,38 @@ mod tests {
                 cache.lookup(0x2080, cmd, &mut block),
                 Lookup::Miss(None)
             ));
+        }
+    }
+
+    #[test]
+    fn pcie_atomics_queries_reach_the_handler_for_each_peer() {
+        use crate::rmapi::{gpu::CMD_PCIE_GPU_ATOMICS as CMD, providers::bif, status};
+
+        let mut cache = RmCtrlCache::new();
+        let mut atomics = bif::Atomics::new();
+        // The GB203 captures queried two different subdevices. Stress one cache here
+        // with changing local replies and two peer IDs. Flags 0x40048 fail the 0x20400 mask.
+        for (kind, peer, expected) in [
+            (0, 0, status::OK),
+            (0, 0, status::OK),
+            (2, 0x300, NOT_SUPPORTED),
+            (2, 0x100, NOT_SUPPORTED),
+            (0, 0, status::OK),
+        ] {
+            let mut params = [0; bif::ATOMICS_PARAMS];
+            wr32(&mut params, 0, kind);
+            wr32(&mut params, 4, peer);
+            let mut reply = params;
+            assert_eq!(cache.lookup(0x2080, CMD, &mut params), Lookup::Miss(None));
+            assert_eq!(params, reply);
+            if expected == status::OK {
+                atomics.records[0].1 += 1;
+                wr32(&mut reply, 12, atomics.records[0].1);
+            }
+            let result = bif::supported_gpu_atomics(&atomics, &mut params);
+            assert_eq!(result, expected);
+            cache.note_answer(0x2080, CMD, None, result.0, Some(&mut params));
+            assert_eq!(params, reply);
         }
     }
 
