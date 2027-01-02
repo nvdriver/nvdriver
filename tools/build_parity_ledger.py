@@ -869,7 +869,8 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
 #
 # Inherited loops: a `for _ in 0..N` loop with one of INHERITED_READ_HINTS and one of
 # MMIO_POLL_HINTS. Discovery, the text they run on, and _has_verified_bus_loss_exit are
-# unchanged, so these rows cannot change status. That verifier is a heuristic: it accepts
+# unchanged. The strict view below also recognizes single and paired legacy_hal reads
+# followed immediately by the exact readability check and return. The inherited heuristic accepts
 # any `if .. == u32::MAX .. { .. break|return .. }` in the body without checking which value
 # is compared, whether the check is reached, or which loop the exit leaves.
 #
@@ -892,9 +893,14 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
 # N is one Rust integer literal: decimal, 0x, 0o or 0b digits with `_`, and optionally an
 # integer type suffix (`10_000`, `10_000u32`, `0x2710`). A name or an expression is not.
 # A is a path or integer, or one call of a path on a path or integer (`u64::from(REG)`).
+# In the let form, the whole condition can instead be the fully qualified
+# nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v). Require its unique definition
+# to reject the all-ones sentinel and the PRI error prefix before certifying that form.
 # The let form also accepts the free call `pci_read32_checked(pci, A)` when A is a
 # path or integer, as used by the GV100 BAR1 helpers. The same first-statement,
 # bound and sentinel-exit constraints apply; other free-call forms remain MISSING.
+# The method call also permits `let Ok(v) = ... else { break; };` followed by the
+# identical sentinel test. A failed read must exit the loop immediately.
 # EXIT is `break`, `return`, or `return` with a path or one call of a path on a path. No
 # `break`, `continue` or `return` may appear inside A or the return operand.
 #
@@ -925,8 +931,10 @@ _CHECKED_FREE_READ = rf"pci_read32_checked\s*\(\s*pci\s*,\s*{_NAME}\s*\)"
 _PLAIN_EXIT = rf"(?:break|return(?:\s+{_NAME}(?:\s*\(\s*{_NAME}\s*\))?)?)"
 _PRI_ERROR = r"(?:\(\s*(?P=v)\s*>>\s*20\s*\)|(?P=v)\s*>>\s*20)\s*{op}\s*0xbad"
 _CANONICAL_LET = re.compile(
-    rf"\s*let\s+(?P<v>\w+)\s*=\s*(?:{_CHECKED_READ}|{_CHECKED_FREE_READ})\s*\?\s*;"
-    rf"\s*if\s+(?P=v)\s*==\s*{_MAX_LITERAL}(?:\s*\|\|\s*{_PRI_ERROR.format(op='==')})?"
+    rf"\s*let\s+(?:(?P<ok>Ok)\s*\(\s*)?(?P<v>\w+)(?(ok)\s*\))\s*=\s*"
+    rf"(?(ok){_CHECKED_READ}\s*else\s*\{{\s*break\s*;\s*\}}|(?:{_CHECKED_READ}|{_CHECKED_FREE_READ})\s*\?)\s*;"
+    rf"\s*if\s+(?:(?P=v)\s*==\s*{_MAX_LITERAL}(?:\s*\|\|\s*{_PRI_ERROR.format(op='==')})?"
+    r"|(?P<pri>nv_rs_core::gpu::bar0_poll::is_pri_fault_word\(\s*(?P=v)\s*\)))"
     rf"\s*\{{\s*{_PLAIN_EXIT}\s*(?:;\s*)?\}}"
 )
 _CANONICAL_MATCH_HEAD = re.compile(
@@ -950,8 +958,9 @@ def _has_canonical_checked_read_exit(loop_header: str, loop_body: str) -> bool:
     """True when the loop body starts with one of the two certified forms above."""
     if not _LITERAL_BOUND_LOOP.fullmatch(loop_header):
         return False
-    if _CANONICAL_LET.match(loop_body):
-        return True
+    bound = _CANONICAL_LET.match(loop_body)
+    if bound:
+        return bound["pri"] is None or _shared_pri_fault_helper_ok()
     head = _CANONICAL_MATCH_HEAD.match(loop_body)
     if not head:
         return False
@@ -973,18 +982,56 @@ _PRI_FAULT_EXIT = re.compile(
 )
 _PRI_FAULT_HELPER = re.compile(
     r"\bfn\s+is_pri_fault_word\(v: u32\)\s*->\s*bool\s*\{\s*v == u32::MAX"
-    r"(?:\s*\|\|\s*\(v & 0x[0-9a-f_]+\) == 0x[0-9a-f_]+)?\s*\}"
+    r"\s*\|\|\s*\(v & 0xfff0_0000\) == 0xbad0_0000\s*\}"
 )
 
 
-def _shared_pri_fault_helper_ok() -> bool:
-    """`gpu::bar0_poll::is_pri_fault_word` still returns true for u32::MAX on its own."""
-    path = ROOT / "src" / "nvidia" / "src" / "gpu" / "bar0_poll.rs"
+def _gpu_guard_ok(module: str, function: str, pattern: re.Pattern) -> bool:
+    """Require one definition with the reviewed sentinel predicate in the shared GPU module."""
+    path = ROOT / "src" / "nvidia" / "src" / "gpu" / (module + ".rs")
     if not path.is_file():
         return False
-    clean = strip_rust_comments(path.read_text(), mask_literals=True)
-    return len(re.findall(r"\bfn\s+is_pri_fault_word\b", clean)) == 1 and bool(
-        _PRI_FAULT_HELPER.search(clean)
+    clean = strip_rust_comments(path.read_text(), mask_literals=True, block_comment_gap=" ")
+    return len(re.findall(rf"\bfn\s+{function}\b", clean)) == 1 and bool(pattern.search(clean))
+
+
+def _shared_pri_fault_helper_ok() -> bool:
+    return _gpu_guard_ok("bar0_poll", "is_pri_fault_word", _PRI_FAULT_HELPER)
+
+
+# A failed legacy read becomes MAX. For the paired Falcon reads, either invalid
+# word must exit before the scrub state can be accepted or the loop can poll again.
+_LEGACY_PREDICATE = re.compile(
+    r"\bpub const fn readable_u32\(value: u32\) -> bool\s*\{"
+    r"\s*value != u32::MAX && value >> 20 != 0xbad\s*\}"
+)
+_LEGACY_READ = rf"io\.read32\({_NAME}(?:\s*\+\s*{_NAME})?\)\.unwrap_or\(u32::MAX\)"
+_LEGACY_EXIT = re.compile(
+    rf"\s*let\s+(?:(?P<v>\w+)\s*=\s*{_LEGACY_READ}|"
+    rf"\((?P<a>\w+),\s*(?P<b>\w+)\)\s*=\s*\(\s*{_LEGACY_READ},\s*{_LEGACY_READ},?\s*\))\s*;"
+    r"\s*if\s+!legacy_hal::readable_u32\((?(v)(?P=v)|(?P=a))\)"
+    r"(?(a)\s*\|\|\s*!legacy_hal::readable_u32\((?P=b)\))"
+    r"\s*\{\s*return\s+(?:false|Err\(-5\));\s*\}"
+)
+
+
+def _legacy_guard_ok(source: str) -> bool:
+    """Recognize the direct grouped import, rejecting shadow modules or aliases."""
+    # Accept only an unconditional file-level import from nv_rs_core::{..., gpu::{...}}.
+    group = re.match(r"(?:\s*use\s+[^;]+;)*?\s*use\s+nv_rs_core::\{\s*(?:[\w:]+,\s*)*gpu::\{", source)
+    if not group or re.search(r"\b(?:as|type|mod|struct|enum)\s+nv_rs_core\b", source):
+        return False
+    if len(re.findall(r"\blegacy_hal\b(?!\s*::\s*\w)", source)) != 1:
+        return False
+    body = _extract_balanced_brace_body(source, group.end() - 1)
+    if not body or ";" in body:
+        return False
+    # Only a top-level item in gpu::{...} names gpu::legacy_hal.
+    items = re.sub(r"\{[^{}]*\}", "{}", body)
+    if re.search(r"[{}]", items.replace("{}", "")):
+        return False
+    return "legacy_hal" in (item.strip() for item in items.split(",")) and _gpu_guard_ok(
+        "legacy_hal", "readable_u32", _LEGACY_PREDICATE
     )
 
 
@@ -1090,20 +1137,24 @@ def scan_mmio_poll_loops(source: str) -> list[tuple[int, bool]]:
         for start, brace, _header, body in _poll_loops(clean)
         if any(r in body for r in INHERITED_READ_HINTS)
     ]
-    loops = [(start, guarded) for start, _brace, guarded in inherited]
+    loops = {start: guarded for start, _brace, guarded in inherited}
     # The certified forms are matched token by token, so this view keeps the tokens on either
     # side of a block comment apart and hides literal contents.
     strict_at: list[int] = []
     strict = strip_rust_comments(
         source, mask_literals=True, block_comment_gap=" ", offsets=strict_at
     )
+    legacy = "legacy_hal::readable_u32" in strict and _legacy_guard_ok(strict)
     for start, brace, header, body in _poll_loops(strict, bound_by_value=True):
         start, brace = strict_at[start], strict_at[brace]
+        if (legacy and start in loops and re.fullmatch(rf"for\s+_\s+in\s+0\.\.\s*{_NAME}\s*\{{", header)
+                and _LEGACY_EXIT.match(body)):
+            loops[start] = True
         if any(start <= end and begin <= brace for begin, end, _guarded in inherited):
             continue
         if _CHECKED_READ_CALL.search(body):
-            loops.append((start, _has_canonical_checked_read_exit(header, body)))
-    return [(source.count("\n", 0, at) + 1, guarded) for at, guarded in sorted(loops)]
+            loops[start] = _has_canonical_checked_read_exit(header, body)
+    return [(source.count("\n", 0, at) + 1, guarded) for at, guarded in sorted(loops.items())]
 
 
 def _poll_row_ids(lines: list[int]) -> list[str]:
