@@ -33,6 +33,7 @@ Usage: gsp_log_decode.py gsp_logs [--fw gsp_tu10x.bin] [--ring LOGRM] [--last N]
 """
 import argparse
 import collections
+import functools
 import os
 import struct
 import sys
@@ -42,17 +43,24 @@ import sys
 # legal LibOS2 argument, so lost slots cannot be zero if a split is to keep zero-valued arguments.
 LOG_LOST_POISON = 0x4C4F_5354_0000_0001
 
+HDR = 24
+
 
 class TruncatedRing(ValueError):
     """The capture ends before a ring's declared payload."""
 
 
+def ring_header(hdr):
+    """(name, ring byte size, qwords lost) of one 24-byte stream header."""
+    size, lost = struct.unpack_from("<QQ", hdr, 8)
+    return hdr[:8].rstrip(b"\0").decode("ascii", "replace"), size, lost
+
+
 def rings(data):
     off = 0
-    while off + 24 <= len(data):
-        name = data[off:off + 8].rstrip(b"\0").decode("ascii", "replace")
-        size, lost = struct.unpack_from("<QQ", data, off + 8)
-        body = off + 24
+    while off + HDR <= len(data):
+        name, size, lost = ring_header(data[off:off + HDR])
+        body = off + HDR
         if body + size > len(data):
             raise TruncatedRing(f"{name}: declared {size} bytes, {len(data) - body} present")
         yield name, data[body:body + size], lost
@@ -103,10 +111,10 @@ def capture(path, failed=None):
     except TruncatedRing:
         pass  # the rings before the cut are still compared
     off, unchecked = 0, []
-    while off + 32 <= len(data):
-        name = data[off:off + 8].rstrip(b"\0").decode("ascii", "replace")
-        size, lost, put = struct.unpack_from("<QQQ", data, off + 8)
-        ring, cap = off + 24, (size >> 3) - 1
+    while off + HDR + 8 <= len(data):
+        name, size, lost = ring_header(data[off:off + HDR])
+        put = struct.unpack_from("<Q", data, off + HDR)[0]
+        ring, cap = off + HDR, (size >> 3) - 1
         off = ring + size
         if cap <= 0 or not put or off > len(data):
             continue
@@ -123,9 +131,13 @@ def capture(path, failed=None):
         _, _, q = _ring_reader(data[ring:off])
         _, _, q_again = _ring_reader(again)
         bad = {i for i in range(floor, put) if i < refilled or q(i) != q_again(i)}
+        packed = put >= 2 and 2 <= ((q(put - 2) >> 48) & 0xFF) <= RECORD_MAX_QWORDS
+        if now > put and not tail_verified(q_again, put, now, packed):
+            # the first read's `put` may be stale and point into a record: the qwords below it are not trusted
+            bad.update(range(max(floor, put - RECORD_MAX_QWORDS), put))
         for i in _whole_packed_records(q, q_again, put, floor, bad):
             if q(i) != LOG_LOST_POISON:
-                struct.pack_into("<Q", data, ring + 8 * (1 + i % cap), LOG_LOST_POISON)
+                struct.pack_into("<Q", data, ring + slot(i, cap), LOG_LOST_POISON)
                 lost += 1
         struct.pack_into("<Q", data, ring - 8, lost)
     if unchecked:
@@ -150,10 +162,29 @@ def log_intact_from(size, put, put_after):
     return min(put, max(0, put_after + in_flight - (size // 8 - 1)))
 
 
+def tail_verified(q, put, now, packed):
+    """Whether the records of a later read (`q` reads it, `now` is its `put`) end exactly at an earlier `put` when
+    walked back from `now`. A stale `put` inside a packed record is no boundary. An
+    unpacked ring is accepted when its word where the walk stops is a call site."""
+    end, meta = now, 0
+    while end >= put + 2:
+        meta = q(end - 2)
+        n = (meta >> 48) & 0xFF
+        if not 2 <= n <= RECORD_MAX_QWORDS:
+            break
+        end -= n
+    return end == put or (not packed and META_LO <= meta < META_HI)
+
+
+def slot(i, cap):
+    """Byte offset in a ring (after `put`) of absolute qword index `i`."""
+    return 8 * (1 + i % cap)
+
+
 def _ring_reader(ring):
     cap = (len(ring) >> 3) - 1
     put = struct.unpack_from("<Q", ring, 0)[0]
-    return cap, put, lambda i: struct.unpack_from("<Q", ring, 8 * (1 + i % cap))[0]
+    return cap, put, lambda i: struct.unpack_from("<Q", ring, slot(i, cap))[0]
 
 
 def records(ring, lost=0):
@@ -162,66 +193,111 @@ def records(ring, lost=0):
     if len(ring) < 24:
         return []
     cap, put, q = _ring_reader(ring)
-    floor = max(0, put - cap)
-    start = 0 if floor == 0 and lost == 0 else None
-    packed = False
+    recs, _, _ = RingCursor().advance(q, put, max(0, put - cap), lost)
+    return recs
+
+
+def walk(q, put, floor, stop=None, start=None, newest=None):
+    """Records ending after absolute qword `stop` (default `floor`), oldest first, raw (no `_vote`), and where
+    the walk ended and whether the ring is the packed format. `q(i)` reads absolute qword `i`; `floor` is the
+    oldest one readable, which a LibOS2 walk may peek below `stop` to find the previous record's end; `start`,
+    if known, is a qword where a record begins (an earlier `put`, or 0 of a ring that lost nothing); `newest`, if
+    known, is the timestamp of the record after `put`, which no record here may exceed."""
+    stop = floor if stop is None else max(stop, floor)
+    # Format comes from the intact metadata at `put`, including a resume below a poisoned tail.
+    packed = put >= stop + 2 and 2 <= (q(put - 2) >> 48) & 0xFF <= 22
     out = []
-    cur = put
-    ambiguous_from = put
-    done, packed_of, lo, known = [], [], put, True
-    while True:
-        # Format comes from the intact metadata at `cur`, including after a poisoned tail.
-        if cur >= floor + 2:
-            packed = 2 <= (q(cur - 2) >> 48) & 0xFF <= 22
-        while cur >= floor + 2:
-            ts, meta = q(cur - 1), q(cur - 2)
-            # a timestamp newer than the record after it: slots refilled since `put` was read
-            if (out or done) and ts > (out or done)[-1][0]:
-                break
-            if packed:
-                n = (meta >> 48) & 0xFF
-                if not 2 <= n <= 22 or cur < floor + n:
-                    break
-                task, site = meta >> 56, meta & 0xFFFF_FFFF_FFFF
-            else:
-                if not META_LO <= meta < META_HI:
-                    break
-                n, widest, unsure = _unpacked_len(q, cur, floor, ts, start)
-                if n is None:
-                    break
-                if widest > n:
-                    ambiguous_from = min(ambiguous_from, cur - widest)
-                task, site = (0xFF if unsure or cur > ambiguous_from else 0), meta
-            base = cur - n
-            args = [q(base + i) for i in range(n - 2)]
-            # A loss gap is marked per qword, so it can end inside a record.
-            if LOG_LOST_POISON in (ts, meta, *args):
-                break
-            out.append((ts, task, site, args))
-            cur = base
-        seg = _mark_fragments(out[::-1], lo, known, packed)[::-1]
-        done += seg
-        packed_of += [packed] * len(seg)
-        out = []
-        lo, known = _poison_floor(q, cur, floor)
-        if lo is None:
+    cur = ambiguous_from = put
+    while cur >= stop + 2:
+        ts, meta = q(cur - 1), q(cur - 2)
+        # a timestamp newer than the record after it: slots refilled since `put` was read
+        if newest is not None and ts > newest:
             break
-        cur = lo
-    done.reverse()
-    packed_of.reverse()
-    # A live ring read while GSP-RM booted again has poisoned slots with `lost` 0: a LibOS2 record at qword 0 may then be
-    # what is left of a record's arguments.
-    if start == cur and done and not packed_of[0] and any(q(i) == LOG_LOST_POISON for i in range(put)):
-        ts, _, site, args = done[0]
-        done[0] = ts, 0xFF, site, args
-    return _vote_libos2(done, packed_of)
+        if packed:
+            n = (meta >> 48) & 0xFF
+            if not 2 <= n <= 22 or cur < stop + n:
+                break
+            task, site = meta >> 56, meta & 0xFFFF_FFFF_FFFF
+        else:
+            if not META_LO <= meta < META_HI:
+                break
+            n, widest, unsure = _unpacked_len(q, cur, floor, ts, start)
+            if n is None:
+                break
+            if widest > n:
+                ambiguous_from = min(ambiguous_from, cur - widest)
+            task, site = (0xFF if unsure or cur > ambiguous_from else 0), meta
+        base = cur - n
+        if base < stop:
+            break
+        args = [q(base + i) for i in range(n - 2)]
+        # A loss gap is marked per qword, so it can end inside a record.
+        if LOG_LOST_POISON in (ts, meta, *args):
+            break
+        out.append((ts, task, site, args))
+        newest, cur = ts, base
+    out.reverse()
+    return out, cur, packed
 
 
-def _vote_libos2(recs, packed_of):
-    """Votes over the LibOS2 records only: a packed record keeps the task it was decoded with, whichever format
-    the last segment probed had."""
-    voted = iter(_vote([r for r, p in zip(recs, packed_of) if not p]))
-    return [r if p else next(voted) for r, p in zip(recs, packed_of)]
+class RingCursor:
+    """Incremental decode of one ring whose `put` only grows: each `advance` returns the records written
+    since the previous one. LibOS2 argument-count votes accumulate across calls, but a batch that the caller reads
+    again (it set `seen` back) votes only once."""
+
+    def __init__(self, seen=0):
+        self.seen = seen
+        self.tail_lost = False  # the last `advance` could not decode the newest record
+        self.by_site = collections.defaultdict(collections.Counter)
+        self.batch = (0, {})  # where the last batch ended, and its votes, not in `by_site` yet
+
+    def advance(self, q, put, floor, lost=None):
+        """(records, skipped qwords, undecoded spans). `skipped` counts qwords overwritten before this cursor saw
+        them; `lost` is the stream header's count (0: a ring that never wrapped starts with a record at qword 0).
+        A walk that stops early, at slots the driver filled with LOG_LOST_POISON for records GSP-RM overwrote
+        before it copied them, resumes below the poison (their lower edge was an earlier `put`, so a record
+        boundary) and below a packed record that lost arguments; the (lo, hi) qword spans it could not decode are
+        returned, except an unmarked rest at the ring's oldest edge when no record is known to begin there."""
+        end, votes = self.batch
+        if self.seen >= end:  # else the last batch is read again
+            for site, counts in votes.items():
+                self.by_site[site] += counts
+        self.batch = (0, {})
+        if put < self.seen:  # the ring started over (GSP-RM booted again)
+            self.seen = 0
+        stop = max(self.seen, floor)
+        skipped = stop - self.seen
+        start = stop if stop == self.seen > 0 else 0 if stop == 0 and lost == 0 else None
+        self.seen, self.tail_lost = put, False
+        if put <= stop:
+            return [], skipped, []
+        recs, end, packed = walk(q, put, floor, stop, start)
+        self.tail_lost = end == put
+        spans, hi = [], end
+        while end > stop:
+            lo, known = _poison_floor(q, end, stop)
+            if lo is None:
+                break
+            more, end, packed_below = walk(q, lo, floor, stop, start, recs[0][0] if recs else None)
+            more = _mark_fragments(more, lo, known, packed_below)
+            packed = packed or packed_below
+            spans.append((lo, hi))
+            recs = more + recs
+            hi = end
+        if hi > stop:
+            spans.append((stop, hi))
+        if spans and spans[-1][0] == stop and start is None and LOG_LOST_POISON not in map(q, range(*spans[-1])):
+            spans.pop()
+        # A live ring read while GSP-RM booted again has poisoned slots with `lost` 0: a LibOS2 record at qword 0 may then
+        # be what is left of a record's arguments.
+        if start == end == 0 and recs and not packed and any(q(i) == LOG_LOST_POISON for i in range(put)):
+            ts, _, site, args = recs[0]
+            recs[0] = ts, 0xFF, site, args
+        if not packed:
+            votes = _counts(recs)
+            self.batch = (put, votes)
+            recs = _vote(recs, {site: self.by_site[site] + counts for site, counts in votes.items()})
+        return recs, skipped, spans[::-1]
 
 
 def _packed_len(meta):
@@ -247,8 +323,10 @@ def _poison_floor(q, end, stop):
             known = 2 <= n <= RECORD_MAX_QWORDS and end - n <= i
             if known:
                 i = end - n
-            elif i - 1 >= stop and (m := _packed_len(q(i - 1))) and not (i - 2 >= stop and _packed_len(q(i - 2))):
-                # the word below is no metadata, so `i - 1` is not the timestamp of a record that ends at the gap
+            elif i - 1 >= stop and (m := _packed_len(q(i - 1))) and not (
+                    i - 2 >= stop and (_packed_len(q(i - 2)) or META_LO <= q(i - 2) < META_HI)):
+                # the word below is no metadata, and no bare call site with its timestamp (a LibOS2 pair),
+                # so `i - 1` is not the timestamp of a record that ends at the gap
                 i = i + 1 - m
             return (i if i >= stop else None), known
         i -= 1
@@ -275,8 +353,8 @@ def _whole_packed_records(q, q_again, end, floor, bad):
         n = (q(end - 2) >> 48) & 0xFF
         if not 2 <= n <= RECORD_MAX_QWORDS:
             n = (q_again(end - 2) >> 48) & 0xFF
-        if 2 <= n <= RECORD_MAX_QWORDS and end - n >= floor:
-            record = range(end - n, end)
+        if 2 <= n <= RECORD_MAX_QWORDS:
+            record = range(max(floor, end - n), end)
             if not bad.isdisjoint(record):
                 out.update(record)
             end -= n
@@ -310,10 +388,11 @@ def _unpacked_len(q, cur, floor, ts, start=None):
     return found, widest, bool(found) and shortest < found
 
 
-def _vote(recs):
+def _vote(recs, by_site=None):
     """Re-split nothing; flag records whose argument count disagrees with their site's usual one, and clear the flag of
-    an ambiguous record whose count is the usual one and was seen more than once."""
-    usual = {site: counts.most_common(1)[0] for site, counts in _counts(recs).items()}
+    an ambiguous record whose count is the usual one and was seen more than once. `by_site` holds the counts of all
+    records so far (default: of `recs`)."""
+    usual = {site: counts.most_common(1)[0] for site, counts in (by_site or _counts(recs)).items()}
     return [(ts, 0xFF if len(args) != usual[site][0] else 0 if task == 0xFF and usual[site][1] > 1 else task, site, args)
             for ts, task, site, args in recs]
 
@@ -366,6 +445,7 @@ def firmware_strings(path):
     image = next(outer[off:off + size] for name, _, off, size, _ in _elf_sections(outer) if name == ".fwimage")
     spans = [(va, image[off:off + size]) for name, va, off, size, kind in _elf_sections(image)
              if "rodata" in name and kind != 8]  # SHT_NOBITS has no bytes
+    @functools.lru_cache(maxsize=1 << 16)
     def lookup(va):
         for base, data in spans:
             if base <= va < base + len(data):
@@ -377,6 +457,20 @@ def firmware_strings(path):
     return lookup
 
 
+def annotators(fw):
+    """(show(arg) -> str, site -> guess) for firmware file `fw` ('' or None: raw hex, no guesses)."""
+    text = firmware_strings(fw) if fw else (lambda va: None)
+    guess = site_guesses(SITES_DB, firmware_version(fw)) if fw else {}
+    return (lambda x: f'"{text(x)}"' if text(x) else f"0x{x:x}"), guess
+
+
+def describe(task, site, args, show, guess):
+    """One record without its timestamp: site, '?' when its argument count is unusual, args, site guess."""
+    flag = " ?" if task == 0xFF else ""
+    note = f"  # {guess[site]}" if site in guess else ""
+    return f"site 0x{site:09x}{flag} " + " ".join(show(x) for x in args) + note
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("stream")
@@ -386,9 +480,7 @@ def main():
     ap.add_argument("--fw", default=None,
                     help="GSP firmware the log came from, to print string arguments (default: raw arguments)")
     a = ap.parse_args()
-    text = firmware_strings(a.fw) if a.fw else (lambda va: None)
-    guess = site_guesses(SITES_DB, firmware_version(a.fw)) if a.fw else {}
-    show = lambda x: f'"{text(x)}"' if text(x) else f"0x{x:x}"
+    show, guess = annotators(a.fw)
     failed = []
     data = capture(a.stream, failed)
     ring_list, rc = [], int(bool(failed))
@@ -412,9 +504,7 @@ def main():
                 print(f"  site 0x{site:09x}  {shape}  {guess.get(site, '(unidentified)')}")
             continue
         for ts, task, site, args in recs:
-            flag = " ?" if task == 0xFF else ""
-            note = f"  # {guess[site]}" if site in guess else ""
-            print(f"  {ts / 1e9:14.6f}s site 0x{site:09x}{flag} " + " ".join(show(x) for x in args) + note)
+            print(f"  {ts / 1e9:14.6f}s " + describe(task, site, args, show, guess))
     return rc
 
 

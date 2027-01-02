@@ -15,6 +15,9 @@ class GspLogTools(unittest.TestCase):
     def test_decoder(self):
         self.check("test_gsp_log_decode.py")
 
+    def test_daemon(self):
+        self.check("test_nv_rs_logd.py")
+
 
 if __name__ == "__main__":
     unittest.main()

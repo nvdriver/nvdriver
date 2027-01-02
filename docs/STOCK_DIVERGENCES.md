@@ -2930,9 +2930,12 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   over when GSP-RM booted again: `put` went back, or the last qword copied before is another one now. A new log
   that has already lapped that qword at the first look cannot be told from the old one going on, and neither can one
   that shows in the same drain whose second read of `put` fails. The mirror then keeps what is left of the old log below
-  the new one, and the old loss count.
+  the new one, and the old loss count. `tools/nv_rs_logd.py` reads a ring's header
+  and its records separately: if GSP-RM boots between the two reads, it can report the old boot's loss count for the
+  new one.
 - **Suspect it when:** GSP log records are missing (mirror wrapped, or no mirror) around a failure, or the log of a
-  failure is gone after a boot attempt that failed as well.
+  failure is gone after a boot attempt that failed as well, or `nv_rs_logd` notes lost qwords right after a boot
+  although the header's `lost` is 0.
 - **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`LOG_MIRROR_RINGS`).
 - **Status:** open.
 

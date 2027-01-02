@@ -138,6 +138,22 @@ class Capture(unittest.TestCase):
         for old, new in (([SITE, 5, 7, 10], [SITE, 5, 8, 20]), ([m2, 10, 7, m5, 30], [m2, 10, 8, m5, 40])):
             self.assertEqual(self.capture(lambda _: new, qwords=old), (False, []))
 
+    def test_packed_record_crossing_floor(self):
+        m = 3 << 56 | 2 << 48 | SITE
+        old = [0, m, 10, m + (3 << 48), 20] + [m, 30] * 30
+        new = old.copy()
+        new[3:5] = [0, 40]
+        self.assertEqual(self.capture(lambda _: new, qwords=old)[1], [30] * 30)
+
+    def test_stale_put_inside_a_packed_record_is_no_boundary(self):
+        # the first read's put is the metadata slot of a 6-qword record that the later read completes: walking back
+        # from the later put does not land on it, so its arguments must not decode as a timestamp
+        m2, m6 = 3 << 56 | 2 << 48 | SITE, 3 << 56 | 6 << 48 | SITE
+        old = [m2, 10_000, m2, 20_000, m2, 30_000]
+        same, got = self.capture(lambda _: [*old, m6, 40_000], qwords=old)
+        self.assertFalse(same)
+        self.assertFalse({20_000, 30_000} & set(got))
+
     def test_what_is_left_of_a_marked_packed_record_makes_no_other_record(self):
         m2, m4 = 3 << 56 | 2 << 48 | 0x1000, 3 << 56 | 4 << 48 | 0x2000
         old, new = [m2, 5, m2, 10, m4, 30], [m2, 5, m2, 10, m4 + 8, 40]  # `m2, 10` are the arguments of `m4`
@@ -197,7 +213,7 @@ class CaptureAcrossTeardown(unittest.TestCase):
 
     def test_marked_slots_are_counted_as_lost(self):
         old = [g.LOG_LOST_POISON, SITE, 1, SITE, 2]
-        first, second = (self.stream((b"LOGRM", ring(8, q))) for q in (old, old + [SITE, 3, SITE, 4, 5]))
+        first, second = (self.stream((b"LOGRM", ring(8, q))) for q in (old, old + [SITE, 3, 4, SITE, 5]))
         ((_, _, lost),) = g.rings(self.capture(first, second)[0])
         self.assertEqual(lost, 1)  # the slot the driver marked is not counted twice
 
@@ -282,6 +298,14 @@ class LibOS2CaptureRaces(unittest.TestCase):
         # is dropped with the overwritten edge. 30 and 40 still decode.
         self.assertEqual([r[0] for r in g.records(bytes(data))], [30, 40])
 
+    def test_libos2_pair_below_a_poison_gap_is_kept(self):
+        # (2 << 48) + 1 reads as a packed length, but a bare call site precedes it: a LibOS2 pair, not a packed record
+        poison = g.LOG_LOST_POISON
+        for ts in ((2 << 48) + 1, 200):
+            with self.subTest(ts=ts):
+                qwords = [SITE, ts - 100, SITE + 8, ts, poison, poison, SITE + 16, ts + 1]
+                self.assertEqual([r[0] for r in g.records(ring(16, qwords), lost=2)], [ts])
+
     def test_packed_record_with_a_poisoned_timestamp_is_skipped_whole(self):
         # the metadata of the middle record survives; its timestamp and the next record's metadata are lost
         meta = 3 << 56 | 2 << 48 | 0x1000
@@ -349,6 +373,18 @@ class LibOS3Poison(unittest.TestCase):
         meta = self.packed(4)
         recs = g.records(ring(16, [0, 0, meta, 30]))
         self.assertEqual([(r[0], r[3]) for r in recs], [(30, [0, 0])])
+
+    def test_packed_record_whose_arguments_cross_a_poison_gap_is_rejected(self):
+        poison = g.LOG_LOST_POISON
+        older = self.packed(2)
+        rec = self.packed(3)  # one argument, then metadata and timestamp
+        # Kernel poison of qwords 0-21 leaves qword 22 intact. A 3-qword packed record at 21-23
+        # then has an intact metadata/timestamp pair and a poisoned argument.
+        recs = g.records(ring(32, [poison] * 22 + [rec, 30]), lost=22)
+        self.assertEqual(recs, [])
+        recs = g.records(ring(32, [older, 10] + [poison] * 20 + [rec, 30]), lost=20)
+        self.assertEqual([r[0] for r in recs], [10])
+        self.assertEqual(recs[0][3], [])
 
     def test_older_gap_does_not_unmark_packed_fragments(self):
         # the walk crosses an older gap and probes [7, 8] last, which would read as LibOS2; the fragments at

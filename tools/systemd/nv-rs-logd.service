@@ -1,0 +1,21 @@
+# Keeps GSP-RM's log of every nvidia_rs GPU (and with --trace a trace-cmd recording) under /var/log/nvidia_rs.
+# Not installed by anything: copy it to /etc/systemd/system/, fix the path below to this checkout, then
+#   systemctl daemon-reload && systemctl enable --now nv-rs-logd
+[Unit]
+Description=nvidia_rs GSP log and trace collector
+After=systemd-modules-load.service sys-kernel-debug.mount
+Wants=sys-kernel-debug.mount
+
+[Service]
+Type=simple
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/nvdriver/tools/nv_rs_logd.py --root /var/log/nvidia_rs
+Restart=on-failure
+RestartSec=5
+# SIGTERM reaches the daemon only; it stops trace-cmd itself with SIGINT so the recording is finalised
+KillMode=mixed
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target
