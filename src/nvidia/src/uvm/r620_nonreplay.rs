@@ -615,7 +615,9 @@ impl KillQueue {
 
     /// The next queued report before checking its channel's liveness.
     pub fn next_report(&self) -> Option<&Kill> {
-        self.len().checked_sub(1).map(|i| &self.items[self.index(i)])
+        self.len()
+            .checked_sub(1)
+            .map(|i| &self.items[self.index(i)])
     }
 
     fn has_exact(&self, ch: &NrChannel) -> bool {

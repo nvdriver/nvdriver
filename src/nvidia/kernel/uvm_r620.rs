@@ -2053,11 +2053,11 @@ pub(crate) mod tests {
             assert!(!service_lost(g.gpu_id));
             assert!(!any_service_lost());
 
-            let mut q_hdr = [0u8; 64]; // cap=0 != nr_capacity=4 -> Popped::Corrupt
+            let mut q_hdr = [0u64; 512]; // cap=0 != nr_capacity=4 -> Popped::Corrupt
             let mut pkt_buf = [0u32; 32];
             let mut st = SlotState::NONE;
             st.nr_registered = true;
-            st.nr_q_cpu = q_hdr.as_mut_ptr();
+            st.nr_q_cpu = q_hdr.as_mut_ptr().cast();
             st.nr_buf_cpu = pkt_buf.as_mut_ptr();
             st.nr_buf_bytes = core::mem::size_of_val(&pkt_buf) as u32;
             st.nr_capacity = 4;
