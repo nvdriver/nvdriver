@@ -2143,11 +2143,6 @@ impl<'a> RomRows<'a> {
     }
 }
 
-/// _nv060134rm skips these DCB rows before insertion into PMGR+0x2e0.
-fn i2c_host_slot(row: &[u8]) -> bool {
-    !matches!(row[0], 0xa1 | 0xd0 | 0xd2 | 0xd3 | 0xff)
-}
-
 /// _nv051508rm subclasses that set object +0x5d. _nv015177rm copies
 /// these host slot bits into PMGR+0x580 for _nv036642rm.
 fn i2c_pmu_device(device_type: u8) -> bool {
@@ -2190,7 +2185,7 @@ fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     let secondary = ccb_table[5];
     let (mut slots, mut mask) = (0, 0u32);
     for (i, row) in devices.iter().enumerate() {
-        if !i2c_host_slot(row) {
+        if !rom_dcb::has_i2c_device(row[0]) {
             continue;
         }
         if i >= 32 {
@@ -2350,7 +2345,10 @@ fn pwr_sensor<S: FnMut(u32, u8)>(
                 let device_type = device[0];
                 // _nv013043rm resolves the original host slot, then
                 // _nv051512rm requires the PMU object and its feature byte.
-                if index >= 32 || !i2c_host_slot(device) || !support.allows(device_type) {
+                if index >= 32
+                    || !rom_dcb::has_i2c_device(device_type)
+                    || !support.allows(device_type)
+                {
                     return None;
                 }
                 let event_mask = if device_type == 0x4e {
