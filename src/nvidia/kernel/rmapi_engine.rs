@@ -302,8 +302,11 @@ impl FatalFaultBatch {
             let slot = unsafe { self.faults[i].assume_init_mut() };
             if slot.inst_ptr == inst_ptr && slot.xid_code == xid_code {
                 if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
-                    // The address of the first fault: two addresses do not add up to one.
-                    return;
+                    // Only a known channel shares its first fault address.
+                    if inst_ptr != 0 {
+                        return;
+                    }
+                    continue;
                 }
                 slot.ex_mask |= summary.exception;
                 if Self::is_pbdma_xid(xid_code) {
@@ -15035,7 +15038,8 @@ impl LiveEngine {
             };
             let inst_ptr = u64::from(inst & 0x0fff_ffff) << 12;
             #[cfg(not(nv_rs_edu_guest))]
-            if inst_ptr != 0 && self.gpu_id != 0 {
+            if self.gpu_id != 0 && (inst_ptr != 0 || self.arch_mode.is_pascal()) {
+                // SAFETY: the queue takes the GPU ID and retry flag by value.
                 let epoch = unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true) };
                 if epoch == 0 {
                     continue;
@@ -27987,6 +27991,20 @@ mod tests {
             assert_eq!(queued, [OTHER], "{arch:?}");
             eng.clear_and_free();
         }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_poll_reports_a_fault_without_an_instance() {
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2830, 0x1000_0000)]);
+        assert_eq!(eng.queue_pascal_mmu_faults(), 0);
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        SCHEDULED_RC.with(|v| {
+            assert_eq!(v.borrow().as_slice(), &[(0, 31, 0, 0xdead_0000, 0x80)]);
+        });
+        eng.clear_and_free();
     }
 
     /// A Pascal MMU fault captured by the interrupt thread is already cleared from its unit when

@@ -2246,8 +2246,7 @@ fn update_word(io: &mut impl RegisterIo, reg: u32, mask: u32, bits: u32) -> Resu
 /// runtime's polled route queues them the same way), and clears each unit once its record is
 /// with the sink. False when the sink had no room: that unit and the rest stay pending. A unit
 /// whose instance word does not read stays pending too, for the storm breaker, and so does
-/// every unit when `units` itself does not read; one that names no instance block has no
-/// channel to recover and is only cleared.
+/// every unit when `units` itself does not read. A zero instance is reported without a channel.
 fn forward_pascal_mmu_faults(
     io: &mut impl RegisterIo,
     units: u32,
@@ -2265,20 +2264,18 @@ fn forward_pascal_mmu_faults(
         if is_pri_fault_word(inst) {
             continue;
         }
-        if inst & 0x0fff_ffff != 0 {
-            if !sink.can_accept() {
-                return Ok(false);
-            }
-            // An address may look like a PRI error; it is data.
-            let summary = PgraphExceptionSummary {
-                gpc_detail: io.read32(record + 4)?,
-                exception: io.read32(record + 8)?,
-                warp_esr: io.read32(record + 0xc)?,
-                current_ctx: 0x8000_0000 | inst & 0x0fff_ffff,
-                ..PgraphExceptionSummary::default()
-            };
-            sink.record(summary, crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT);
+        if !sink.can_accept() {
+            return Ok(false);
         }
+        // An address may look like a PRI error; it is data.
+        let summary = PgraphExceptionSummary {
+            gpc_detail: io.read32(record + 4)?,
+            exception: io.read32(record + 8)?,
+            warp_esr: io.read32(record + 0xc)?,
+            current_ctx: 0x8000_0000 | inst & 0x0fff_ffff,
+            ..PgraphExceptionSummary::default()
+        };
+        sink.record(summary, crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT);
         io.write32(PFIFO_INTR_MMU_FAULT_ID, 1 << unit)?;
     }
     Ok(true)
@@ -10510,8 +10507,12 @@ mod tests {
                 (31, 0xabc_000, 0x0, 0x0000_2000, 0x0000_1f03),
             ]
         );
-        // No instance block: nothing to recover, cleared.
+        // A fault without a channel still needs room for its diagnostic.
         gpu.units = 1 << 2;
+        gpu.records[2] = [0, 0x1234_5000, 0x2, 0x80];
+        let svc = service_faults(&mut gpu, &mut sink, true);
+        assert_eq!((gpu.units, svc.stuck_mask), (1 << 2, 0));
+        sink.room = 3;
         let svc = service_faults(&mut gpu, &mut sink, true);
         assert_eq!((gpu.units, svc.stuck_mask), (0, 0));
         // The record does not read: left alone, and PFIFO goes out of the armed set.
@@ -10523,7 +10524,8 @@ mod tests {
         gpu.units = units;
         let svc = service_faults(&mut gpu, &mut sink, false);
         assert_eq!((gpu.units, svc.stuck_mask), (units, PMC_BIT_PFIFO));
-        assert_eq!(sink.seen.len(), 2);
+        assert_eq!(sink.seen.len(), 3);
+        assert_eq!(sink.seen[2], (31, 0, 0x2, 0x1234_5000, 0x80));
     }
 
     /// A read error inside the record is reported as a PFIFO source error; the unit stays pending.
