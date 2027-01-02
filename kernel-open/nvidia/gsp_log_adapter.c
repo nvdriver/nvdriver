@@ -9,7 +9,7 @@
  * (-ENODEV on a GPU without GSP-RM).
  *
  * debugfs is GPL-only in the kernel, so a non-GPL build (the default) serves the same two files through
- * procfs at /proc/nvidia_rs/<bdf>/ instead.
+ * procfs at /proc/nvidia_rs/<bdf>/ instead (stock divergence SD-5483c).
  */
 #include <linux/debugfs.h>
 #include <linux/mutex.h>

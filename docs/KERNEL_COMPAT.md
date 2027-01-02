@@ -37,7 +37,9 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 
 | Symbol | Boundary | Site |
 |---|---|---|
-| `vma->vm_flags` const (`vm_flags_set`/`vm_flags_clear`) | **6.3** (or `RHEL_RELEASE_CODE`) | `nvidia/nv_rs_vm_flags.h` (`nv_rs_vm_flags_set` / `nv_rs_vm_flags_clear`), used by `rmapi_node.c`, `uvm_node.c`; `dmabuf_p2p.c` ×1, `nvidia_rs_drm.c` ×4 |
+| `vma->vm_flags` const (`vm_flags_set`/`vm_flags_clear`) | **6.3** (or `RHEL_RELEASE_CODE`) | `nvidia/nv_rs_vm_flags.h` (`nv_rs_vm_flags_set` / `nv_rs_vm_flags_clear`), used by `rmapi_node.c`, `uvm_node.c`, `nvidia_rs_drm.c`; `dmabuf_p2p.c` ×1 (only with `NV_RS_GPL_DMABUF`) |
+| `vm_flags_set()` / `vma_start_write()` import the GPL-only `__vma_start_write()` | `EXPORT_SYMBOL_GPL` entry in the kernel's `Module.symvers` (**6.15**) → `vm_flags_init()`; the bridge's `nv_vma_start_write` export ends at **6.15** (SD-5483d) | `nvidia/nv_rs_vm_flags.h` (via `NV_RS_VMA_START_WRITE_GPL` from `kernel-open/compat_probes.mk`), `uvm_bridge/uvm_bridge.c` |
+| `usleep_range_state()` (1 ms idle poll in `TASK_IDLE`) | declaration in `linux/delay.h` and `Module.symvers` export (**5.16**, some 5.15 stable releases); without it one jiffy of `wait_event_idle_timeout()` | `nvidia/gpu_owner.c` (`nv_rs_runtime_park_wait`, via `NV_RS_HAVE_USLEEP_RANGE_STATE` from `kernel-open/compat_probes.mk`) |
 | `PCI_IRQ_LEGACY` → `PCI_IRQ_INTX` | `#ifndef PCI_IRQ_INTX` (6.10 & RHEL 9.8) | `irq_adapter.c` ×2 (via `NV_RS_PCI_IRQ_INTX`) |
 | `MODULE_IMPORT_NS` (`DMA_BUF` / `"DMA_BUF"`) | **5.16** / `RHEL_RELEASE_CODE` (ident), **6.13** (string) | `dmabuf_p2p.c`, `nvidia_rs_drm.c` |
 | `hrtimer_init` → `hrtimer_setup` | **6.15** | `nano_timer_adapter.c` |

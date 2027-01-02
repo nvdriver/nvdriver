@@ -607,7 +607,9 @@ modules unloaded or masked) `cuInit` aborts with 999. Because `nvidia_rs.ko` is 
 `LicenseRef-MITNC-1.1` builds regardless of `uvm_sysfs_compat`. For stock `libcuda.so` workloads that
 probe `/sys/module/nvidia_uvm/initstate`, use stock `nvidia_uvm` paired with `uvm_bridge.ko` (next
 section); if you previously masked `nvidia_uvm` in `/etc/modprobe.d/` (`install nvidia_uvm /bin/false`),
-remove that line first so `nvidia_uvm` can load.
+remove that line first so `nvidia_uvm` can load. On Linux 6.15 and later this is not supported when stock
+`nvidia_uvm` imports `nv_vma_start_write`, which the bridge cannot export there (SD-5483d in
+[STOCK_DIVERGENCES.md](STOCK_DIVERGENCES.md)).
 
 **Built-in UVM only.** The `/dev/nvidia-uvm` node must also reach nvdriver's UVM device
 (`/dev/nvidia-rs-uvm`, `tools/bind_dev_nodes.sh` / `tools/vm/run_vfio_guest.py` bind it). A stale

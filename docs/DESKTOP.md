@@ -49,6 +49,9 @@ Each build is checked against the stock symbol versions (`tools/check_modeset_sy
 installed `nvidia.ko` is not the reference release (`580.178.04`); set `TARGET_STOCK_ABI=580|620|<release>` to make
 it mandatory ([docs/KERNEL_COMPAT.md](KERNEL_COMPAT.md)).
 
+On Linux 6.15 and later, stock modules that import `nv_vma_start_write` are not supported on the bridges and do not load
+(SD-5483d in [docs/STOCK_DIVERGENCES.md](STOCK_DIVERGENCES.md)). Use the built-in UVM and display modules there.
+
 ## Missing render node with `modeset=0`
 
 Check PCI presence and driver binding separately from DRM registration. A

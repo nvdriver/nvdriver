@@ -3983,7 +3983,8 @@ static void nv_rs_ho_pool_init(struct nv_rs_ho_pool *pool)
     }
 #else
     /* shrinker_alloc/register/free are EXPORT_SYMBOL_GPL on Linux 6.7+; leave the
-     * optional high-order page pool disabled in non-GPL builds and report it once. */
+     * optional high-order page pool disabled in non-GPL builds and report it once
+     * (stock divergence SD-5483). */
     pool->shrinker = NULL;
     pr_info("nvidia_rs: %s pool unavailable on Linux 6.7+ non-GPL builds (shrinker API is GPL-only); leaving pool disabled\n",
             pool->cfg->label);

@@ -1603,7 +1603,7 @@ Existing entries keep their original numbers.
 - **nvdriver:** Default non-GPL `KBUILD_MODNAME` builds gate those GPL-only hooks behind opt-in macros (`-DNV_RS_GPL_DMABUF=1`, `-DNV_RS_GPL_MM_REF=1`, `-DNV_RS_GPL_MEMCG=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`) and fall back to non-GPL equivalents.
 - **Why:** Required for #5214 (`LicenseRef-MITNC-1.1` module licensing) so `dmabuf_p2p.o` and `uvm_node.o` import zero `EXPORT_SYMBOL_GPL` kernel symbols.
 - **Stock's likely reason:** Guess: upstream Linux exports DMA-BUF, `mm_struct` lifecycle, `class_create`/`device_create`, and memcg helpers as `EXPORT_SYMBOL_GPL`; stock avoids `modpost` failure via dual MIT/GPL module licensing.
-- **Suspect it when:** Cross-process UVM MM initialization, DMA-BUF P2P export, memcg fault accounting, or `/dev/nvidia-uvm` class-device creation behaves differently on a default non-GPL build.
+- **Suspect it when:** Cross-process UVM MM initialization, DMA-BUF P2P export, memcg fault accounting, or `/dev/nvidia-uvm` class-device creation behaves differently on a default non-GPL build, or `/sys/module/nvidia_uvm` is missing and `cuInit` returns 999.
 - **Code:** `kernel-open/nvidia/dmabuf_p2p.c`, `kernel-open/nvidia/uvm_node.c` (`stock divergence SD-5225`).
 - **Status:** open (opt-in via `-DNV_RS_GPL_DMABUF=1`, `-DNV_RS_GPL_MM_REF=1`, `-DNV_RS_GPL_MEMCG=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`).
 
@@ -5727,8 +5727,8 @@ Existing entries keep their original numbers.
   (`NV_ENABLE_SYSTEM_MEMORY_POOLS_DEFAULT`, `nv-reg.h:1013`). Each has a shrinker (`nv-vm.c:709-723`), and `FB_GET_INFO`
   index `0x44` is the memory in all of them (`nv_get_reclaimable_memory_usage`, `nv-vm.c:1150`). 580.178.04 has neither
   the pools nor the index.
-- **nvdriver:** the pools of larger chunks (`nv_rs_pat_pool`, `nv_rs_wb_ho_pool`) have a shrinker, the order-0 pool
-  (`system_memory_pool_retain_mb`) has none. `0x44` counts the first two. By default the order-0 pool is not used.
+- **nvdriver:** the pools of larger chunks (`nv_rs_pat_pool`, `nv_rs_wb_ho_pool`) have a shrinker where they exist (not
+  in default module builds on Linux 6.7+, SD-5483), the order-0 pool (`system_memory_pool_retain_mb`) has none. `0x44` counts the first two. By default the order-0 pool is not used.
 - **Why:** the index says how much memory the kernel can take back, and it cannot take back the order-0 pool.
 - **Stock's likely reason:** all its pools can shrink, so it needs no distinction.
 - **Suspect it when:** `system_memory_pool_retain_mb` is not 0, and `0x44` is lower than the memory the driver holds; or
@@ -7333,3 +7333,43 @@ Existing entries keep their original numbers.
 - **Suspect it when:** Pageable HMM UVM fault servicing (`uvm_r620_faults=3`) fails to register pageable access, `trace-cmd record -e nvidia_rs` records no events, or HDMI/DP HDA audio codecs stay runtime-suspended during display bring-up on a default module build.
 - **Code:** `kernel-open/nvidia/hmm_adapter.c`, `kernel-open/nvidia/nv_rs_trace.c`, `kernel-open/nvidia/nv_rs_trace.h`, `kernel-open/nvidia/modeset_iface_exports.c` (`stock divergence SD-5247`).
 - **Status:** open (opt-in via `-DNV_RS_GPL_HMM=1`, `-DNV_RS_GPL_TRACEPOINTS=1`, `-DNV_RS_GPL_PM_RUNTIME=1` with a GPL-compatible module license).
+
+### SD-5483: Default module builds have no high-order system-memory pools on Linux 6.7+
+
+- **Stock:** 620.73.04 keeps freed system memory in one pool per page size, each with a shrinker (`nv-vm.c:709-723`). 580.178.04 has no such pools.
+- **nvdriver:** On Linux 6.7+, default non-GPL `KBUILD_MODNAME` builds leave `nv_rs_wb_ho_pool` (and `nv_rs_pat_pool`, already off in these builds, SD-5243) disabled and log it once at load. `wb_highorder_pool_mb` is accepted at load without effect; writing a positive value later returns `EOPNOTSUPP`. Older kernels keep the WB pool.
+- **Why:** `shrinker_alloc`, `shrinker_register` and `shrinker_free` are `EXPORT_SYMBOL_GPL`, and a pool the kernel cannot shrink would hold memory under pressure. Required for #5214.
+- **Stock's likely reason:** Guess: stock can use the shrinker API because its module license is dual MIT/GPL.
+- **Suspect it when:** Large system-memory allocations or context creation are slower than on stock 620 on Linux 6.7+, or the kernel log has `pool unavailable on Linux 6.7+ non-GPL builds`.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_ho_pool_init`, comment `stock divergence SD-5483`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_SHRINKER=1` with a GPL-compatible module license).
+
+### SD-5483b: Default module builds cannot arm the SR-IOV reveal
+
+- **Stock:** Has no counterpart; PCI discovery sees the capabilities as the GPU lists them.
+- **nvdriver:** With `sriov_bdfs` set, default non-GPL `KBUILD_MODNAME` builds warn, load unarmed and leave PCI discovery to the kernel, as stock does. A build with `-DNV_RS_GPL_FTRACE=1` arms the reveal.
+- **Why:** The ftrace registration functions are `EXPORT_SYMBOL_GPL` (#5214). Loading goes on so that an existing module option does not take the GPU away.
+- **Stock's likely reason:** Not applicable, stock does not offer the reveal.
+- **Suspect it when:** `sriov_bdfs` is set, but the GPU shows no SR-IOV capability, `sriov_reveal_armed` reads `N`, and the kernel log has `reveal stays unarmed`.
+- **Code:** `kernel-open/nvidia/sriov_reveal.c` (`nv_rs_sriov_reveal_init`, comment `stock divergence SD-5483b`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_FTRACE=1` with a GPL-compatible module license).
+
+### SD-5483c: Default module builds serve the GSP-RM log and `end_programs` through procfs
+
+- **Stock:** Has no counterpart for these two nvdriver files.
+- **nvdriver:** Default non-GPL `KBUILD_MODNAME` builds create `gsp_logs` and `end_programs` in `/proc/nvidia_rs/<bdf>/`; builds with `-DNV_RS_GPL_DEBUGFS=1` create them in `/sys/kernel/debug/nvidia_rs/<bdf>/`. Modes and contents are the same.
+- **Why:** The debugfs functions are `EXPORT_SYMBOL_GPL`, those of procfs are not (#5214).
+- **Stock's likely reason:** Not applicable, stock does not offer these files.
+- **Suspect it when:** A script does not find `/sys/kernel/debug/nvidia_rs`.
+- **Code:** `kernel-open/nvidia/gsp_log_adapter.c` (comment `stock divergence SD-5483c`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_DEBUGFS=1` with a GPL-compatible module license).
+
+### SD-5483d: No `nv_vma_start_write()` export and no VMA write lock on Linux 6.15+
+
+- **Stock:** 580.178.04 exports `nv_vma_start_write()` from `nvidia.ko`; stock `nvidia-uvm.ko` and `nvidia-drm.ko` import it on kernels where `__vma_start_write()` is GPL-only.
+- **nvdriver:** `nvidia_rs_uvm_bridge.ko` exports it on Linux 6.4 to 6.14 only. From 6.15 on, running a stock module that imports it on the bridges is unsupported: it does not load (`Unknown symbol nv_vma_start_write`). `nv_rs_vm_flags_set()` and `nv_rs_vm_flags_clear()` store the flags there with `vm_flags_init()`, without the VMA write lock. Their callers run in `.mmap`, before the VMA is in the tree, or in `.open` during fork, before the child runs.
+- **Why:** From 6.15 on `vma_start_write()` and `vm_flags_set()` import `__vma_start_write()`, which is `EXPORT_SYMBOL_GPL` (#5214).
+- **Stock's likely reason:** Guess: stock's modules also change flags of VMAs that are already in the tree, which needs the lock.
+- **Suspect it when:** `modprobe nvidia_uvm` or `modprobe nvidia_drm` fails on the bridges on Linux 6.15+. `nm -u nvidia-uvm.ko | grep nv_vma_start_write` shows whether that build of the stock module needs the symbol; no stock binary was checked for this entry.
+- **Code:** `kernel-open/uvm_bridge/uvm_bridge.c`, `kernel-open/uvm_bridge/uvm_bridge_exports.h`, `kernel-open/nvidia/nv_rs_vm_flags.h` (comment `stock divergence SD-5483d`).
+- **Status:** open (no opt-in macro).

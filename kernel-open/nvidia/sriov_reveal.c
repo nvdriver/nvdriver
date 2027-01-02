@@ -580,7 +580,7 @@ int nv_rs_sriov_reveal_init(void)
 	if (sriov_bdfs && sriov_bdfs[0]) {
 #if defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_FTRACE)
 		/* The ftrace registration APIs are GPL-only; a non-GPL build cannot arm reveal.
-		 * Keep loading unarmed so the GPU driver still initializes. */
+		 * Keep loading unarmed so the GPU driver still initializes. stock divergence SD-5483b. */
 		pr_warn("nvidia_rs: sriov_reveal requested for bdfs='%s' but this non-GPL build cannot use the GPL-only ftrace APIs; reveal stays unarmed\n",
 			sriov_bdfs);
 		return 0;

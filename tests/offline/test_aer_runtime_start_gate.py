@@ -68,7 +68,6 @@ struct nv_rs_gpu_owner {
     bool runtime_stopping;
     bool aer_recovering;
     bool aer_quarantine_queued;
-    struct completion aer_quarantine_done;
     atomic_t runtime_gr_reset_state;
     int runtime_gr_reset_rc;
     int runtime_error;
@@ -554,7 +553,7 @@ struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci; void *gpu; struct mutex runtime_lock;
     struct completion runtime_stopped; atomic_t runtime_starting;
     struct task_struct *runtime_task; bool runtime_started;
-    bool runtime_stopping; bool aer_recovering; bool aer_quarantine_queued; struct completion aer_quarantine_done; bool open_removing; int key;
+    bool runtime_stopping; bool aer_recovering; bool aer_quarantine_queued; bool open_removing; int key;
 };
 static struct nv_rs_gpu_owner *aer_owner;
 static bool diagnostic_lock_available = true;
@@ -574,7 +573,6 @@ static void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *pci, bool recovering)
 static bool nv_rs_pci_is_aer_recovering(const struct nv_rs_pci *pci)
 { return pci && aer_owner && aer_owner->pci == pci && aer_owner->aer_recovering; }
 static void nv_rs_hwmon_worker_stop(struct device *dev) { assert(dev); }
-static void wait_for_completion(struct completion *c) { (void)c; }
 static struct nv_rs_gpu_owner *pci_get_drvdata(struct pci_dev *pdev) { (void)pdev; return aer_owner; }
 static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = true; }
 static bool mutex_trylock(struct mutex *m)

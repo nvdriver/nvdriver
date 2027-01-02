@@ -135,7 +135,9 @@ MOCK_VERSION_H = r"""
 #ifndef _MOCK_LINUX_VERSION_H
 #define _MOCK_LINUX_VERSION_H
 #define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
+#ifndef LINUX_VERSION_CODE
 #define LINUX_VERSION_CODE KERNEL_VERSION(6, 8, 0)
+#endif
 #endif
 """
 
@@ -744,6 +746,23 @@ class UvmBridgeParityAndAbiTests(unittest.TestCase):
                             self.assertIn(sym, bridge_exported)
                         else:
                             self.assertNotIn(sym, bridge_exported)
+
+    def test_vma_start_write_export_ends_where_the_kernel_symbol_is_gpl_only(self) -> None:
+        compiler = shutil.which("cc")
+        if not compiler:
+            self.skipTest("requires cc")
+        with tempfile.TemporaryDirectory() as tmp:
+            inc_dir = Path(tmp) / "include"
+            _write_mock_headers(inc_dir)
+            for minor, exported in ((3, False), (4, True), (14, True), (15, False), (19, False)):
+                with self.subTest(kernel=f"6.{minor}"):
+                    version = (6 << 16) + (minor << 8)
+                    bridge_pp = self._preprocess(
+                        compiler, inc_dir, UVM_BRIDGE_C, [f"-DLINUX_VERSION_CODE={version}"]
+                    )
+                    self.assertEqual(
+                        re.search(r"__NV_EXPORT__\(\s*nv_vma_start_write\s*\)", bridge_pp) is not None, exported
+                    )
 
     def _compile_and_run(self, extra_defines: list[str]) -> None:
         compiler = shutil.which("cc")

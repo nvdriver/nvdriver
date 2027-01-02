@@ -107,6 +107,7 @@
 #endif
 
 #include "../nvidia/dmabuf_p2p.h"
+#include "../nvidia/nv_rs_vm_flags.h"
 #include "../nvidia/nv_rs_wq.h"
 #include "nv_rs_kms_abi.h"
 #include "nv_rs_surface_valid.h"
@@ -1909,11 +1910,7 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 		ret = -EOPNOTSUPP;
 #endif
 		if (!ret) {
-#ifdef NV_RS_HAVE_VM_FLAGS_SET
-			vm_flags_set(vma, VM_DONTEXPAND);
-#else
-			vma->vm_flags |= VM_DONTEXPAND;
-#endif
+			nv_rs_vm_flags_set(vma, VM_DONTEXPAND);
 			/* Drop the reference drm_gem_mmap_obj() acquired. */
 			drm_gem_object_put(obj);
 		}
@@ -1974,11 +1971,7 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 				ret = -EINVAL;
 				goto nvkms_out;
 			}
-#if defined(NV_RS_HAVE_VM_FLAGS_SET)
-			vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
-#else
-			vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
-#endif
+			nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 			vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
 			/* On x86 vmf_insert_pfn() takes the memory type registered for the range, not
 			 * vm_page_prot, and an unregistered range is mapped uncached. As stock 580
@@ -2010,11 +2003,7 @@ nvkms_out:
 		 * pages (nv_rs_gem_vmap_locked): a write-combined user alias of cacheable pages is not coherent with it
 		 * where the architecture honours the attribute (arm64). */
 		vma->vm_ops = &nv_rs_gem_vm_ops;
-#if defined(NV_RS_HAVE_VM_FLAGS_SET)
-		vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
-#else
-		vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
-#endif
+		nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 		vma->vm_page_prot = prot;
 		return 0;
 	} else if (!nv_gem->user_pages) {
@@ -2022,13 +2011,8 @@ nvkms_out:
 	}
 
 	vma->vm_ops = &nv_rs_gem_vm_ops;
-#if defined(NV_RS_HAVE_VM_FLAGS_SET)
-	vm_flags_clear(vma, VM_PFNMAP);
-	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
-#else
-	vma->vm_flags &= ~VM_PFNMAP;
-	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
-#endif
+	nv_rs_vm_flags_clear(vma, VM_PFNMAP);
+	nv_rs_vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
 	return 0;
 }
@@ -2473,13 +2457,7 @@ static int nv_rs_vidmem_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struc
 		return ret;
 	vma->vm_pgoff += drm_vma_node_start(&obj->vma_node);
 
-#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
-	vma_flags_set_word(&vma->flags, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
-#elif defined(NV_RS_HAVE_VM_FLAGS_SET)
-	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
-#else
-	vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
-#endif
+	nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
 	vma->vm_ops = &nv_rs_vidmem_dmabuf_vm_ops;
 	vma->vm_private_data = dmabuf;
@@ -7665,7 +7643,26 @@ static struct drm_gem_object *nv_rs_gem_prime_import(struct drm_device *dev,
 	return drm_gem_prime_import(dev, dma_buf);
 }
 
+#ifdef KBUILD_MODNAME
+/* DEFINE_DRM_GEM_FOPS() written out: a newer kernel's macro can add a GPL-only callback, which modpost
+ * refuses in this module. All of these are EXPORT_SYMBOL. */
+static const struct file_operations nv_rs_drm_fops = {
+	.owner          = THIS_MODULE,
+	.open           = drm_open,
+	.release        = drm_release,
+	.unlocked_ioctl = drm_ioctl,
+	.compat_ioctl   = drm_compat_ioctl,
+	.poll           = drm_poll,
+	.read           = drm_read,
+	.llseek         = noop_llseek,
+	.mmap           = drm_gem_mmap,
+#ifdef FOP_UNSIGNED_OFFSET
+	.fop_flags      = FOP_UNSIGNED_OFFSET, /* drm_open() requires it from 6.12 on */
+#endif
+};
+#else
 DEFINE_DRM_GEM_FOPS(nv_rs_drm_fops);
+#endif
 
 static struct drm_driver nv_rs_drm_driver = {
 	.driver_features           = DRIVER_GEM | DRIVER_RENDER |

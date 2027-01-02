@@ -27,6 +27,15 @@ endif
 ifeq ($(shell grep -qs 'vma_start_write' $(NV_RS_MM_HEADERS) && echo y),y)
 ccflags-y += -DNV_RS_HAVE_VMA_START_WRITE
 endif
+# vm_flags_set()/vm_flags_clear() call vma_start_write(), which imports __vma_start_write() from 6.15 on; that
+# symbol is GPL-only, so a module that is not GPL-compatible must not use them.
+ifeq ($(shell grep -Eqs '[[:space:]]__vma_start_write[[:space:]].*EXPORT_SYMBOL_GPL' $(objtree)/Module.symvers && echo y),y)
+ccflags-y += -DNV_RS_VMA_START_WRITE_GPL
+endif
+# usleep_range_state() (5.16, and the 5.15 stable releases that backport it) takes the task state to sleep in.
+ifeq ($(shell grep -qsw 'usleep_range_state' $(srctree)/include/linux/delay.h && grep -qsw 'usleep_range_state' $(objtree)/Module.symvers && echo y),y)
+ccflags-y += -DNV_RS_HAVE_USLEEP_RANGE_STATE
+endif
 # dev_pagemap_ops.page_free -> folio_free (6.19, stock conftest NV_PAGEMAP_OPS_HAS_FOLIO_FREE)
 ifeq ($(shell grep -qs 'folio_free' $(srctree)/include/linux/memremap.h && echo y),y)
 ccflags-y += -DNV_RS_PAGEMAP_OPS_HAS_FOLIO_FREE
