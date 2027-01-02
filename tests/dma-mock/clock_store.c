@@ -11,7 +11,7 @@
 #undef nv_rs_pci_write32
 static unsigned clock_reads;static u32 strap;
 int nv_rs_pci_read32(struct nv_rs_pci *pci,u64 offset,u32 *value)
-{if(pci->removed)return -ENODEV;assert(offset==0x101000);clock_reads++;*value=strap;return 0;}
+{if(pci->removed)return -ENODEV;if(offset==0x2125c)return -EIO;assert(offset==0x101000);clock_reads++;*value=strap;return 0;}
 int nv_rs_pci_write32(struct nv_rs_pci *pci,u64 offset,u32 value)
 {(void)pci;(void)offset;(void)value;assert(!"clock store must never write MMIO");return -EIO;}
 static bool process=true;static size_t allocations;static unsigned fail_after;

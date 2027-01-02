@@ -3253,7 +3253,7 @@ fn load_retained_gm206_pending_wpr(
     RetainedGm206WprLoad::None
 }
 
-/// Assume the same card occupies this BDF/boot0 only for an unidentified record.
+/// Assume the same card occupies this BDF/boot0 when identities cannot be compared.
 /// Preserve its pin until the caller verifies recovery on the live device.
 fn reconcile_retained_gm206_unknown_wpr(
     id: PciIdentity,
@@ -3273,11 +3273,15 @@ fn reconcile_retained_gm206_unknown_wpr(
     {
         return None;
     }
-    let slot = slots
-        .iter_mut()
-        .find(|s| {
-            s.bdf_key == key && s.boot0 == boot0 && s.identity == Gm206Identity::Unknown
-        })?;
+    let mut candidates = slots.iter_mut().filter(|s| {
+        s.bdf_key == key
+            && s.boot0 == boot0
+            && core::mem::discriminant(&identity) != core::mem::discriminant(&s.identity)
+    });
+    let slot = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
     slot.identity = identity;
     Some(slot.primary)
 }
@@ -8411,6 +8415,18 @@ mod pm_tests {
                 ));
                 assert_eq!(lease2.refresh_gm206_pending_wpr(), Ok(Some(primary)));
                 assert_eq!(lease2.gm206_pending_wpr(), Some(primary));
+                assert_eq!(
+                    load_retained_gm206_pending_wpr(id, Gm206Identity::Dsn(dsn), boot0),
+                    RetainedGm206WprLoad::Verified(primary)
+                );
+                lease2.set_gm206_pending_wpr(0);
+                assert!(retain_gm206_pending_wpr_for_identity(
+                    id,
+                    Gm206Identity::silicon([1; 16]),
+                    boot0,
+                    primary
+                ));
+                assert_eq!(lease2.refresh_gm206_pending_wpr(), Ok(Some(primary)));
                 assert_eq!(
                     load_retained_gm206_pending_wpr(id, Gm206Identity::Dsn(dsn), boot0),
                     RetainedGm206WprLoad::Verified(primary)
