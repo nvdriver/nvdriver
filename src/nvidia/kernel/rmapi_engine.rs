@@ -2522,7 +2522,19 @@ impl EngineArchMode {
             _ => false,
         }
     }
+
+    /// Legacy Pascal without an HSHUB (GP102-GP108): `bind_pascal_userd_bar1` also identity-maps the first
+    /// [`PASCAL_BAR1_IDENTITY_BYTES`] of BAR1 around the USERD pool (stock divergence SD-5257). Not GP100: its BAR1
+    /// keeps only the pool, so stock's P2P mailbox range below 512 KiB stays unmapped and the opt-in
+    /// `gp100_bar1_p2p` window (open PR #5516) finds the limit it expects. Not Maxwell: MMU v1.
+    const fn has_pascal_bar1_identity_map(self) -> bool {
+        self.is_pascal() && !self.is_pascal_with_hshub()
+    }
 }
+
+/// BAR1 bytes from offset 0 that the legacy Pascal identity map covers (PDE0 slots 0 and 2..=127 of the USERD
+/// pool's table, slot 1 being the pool itself). Stock divergence SD-5257.
+pub(crate) const PASCAL_BAR1_IDENTITY_BYTES: u64 = 256 << 20;
 
 /// Computes `(vram_cursor, vram_floor, video_last)` from the GPU's real hardware usable VRAM
 /// (`placement::Placement::usable`, read from `0x100ce0`):
@@ -2608,6 +2620,8 @@ struct PascalUserdBar1 {
     programmed_block: u32,
     programmed_userd: u32,
     ready: bool,
+    /// BAR1 bytes from offset 0 this binding identity-maps around the pool (SD-5257); 0 without the map.
+    identity_bytes: u64,
 }
 
 /// The page tables of the USERD pool in BAR1, in the GPU's own format.
@@ -13429,17 +13443,18 @@ impl LiveEngine {
         }
         let maxwell = self.arch_mode.is_maxwell();
         let table_bytes = UserdSpan::table_bytes(maxwell);
-        // Legacy Pascal (MMU v2) only: one 4 KiB PTE page per identity-mapped PDE0 slot.
-        let identity_pt_pages: u64 = if maxwell { 0 } else { 127 };
+        // One 4 KiB PTE page per identity-mapped PDE0 slot, on the chips that get the map and whose BAR1 holds it.
+        let identity = self.arch_mode.has_pascal_bar1_identity_map() && aperture >= PASCAL_BAR1_IDENTITY_BYTES;
+        let identity_pt_pages: u64 = if identity { PASCAL_BAR1_IDENTITY_BYTES / (512 * Span::PAGE) - 1 } else { 0 };
         let table = self
             .alloc_vram(table_bytes + Span::PAGE + identity_pt_pages * Span::PAGE, Span::PAGE)
             .ok_or(-12)?;
         let layout = UserdSpan::new(maxwell, table, data, bytes).ok_or(-22)?;
         let instance = table + table_bytes;
-        let limit = if maxwell {
-            Span::VA + bytes - 1
+        let limit = if identity {
+            (Span::VA + bytes).max(PASCAL_BAR1_IDENTITY_BYTES) - 1
         } else {
-            (Span::VA + bytes).max(256 * 1024 * 1024) - 1
+            Span::VA + bytes - 1
         };
         // The root, at 0x200 of the instance block.
         let (root_low, root_high) = if let EngineArchMode::Maxwell(chip) = self.arch_mode {
@@ -13473,12 +13488,12 @@ impl LiveEngine {
         // fault on an unmapped 2 MiB PDE0 slot: index 0 and 2..=127, i.e.
         // VA 0..2 MiB and 4..256 MiB. Index 1 stays the USERD pool.
         // Stock divergence SD-5257 (see docs/STOCK_DIVERGENCES.md).
-        if !maxwell {
+        if identity {
             use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::{
                 encode_pde_multi, encode_pte, Aperture, PdeMultiParams, PteParams,
             };
             let mut pt = table + table_bytes + Span::PAGE;
-            for idx in 0u32..128 {
+            for idx in 0..=identity_pt_pages as u32 {
                 if idx == 1 {
                     continue; // index 1 is the USERD pool window
                 }
@@ -13565,6 +13580,7 @@ impl LiveEngine {
             programmed_block: bind,
             programmed_userd: userd,
             ready: false,
+            identity_bytes: if identity { PASCAL_BAR1_IDENTITY_BYTES } else { 0 },
         });
         let result = (|| {
             self.write_pascal_register(reg, bind)?;
@@ -13649,12 +13665,21 @@ impl LiveEngine {
         self.pascal_userd_bar1.is_some()
     }
 
-    /// End of the Pascal BAR1 VA window that the USERD page table maps
-    /// (`2 MiB + pool`). `None` while no Pascal USERD BAR1 binding is live.
+    /// End of the BAR1 PDE0 slot the USERD pool sits in (`4 MiB`): the identity map skips the whole slot, so
+    /// video memory in `[2 MiB, 4 MiB)` has no BAR1 address even where the pool is smaller than 2 MiB. `None`
+    /// while no Pascal USERD BAR1 binding is live, and on a binding without the identity map around it (GP100,
+    /// Maxwell), where BAR1 maps no video memory but the pool.
     pub(crate) fn pascal_userd_bar1_window_end(&self) -> Option<u64> {
         use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as Span;
-        let b = self.live_pascal_userd()?;
-        Span::VA.checked_add(b.bytes)
+        self.live_pascal_userd().filter(|b| b.identity_bytes != 0)?;
+        Some(2 * Span::VA)
+    }
+
+    /// BAR1 bytes from offset 0 that map video memory 1:1 around the USERD pool (SD-5257), while that binding is
+    /// live. `None` without the map. The pool's own slot, `[2 MiB, 2 MiB + pool)`, is inside this range but maps
+    /// the pool: the video heap starts at [`Self::pascal_userd_bar1_window_end`] so no allocation lands there.
+    pub(crate) fn pascal_bar1_identity_bytes(&self) -> Option<u64> {
+        self.live_pascal_userd().map(|b| b.identity_bytes).filter(|&bytes| bytes != 0)
     }
 
     pub(crate) const fn uses_privileged_global_ctx_ptes(&self) -> bool {
@@ -25696,7 +25721,16 @@ mod tests {
                     for offset in (0..bytes).step_by(0x200) {
                         assert_eq!(m.bar1_phys(0x20_0000 + offset), Some(data + offset), "{chip:?} {offset:#x}");
                     }
-                    assert_eq!((m.bar1_phys(0x1f_f000), m.bar1_phys(0x20_0000 + bytes)), (None, None));
+                    // GP102-GP108 identity-map BAR1 around the pool's PDE0 slot up to 256 MiB (SD-5257); GP100 and
+                    // Maxwell map the pool only. The rest of the pool's slot maps nothing on either.
+                    let identity = matches!(chip, ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107);
+                    let id = |va: u64| identity.then_some(va);
+                    assert_eq!(m.bar1_phys(0x1f_f000), id(0x1f_f000), "{chip:?}");
+                    let past_pool = 0x20_0000 + bytes;
+                    assert_eq!(m.bar1_phys(past_pool), id(past_pool).filter(|&va| va >= 0x40_0000), "{chip:?}");
+                    assert_eq!(m.bar1_phys(0x40_0123), id(0x40_0123), "{chip:?}");
+                    assert_eq!(m.bar1_phys(0xfff_f000), id(0xfff_f000), "{chip:?}");
+                    assert_eq!(m.bar1_phys(0x1000_0000), None, "{chip:?}");
                     assert_eq!((m.read64(data + 0x400), m.read64(data + bytes - 8)), (0, 0));
                     assert_eq!(m.bar1_map, None);
                     // BAR1's bus address, 0x3_e000_0000, which only Maxwell's start gives the host
@@ -25715,6 +25749,42 @@ mod tests {
                     // giving BAR1 back flushes, so the flush page goes after it
                     assert_eq!(mock.with(|m| m.reg_writes.last().copied()), Some((0x10_0c10, 0)));
                 }
+            });
+        }
+    }
+
+    /// Only GP102-GP108 with a BAR1 of at least 256 MiB get the identity map around the pool (SD-5257): it sets
+    /// the instance limit to 256 MiB - 1, and the engine reports the extent and moves the video heap past the
+    /// pool's slot. GP100 keeps the pool-only limit that the opt-in `gp100_bar1_p2p` window (open PR #5516)
+    /// checks.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn only_pascal_without_an_hshub_identity_maps_bar1_around_the_pool() {
+        for (chip, bar1, identity) in [
+            (ChipId::Gp104, 0x1000_0000, true),
+            (ChipId::Gp107, 0x4_0000_0000, true),
+            (ChipId::Gp104, 0x800_0000, false),
+            (ChipId::Gp100, 0x4_0000_0000, false),
+            (ChipId::Gm107, 0x1000_0000, false),
+        ] {
+            with_userd_pool(|pool, mock, _| {
+                mock.with(|m| m.bar1_bytes = Some(bar1));
+                assert_eq!(start_legacy(pool, mock.pci(), chip, 0x2_0000_0000), Ok(()), "{chip:?}");
+                let eng = &pool.engines[0];
+                let bytes = eng.pascal_userd_bar1.map(|b| b.bytes).unwrap();
+                let instance = u64::from(userd_window(mock).0 & 0x0fff_ffff) << 12;
+                let limit = mock.with(|m| m.read64(instance + 0x208));
+                let expected = if identity { PASCAL_BAR1_IDENTITY_BYTES - 1 } else { 0x20_0000 + bytes - 1 };
+                assert_eq!(limit, expected, "{chip:?} {bar1:#x}");
+                assert_eq!(
+                    eng.pascal_bar1_identity_bytes(),
+                    identity.then_some(PASCAL_BAR1_IDENTITY_BYTES),
+                    "{chip:?} {bar1:#x}"
+                );
+                assert_eq!(eng.pascal_userd_bar1_window_end(), identity.then_some(0x40_0000), "{chip:?}");
+                assert_eq!(mock.with(|m| m.bar1_phys(0)), identity.then_some(0), "{chip:?} {bar1:#x}");
+                assert!(pool.deactivate_gpu(TSG_GPU));
+                assert_eq!(pool.engines[0].pascal_bar1_identity_bytes(), None, "{chip:?}");
             });
         }
     }
@@ -29957,6 +30027,7 @@ mod tests {
             programmed_block: 0x8000_0004,
             programmed_userd: 1,
             ready: false,
+            identity_bytes: 0,
         });
 
         mock.with(|m| m.bar1_block = 0x8000_0004);
@@ -30110,6 +30181,7 @@ mod tests {
             programmed_block: 0x8000_0004,
             programmed_userd: 1,
             ready: false,
+            identity_bytes: 0,
         });
         let (lifetime, engine) = pool.uvm_engine(gpu_id).unwrap();
         engine.record_pending_unmap_invalidation(0x1000);
@@ -37388,6 +37460,7 @@ mod tests {
                 programmed_block: 0x8000_0008,
                 programmed_userd: 1,
                 ready: false,
+                identity_bytes: 0,
             });
             mock.with(|m| {
                 m.bar1_block = 0x8000_0008;

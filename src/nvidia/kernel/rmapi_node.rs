@@ -2817,8 +2817,13 @@ fn runtime_bar1_window(gpu_id: u32, boot0: u32) -> nv_rs_core::mmu::bar1_setup::
                     RuntimeBar1Window::Unmapped
                 }
             }
-            crate::rmapi_engine::EngineArchMode::Maxwell(_)
-            | crate::rmapi_engine::EngineArchMode::Pascal(_) => RuntimeBar1Window::LegacyAperture,
+            // The Pascal identity map around the USERD pool (SD-5257) is the verified extent: a modeset
+            // buffer above it gets no static BAR1 address, and `BAR1_MAPPABLE` allocations stay below it.
+            crate::rmapi_engine::EngineArchMode::Pascal(_) => match e.pascal_bar1_identity_bytes() {
+                Some(bytes) => RuntimeBar1Window::Mapped { base: 0, bytes },
+                None => RuntimeBar1Window::LegacyAperture,
+            },
+            crate::rmapi_engine::EngineArchMode::Maxwell(_) => RuntimeBar1Window::LegacyAperture,
         };
     }
     let (gsp_base, gsp_bytes) = crate::gsp_bringup::bar1_identity_window_locked(gpu_id);
@@ -13725,8 +13730,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
             }
-            // Pascal: keep VRAM allocations out of the USERD BAR1 window
-            // [2 MiB, 2 MiB + pool) so BAR1 offsets of allocations stay usable.
+            // Pascal with the BAR1 identity map (SD-5257): keep VRAM allocations out of the
+            // USERD pool's PDE0 slot [2 MiB, 4 MiB), which BAR1 does not map 1:1.
             let video_base = pascal_userd_bar1_window_end(gpu_id).unwrap_or(0);
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: video_base,

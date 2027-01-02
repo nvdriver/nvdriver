@@ -5345,16 +5345,19 @@ static int kms_map_bar1(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *m
 	return rc;
 }
 
-/* BAR1 identity map built by bind_pascal_userd_bar1() on legacy Pascal (MMU v2):
- * VA 0..2 MiB and 4..256 MiB (the USERD pool sits at 2..4 MiB). A buffer whose
- * end is above this must not use a bar1_phys address; the first CPU write would
- * fault (0x259c bit 4). Other architectures establish their own BAR1 window. */
+/* BAR1 identity map built by bind_pascal_userd_bar1() on legacy Pascal (MMU v2)
+ * without an HSHUB, GP102-GP108: VA 0..2 MiB and 4..256 MiB (the USERD pool sits
+ * at 2..4 MiB). A buffer whose end is above this must not use a bar1_phys address;
+ * the first CPU write would fault (0x259c bit 4). GP100 (chip 0x130) keeps a BAR1
+ * with the pool only and other architectures establish their own BAR1 window
+ * (stock divergence SD-5257). */
 #define NV_RS_KMS_BAR1_IDENTITY_BYTES (256ULL << 20)
 
 static bool kms_bar1_outside_pascal_window(const struct nv_rs_kms_device *dev,
 					   u64 vram_off, u64 size)
 {
-	if (dev->caps.is_gsp_rm || (dev->caps.arch_family & 0x1f0U) != 0x130U)
+	if (dev->caps.is_gsp_rm || (dev->caps.arch_family & 0x1f0U) != 0x130U ||
+	    dev->caps.arch_family == 0x130U)
 		return false;
 	return vram_off + size > NV_RS_KMS_BAR1_IDENTITY_BYTES;
 }
