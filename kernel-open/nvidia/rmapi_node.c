@@ -1305,7 +1305,7 @@ static void nv_rs_semsurf_event_free(struct nv_rs_semsurf_event *event)
  * range was pinned through a user mapping of it (until that record is destroyed). User
  * mappings do not count: the page references vm_insert_page took keep their pages after the
  * record is gone. */
-/* Ceiling for every page this file holds, allocated or pinned user memory together: 7/8 of
+/* Ceiling for admitted allocations and pinned user memory together: 7/8 of
  * RAM. Stock 580.178.04 has none: nv_alloc_pages -> nv_alloc_system_pages (nv-vm.c:482-537)
  * asks the page allocator page by page with __GFP_RETRY_MAYFAIL (nv_compute_gfp_mask) until it
  * fails. Stock divergence SD-162. */
@@ -1315,6 +1315,8 @@ static u64 nv_rs_rmapi_total_max_pages(void)
     return ram - ram / 8;
 }
 /* Ceiling for the driver's own pages (allocations, their page arrays and DMA maps, the pools).
+ * Before admission each concurrent contiguous request can stage one uncharged run of
+ * up to 1 << MAX_PAGE_ORDER pages (1 << (MAX_ORDER - 1) on older kernels).
  * With runtime engines they may take all of the ceiling above, as stock's allocations may take
  * what the page allocator gives: a host-visible Vulkan buffer of 18 GiB on a 32 GiB host is one
  * allocation of more than half of RAM (stock divergence SD-162). Without them, 256 MiB per live
@@ -1368,10 +1370,24 @@ void nv_rs_alloc_reg_pool_popped(u64 pages);
 u64 nv_rs_alloc_reg_pool_claim(void);
 u64 nv_rs_alloc_reg_reserved_pages(void);
 /* The pool size to trim to before retrying a failed admission (AllocLedger::pool_trim_target): accounts for live
- * driver charges and both budget limits, and returns false - without a target - when even an empty pool cannot
- * admit the request, so the retained pool is not evicted for nothing. */
-bool nv_rs_alloc_reg_pool_trim_target(u64 count, u64 map_pages, u64 pool_pages, u64 total_max, u64 mem_max,
-                                      u64 *out_target);
+ * driver charges, both budget limits and whether the request can take its pages out of the pool (`pool_reuse`), and
+ * returns false - without a target - when even an empty pool cannot admit the request, so the retained pool is not
+ * evicted for nothing. */
+bool nv_rs_alloc_reg_pool_trim_target(u64 count, u64 map_pages, bool pool_reuse, u64 pool_pages, u64 total_max,
+                                      u64 mem_max, u64 *out_target);
+/* Admits the request for the state the retained pool will be trimmed to and returns that target
+ * (AllocLedger::reserve_for_trim): the charge is taken before the trim releases the lock, so the headroom this request
+ * pays to release cannot be reserved by another client while the trim runs. */
+bool nv_rs_alloc_reg_reserve_for_trim(u64 count, u64 map_pages, bool pool_reuse, u64 pool_pages, u64 total_max,
+                                      u64 mem_max, u64 *out_target);
+/* Whether any trim of the retained pool could admit the request (AllocLedger::admits_at_an_empty_pool): the guard
+ * nv_rs_alloc_reg_pool_trim_target applies before it computes a target, asked before pages are taken or allocated.
+ * Read under nv_rs_rmapi_alloc_lock. */
+bool nv_rs_alloc_reg_admits_at_an_empty_pool(u64 count, u64 map_pages, u64 total_max, u64 mem_max);
+/* Makes sure the record table has a free slot before anything is trimmed (nv_rs_alloc_reg_reserve_slot): the table
+ * grows with kvzalloc, so a record that cannot be filed must be refused before its pool eviction is paid for. */
+bool nv_rs_alloc_reg_reserve_slot(void);
+bool nv_rs_alloc_reg_within_limits(u64 pool, u64 total_max, u64 mem_max);
 bool nv_rs_alloc_reg_pool_trim_target_fresh(u64 pages, bool user_pinned, u64 pool_pages, u64 total_max,
                                             u64 mem_max, u64 *out_target);
 /* A charge no record carries - an extent's pages, a record's per-device DMA map - admitted and released as a unit. */
@@ -3459,7 +3475,7 @@ static u64 nv_rs_ho_chunk_free_list(struct nv_rs_ho_pool *pool, struct list_head
 static u64 nv_rs_ho_pool_detach_locked(struct nv_rs_ho_pool *pool,
                                        struct list_head *reclaim,
                                        u64 target_pages, u64 min_keep_avail,
-                                       bool *out_in_scrub)
+                                       bool *out_in_scrub, bool bounded)
 {
     u64 detached = 0, avail_after;
     unsigned int dirty_pass;
@@ -3480,6 +3496,8 @@ static u64 nv_rs_ho_pool_detach_locked(struct nv_rs_ho_pool *pool,
             while (!list_empty(&lists[oi]) && detached < target_pages) {
                 struct nv_rs_ho_chunk *c =
                     list_first_entry(&lists[oi], struct nv_rs_ho_chunk, node);
+                if (bounded && c->nr_pages > target_pages - detached)
+                    break;
                 if (min_keep_avail > 0 &&
                     (avail_after < min_keep_avail || avail_after - min_keep_avail < c->nr_pages))
                     break;
@@ -3831,7 +3849,7 @@ static void nv_rs_ho_pool_trim_to(struct nv_rs_ho_pool *pool, u64 target_pages,
             bool saw_in_scrub = false;
             detached = nv_rs_ho_pool_detach_locked(pool, &reclaim,
                                                    total - target_pages, keep,
-                                                   &saw_in_scrub);
+                                                   &saw_in_scrub, false);
             if (!detached && !flushed_scrub && saw_in_scrub)
                 need_flush = true;
             if (!detached && !need_flush && own_total && preserve_claims &&
@@ -3963,7 +3981,7 @@ static unsigned long nv_rs_ho_shrinker_scan(struct shrinker *s, struct shrink_co
      * runs under nv_rs_rmapi_alloc_lock. */
     if (!mutex_trylock(&nv_rs_rmapi_alloc_lock))
         return SHRINK_STOP;
-    detached = nv_rs_ho_pool_detach_locked(pool, &reclaim, (u64)target, 0, NULL);
+    detached = nv_rs_ho_pool_detach_locked(pool, &reclaim, (u64)target, 0, NULL, false);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 
     if (!detached)
@@ -4076,7 +4094,7 @@ static void nv_rs_ho_pool_exit(struct nv_rs_ho_pool *pool)
 #endif
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    (void)nv_rs_ho_pool_detach_locked(pool, &reclaim, U64_MAX, 0, NULL);
+    (void)nv_rs_ho_pool_detach_locked(pool, &reclaim, U64_MAX, 0, NULL, false);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 
     (void)nv_rs_ho_chunk_free_list(pool, &reclaim);
@@ -4149,11 +4167,11 @@ static void nv_rs_sysmem_pool_push_pages(struct page **pages, u64 count, int ret
  * Runs outside nv_rs_rmapi_lock in a sleepable context; pool ordering lives in
  * Rust (`SysmemPagePool` in `src/nvidia/src/rmapi/alloc_registry.rs`).
  */
-static u64 nv_rs_rmapi_trim_page_pools_impl(unsigned long retain_pages, bool preserve_claims)
+static u64 nv_rs_rmapi_trim_page_pools_impl(unsigned long retain_pages, bool preserve_claims, u64 limit)
 {
     u64 freed = 0;
 
-    for (;;) {
+    while (freed < limit) {
         struct page *page;
         u64 eff_retain;
 
@@ -4178,7 +4196,7 @@ static u64 nv_rs_rmapi_trim_page_pools_impl(unsigned long retain_pages, bool pre
 
 static void nv_rs_rmapi_trim_page_pools(unsigned long retain_pages)
 {
-    nv_rs_rmapi_trim_page_pools_impl(retain_pages, false);
+    nv_rs_rmapi_trim_page_pools_impl(retain_pages, false, U64_MAX);
 }
 
 /*
@@ -4207,41 +4225,39 @@ static void nv_rs_rmapi_trim_wb_order0_for_target(u64 target, bool preserve_clai
     ho_pages = nv_rs_rmapi_reclaimable_pool_pages();
     wb_target = target > ho_pages ? target - ho_pages : 0;
     if (nv_rs_sysmem_pool_len() > wb_target)
-        nv_rs_rmapi_trim_page_pools_impl((unsigned long)wb_target, preserve_claims);
+        nv_rs_rmapi_trim_page_pools_impl((unsigned long)wb_target, preserve_claims, U64_MAX);
 }
 
-/* Frees `need` pooled pages or more, whole chunks first and then all unclaimed order-0 pages. A pool of chunks that a
+/* Contiguous recovery limits removals to need. For a fragmented tail, whole chunks
+ * may exceed the shortfall and all idle order-0 pages can be reclaimed. A pool that a
  * request has a claim on is left alone: the claim needs chunks that fit the request, which a count of pages does not
  * show. Unlike the shrinkers it waits for nv_rs_rmapi_alloc_lock, and unlike nv_rs_rmapi_trim_pools_to() it counts what
  * it frees itself, so a pool that changes for another reason meanwhile does not matter. Returns whether anything was
  * freed. Runs outside all locks. */
-static bool nv_rs_rmapi_free_idle_pooled(u64 need)
+static bool nv_rs_rmapi_free_idle_pooled(u64 need, bool bounded)
 {
     struct nv_rs_ho_pool *pools[] = { &nv_rs_wb_ho_pool, &nv_rs_pat_pool };
-    u64 freed = 0;
+    u64 freed = 0, detached = 0;
     size_t i;
 
-    for (i = 0; i < ARRAY_SIZE(pools) && freed < need; i++) {
+    for (i = 0; i < ARRAY_SIZE(pools) && (bounded ? detached : freed) < need; i++) {
         LIST_HEAD(reclaim);
 
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         if (nv_rs_pool_claims[pools[i]->cfg->kind] == 0)
-            (void)nv_rs_ho_pool_detach_locked(pools[i], &reclaim, need - freed, 0, NULL);
+            detached += nv_rs_ho_pool_detach_locked(pools[i], &reclaim,
+                                                     need - (bounded ? detached : freed),
+                                                     0, NULL, bounded);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         freed += nv_rs_ho_chunk_free_list(pools[i], &reclaim);
     }
-    if (freed < need)
-        freed += nv_rs_rmapi_trim_page_pools_impl(0, true);
+    if ((bounded ? detached : freed) < need)
+        freed += nv_rs_rmapi_trim_page_pools_impl(0, true, bounded ? need - detached : U64_MAX);
     return freed > 0;
 }
 
-/* Trims idle/unclaimed order-0 WB pages first, then idle/unclaimed WB high-order
- * pages, then idle/unclaimed PAT pages, down to at most `target` combined pages
- * without disturbing in-flight reservations. If `total_pool > target` still holds
- * after pass 1, pass 2 reclaims indivisible multi-order chunks (WB_HO then PAT)
- * and, when `!preserve_claims`, trims order-0 WB.
- * Runs outside `nv_rs_rmapi_alloc_lock` in a sleepable context. Returns true iff
- * the combined pool count actually decreased below `before_total`. */
+/* Keep in-flight reservations intact. A fresh charge may also reclaim indivisible
+ * chunks when the idle inventory alone cannot supply its headroom. */
 static bool nv_rs_rmapi_trim_pools_to(u64 target, u64 before_total, bool preserve_claims)
 {
     nv_rs_rmapi_trim_wb_order0_for_target(target, true);
@@ -4249,9 +4265,9 @@ static bool nv_rs_rmapi_trim_pools_to(u64 target, u64 before_total, bool preserv
         nv_rs_ho_pool_trim_to(&nv_rs_wb_ho_pool, target, true, false);
     if (nv_rs_rmapi_total_pool_pages() > target)
         nv_rs_ho_pool_trim_to(&nv_rs_pat_pool, target, true, false);
-    if (nv_rs_rmapi_total_pool_pages() > target)
+    if (!preserve_claims && nv_rs_rmapi_total_pool_pages() > target)
         nv_rs_ho_pool_trim_to(&nv_rs_wb_ho_pool, target, false, false);
-    if (nv_rs_rmapi_total_pool_pages() > target)
+    if (!preserve_claims && nv_rs_rmapi_total_pool_pages() > target)
         nv_rs_ho_pool_trim_to(&nv_rs_pat_pool, target, false, false);
     if (!preserve_claims && nv_rs_rmapi_total_pool_pages() > target)
         nv_rs_rmapi_trim_wb_order0_for_target(target, false);
@@ -4282,7 +4298,7 @@ static noinline bool nv_rs_rmapi_pool_fit_fresh(u64 need, bool user_pinned)
         return false;
     if (total_pool <= target)
         return true;
-    if (nv_rs_rmapi_trim_pools_to(target, total_pool, true))
+    if (nv_rs_rmapi_trim_pools_to(target, total_pool, false))
         return true;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     total_pool = nv_rs_rmapi_total_pool_pages();
@@ -4332,37 +4348,6 @@ static bool nv_rs_rmapi_extra_charge_try_reclaim(u32 status, int *attempt,
         return false;
     (*attempt)++;
     return true;
-}
-
-/* A pool that fills the driver's own cap leaves no room for the fresh pages an admission also needs - a record's DMA
- * map - and nothing else reclaims it: retained pages are a cache, and -1 retention never trims them on client close, so
- * every such admission would be refused until the module unloads. The pool is therefore trimmed to the target the
- * ledger computes (`AllocLedger::pool_trim_target`), which leaves room for the request's map pages AND the driver
- * charges already live - a fixed `mem_max - map_pages` target is too high once those charges are counted - and which
- * refuses to trim when even an empty pool cannot admit the request (the charged driver pages alone leave no room, so
- * evicting the pool would only lose reuse). Returns whether it trimmed, so a caller knows a retry can differ from
- * the attempt that failed. */
-static noinline bool nv_rs_rmapi_pool_fit_memory_max(u64 count, u64 map_pages, bool can_reuse)
-{
-    u64 target, total_pool;
-    bool ok;
-
-    if (!can_reuse) {
-        u64 need = count + map_pages;
-        if (need < count)
-            return false;
-        return nv_rs_rmapi_pool_fit_fresh(need, false);
-    }
-
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    total_pool = nv_rs_rmapi_total_pool_pages();
-    ok = nv_rs_alloc_reg_pool_trim_target(count, map_pages, total_pool,
-                                          nv_rs_rmapi_total_max_pages(),
-                                          nv_rs_rmapi_memory_max_pages(), &target);
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    if (!ok || total_pool <= target)
-        return false;
-    return nv_rs_rmapi_trim_pools_to(target, total_pool, false);
 }
 
 /* The page-attribute changes of the original's nv_set_pages_array_type (580.178.04 nv-vm.c:106-128), which it has
@@ -4652,13 +4637,18 @@ static u64 nv_rs_rmapi_dma_array_pages(u64 count)
 }
 
 /* The pages the scatterlist of a whole-allocation map occupies: one entry per page (sizeof(struct scatterlist) = 32 B
- * on x86_64, so one budget page per 128 pages of range). A map of more than one page builds one, so its cost is
- * reserved with the record (nv_rs_rmapi_dma_map_pages). */
+ * on x86_64, so one budget page per 128 pages of range). sg_alloc_table_from_pages_segment() chains chunks of at most
+ * SG_MAX_SINGLE_ALLOC entries (PAGE_SIZE / sizeof(struct scatterlist), scatterlist.h), and sg_chain() writes the link
+ * into the last entry of every non-final chunk: a chunk carries one entry fewer than it holds, and a charge that
+ * ignored the link entry would let a large map retain more scatterlist storage than admission gave it - the gap
+ * growing with the map. A map of more than one page builds one, so its cost is reserved with the record
+ * (nv_rs_rmapi_dma_map_pages). */
 static u64 nv_rs_rmapi_dma_sg_pages(u64 count)
 {
     const u64 pages_per_sg_page = PAGE_SIZE / sizeof(struct scatterlist);
 
-    return count / pages_per_sg_page + (count % pages_per_sg_page ? 1 : 0);
+    /* The first chunk holds `pages_per_sg_page` entries, every chunk after it one fewer. Callers pass count >= 2. */
+    return (count + pages_per_sg_page - 3) / (pages_per_sg_page - 1);
 }
 
 /* What a record's first map costs: the encoded addresses every mapping needs, plus the scatterlist the
@@ -5050,8 +5040,8 @@ static u64 nv_rs_sg_amdv1_nl7_bytes(const struct sg_table *sgt, u64 init_off,
 }
 
 /* The pages sg_alloc_table() allocates for `nents` entries: chunks of one page, where every chunk but the last gives one
- * entry to the link to the next. Admits the guard page of stock divergence SD-26 only; nv_rs_rmapi_dma_sg_pages(), which
- * every record reserves for its map, does not count the links. */
+ * entry to the link to the next. The guard page of stock divergence SD-26 uses the actual entry count,
+ * while nv_rs_rmapi_dma_sg_pages() budgets for one entry per page of the allocation. */
 static u64 nv_rs_rmapi_dma_sg_table_pages(u64 nents)
 {
     const u64 per_chunk = PAGE_SIZE / sizeof(struct scatterlist);
@@ -5252,6 +5242,21 @@ static bool nv_rs_rmapi_dma_load_segments(struct nv_rs_rmapi_dma_map *dm)
             dm->encoded[page++] = base + (n << PAGE_SHIFT) + 1;
     }
     return page == dm->count;
+}
+
+/* Called under the allocation lock before publication, including after an optional
+ * whole-span mapping is discarded. Return the record's share and release fresh pages. */
+static void nv_rs_rmapi_dma_refund_sg(struct nv_rs_rmapi_dma_map *dm)
+{
+    u64 pages = nv_rs_rmapi_dma_sg_pages(dm->count);
+    u64 back = pages < dm->reserved ? pages : dm->reserved;
+    u64 fresh = pages - back;
+
+    dm->reserved -= back;
+    dm->charge -= pages;
+    if (fresh)
+        nv_rs_alloc_reg_uncharge_extra(fresh, dm->user_pinned);
+    nv_rs_alloc_reg_return_map_charge(dm->alloc_token, back, dm->user_pinned);
 }
 
 /* nv_dma_map_scatterlist (620.73.04 nv-dma.c:356-399): every page of the allocation in one scatterlist
@@ -5967,7 +5972,11 @@ static bool nv_rs_rmapi_shared_range(struct mm_struct *mm, unsigned long start, 
 }
 
 /* The pages the page array of a registration of `count` pages occupies: one pointer per page, so one page of the
- * budget per 512 pages of range with 4 KiB pages and 64-bit pointers (PAGE_SIZE / sizeof(struct page *)).
+ * budget per 512 pages of range with 4 KiB pages and 64-bit pointers (PAGE_SIZE / sizeof(struct page *)), plus the
+ * fixed `struct nv_rs_rmapi_alloc` header every record carries - the charge must cover what
+ * `struct_size(alloc, pages, count)` actually allocates, or an array that ends just under a page boundary is charged
+ * one page and allocates two (the same rounding the DMA-map array charge takes, nv_rs_rmapi_dma_array_pages). A
+ * registration whose header and array fit in one page still pays one page.
  *
  * A registration that rides on a shared extent's charge is charged this, so the host-pin budget also bounds the
  * kernel memory such records hold: charge and array are one page of budget per page of array, so the arrays of all
@@ -5982,9 +5991,9 @@ static bool nv_rs_rmapi_shared_range(struct mm_struct *mm, unsigned long start, 
  * is memory that exists per record. */
 static u64 nv_rs_rmapi_page_array_pages(u64 count)
 {
-    const u64 pages_per_array_page = PAGE_SIZE / sizeof(struct page *);
+    size_t bytes = struct_size((struct nv_rs_rmapi_alloc *)NULL, pages, count);
 
-    return count / pages_per_array_page + (count % pages_per_array_page ? 1 : 0);
+    return bytes / PAGE_SIZE + (bytes % PAGE_SIZE ? 1 : 0);
 }
 
 /* Charges a pin of `count` pages covering [start, end). Called with mmap_read_lock held, before the pages are pinned.
@@ -6541,6 +6550,36 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
 EXPORT_SYMBOL(nv_rs_rmapi_register_external_sgt);
 #endif
 
+/* Whether any trim of the retained pool could still admit the request (AllocLedger::admits_at_an_empty_pool). Asked
+ * before pages are taken: a request the budget refuses with an empty pool is answered without the allocation work,
+ * which can sleep under the node mutex. The ledger is read under nv_rs_rmapi_alloc_lock, which every other path
+ * mutates it under. */
+static bool nv_rs_rmapi_admits_at_an_empty_pool(u64 count, u64 map_pages)
+{
+    bool ok;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    ok = nv_rs_alloc_reg_admits_at_an_empty_pool(count, map_pages,
+                                                 nv_rs_rmapi_total_max_pages(),
+                                                 nv_rs_rmapi_memory_max_pages());
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return ok;
+}
+
+/* Makes room for one more record slot before anything is trimmed (nv_rs_alloc_reg_reserve_slot). The table grows with
+ * kvzalloc, and a request whose record cannot be filed after its pool eviction has already been paid for leaves that
+ * eviction with Linux, where nothing can restore it. The ledger is serialised by nv_rs_rmapi_alloc_lock, as for every
+ * other call into it. */
+static bool nv_rs_rmapi_record_slot_ready(void)
+{
+    bool ok;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    ok = nv_rs_alloc_reg_reserve_slot();
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return ok;
+}
+
 /* High-order zeroed page helper: allocates `order` contiguous pages with `__GFP_ZERO`
  * (`clear_huge_page`/`clear_page_erms` fast path) and splits them cleanly without `__GFP_COMP`
  * so `vm_insert_pages` avoids per-page compound folio refcount RMWs. */
@@ -6835,6 +6874,23 @@ static u64 nv_rs_rmapi_free_partial_alloc(struct page **pages, u64 filled,
     return leaked + nv_rs_rmapi_free_or_leak_pages(pages, pat_o9, true);
 }
 
+/* Stage the run before admission so an unavailable run avoids the budget trim.
+ * Only a failed run can spend its page count on recovery. Retry once after actual reclaim. */
+static struct page *nv_rs_rmapi_alloc_run(unsigned int order, u64 count)
+{
+    struct page *head;
+
+#ifndef NV_RS_PCI_TEST_EDU
+    /* Without split_page() a higher order cannot succeed even after reclaim. */
+    if (order > 0)
+        return NULL;
+#endif
+    head = nv_rs_alloc_zeroed_order(order, GFP_KERNEL);
+    if (!head && nv_rs_rmapi_free_idle_pooled(count, true))
+        head = nv_rs_alloc_zeroed_order(order, GFP_KERNEL);
+    return head;
+}
+
 /* nv_alloc_pages: `count` zeroed pages. On a 4 KiB kernel a GPU page up to 2 MiB comes as whole, naturally
  * aligned runs of its size; other granules are not provided. */
 u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token)
@@ -6849,8 +6905,12 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     u64 tok = 0;
     bool ok;
     bool want_wc;
-    bool trimmed_reuse = false;
-    bool trimmed_fresh = false;
+    struct page *head = NULL;
+    unsigned int order = 0;
+    u64 order_pages = 0;
+    u64 target = 0;
+    bool fresh_retry = false;
+    bool trimmed;
     unsigned int min_order;
 
     if (!count || cache > 2)
@@ -6866,7 +6926,34 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         return NV_RS_STATUS_NOT_SUPPORTED;
     want_wc = (cache == 2) && nv_rs_pat_wc_supported();
     map_pages = nv_rs_rmapi_dma_map_pages(count);
-    for (;;) {
+    if (contiguous && count > 1) {
+        if (count > (U64_MAX >> PAGE_SHIFT))
+            return NV_RS_STATUS_NO_MEMORY;
+        order = get_order(count << PAGE_SHIFT);
+#if defined(MAX_PAGE_ORDER)
+        if (order > MAX_PAGE_ORDER)
+#else
+        if (order >= MAX_ORDER)
+#endif
+            return NV_RS_STATUS_NO_MEMORY;
+    }
+    if (!nv_rs_rmapi_admits_at_an_empty_pool(count, map_pages) || !nv_rs_rmapi_record_slot_ready())
+        return NV_RS_STATUS_NO_MEMORY;
+    alloc = kvmalloc(struct_size(alloc, pages, count), GFP_KERNEL_ACCOUNT);
+    if (!alloc)
+        return NV_RS_STATUS_NO_MEMORY;
+    memset(alloc, 0, sizeof(*alloc));
+    if (contiguous && count > 1) {
+        head = nv_rs_rmapi_alloc_run(order, count);
+        if (!head) {
+            kvfree(alloc);
+            return NV_RS_STATUS_NO_MEMORY;
+        }
+        order_pages = 1ULL << order;
+    }
+retry_admission:
+    trimmed = false;
+    {
         bool can_reuse = false;
         enum nv_rs_pool_kind match_kind = NV_RS_POOL_NONE;
 
@@ -6879,7 +6966,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
          * order-0 WB, or WC PAT) has enough unclaimed poppable pages to cover `count`,
          * preventing cross-pool over-admission. `cache == 1` (`UC-`) never uses either
          * high-order pool. */
-        if (!(contiguous && count > 1) && !min_order) {
+        if (!fresh_retry && !(contiguous && count > 1) && !min_order) {
             if (cache == 0) {
                 if (nv_rs_ho_pool_can_reuse(&nv_rs_wb_ho_pool, count,
                                             nv_rs_pool_claims[NV_RS_POOL_WB_HO])) {
@@ -6919,6 +7006,16 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                     nv_rs_alloc_reg_pool_popped(claim_added);
                 ok = false;
             }
+            if (!ok) {
+                /* Reserve against the trimmed pool while the matching inventory is still locked. */
+                ok = nv_rs_alloc_reg_reserve_for_trim(count, map_pages, can_reuse, pool,
+                                                      nv_rs_rmapi_total_max_pages(),
+                                                      nv_rs_rmapi_memory_max_pages(), &target);
+                if (ok) {
+                    trimmed = true;
+                    claim_added = nv_rs_alloc_reg_pool_claim() - claim_before;
+                }
+            }
             if (ok && can_reuse) {
                 claim_kind = match_kind;
                 local_claim = count;
@@ -6927,44 +7024,38 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
             }
         }
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        if (ok)
-            break;
-        /* Nothing else can be over the cap here except the retained pool (a GPU removed from under it, or -1
-         * retention that never trims): bring it down far enough to leave the map its room as well, and take the
-         * admission once more. When a reuse trim evicts the chunks that enabled reuse and the retry falls back to
-         * fresh admission, allow one bounded fresh-allocation trim pass before returning NO_MEMORY. */
-        if (can_reuse && !trimmed_reuse && !trimmed_fresh) {
-            trimmed_reuse = true;
-            if (nv_rs_rmapi_pool_fit_memory_max(count, map_pages, true))
-                continue;
-        }
-        if (trimmed_fresh || !nv_rs_rmapi_pool_fit_memory_max(count, map_pages, false))
-            return NV_RS_STATUS_NO_MEMORY;
-        trimmed_fresh = true;
     }
-    alloc = kvmalloc(struct_size(alloc, pages, count), GFP_KERNEL_ACCOUNT);
-    if (!alloc)
-        return nv_rs_rmapi_fail_alloc(NULL, count, 0, map_pages, claim_kind, &local_claim);
-    memset(alloc, 0, sizeof(*alloc));
-    if (contiguous && count > 1) {
-        unsigned int order = get_order(count << PAGE_SHIFT);
-        struct page *head;
-        u64 total_order_pages;
-
-#if defined(MAX_PAGE_ORDER)
-        if (order > MAX_PAGE_ORDER) {
-#else
-        if (order >= MAX_ORDER) {
-#endif
-            return nv_rs_rmapi_fail_alloc(alloc, count, 0, map_pages, claim_kind, &local_claim);
+    if (ok && trimmed) {
+        /* Leave each pool's claimed pages available. A concurrent push or an indivisible
+         * chunk can prevent reaching the target, so verify before using the reservation. */
+        nv_rs_rmapi_trim_pools_to(target, pool, true);
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        pool = nv_rs_rmapi_total_pool_pages();
+        ok = pool <= target &&
+             nv_rs_alloc_reg_within_limits(pool, nv_rs_rmapi_total_max_pages(),
+                                           nv_rs_rmapi_memory_max_pages());
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (!ok) {
+            nv_rs_rmapi_unreserve_alloc_parts(count, map_pages, claim_kind, &local_claim);
+            /* A claimed high-order chunk may be too large to retain at the target.
+             * Retry once as fresh, after returning this request's claim. */
+            if (claim_kind != NV_RS_POOL_NONE) {
+                claim_kind = NV_RS_POOL_NONE;
+                fresh_retry = true;
+                goto retry_admission;
+            }
         }
-        head = nv_rs_alloc_zeroed_order(order, GFP_KERNEL);
-        if (!head)
-            return nv_rs_rmapi_fail_alloc(alloc, count, 0, map_pages, claim_kind, &local_claim);
-        total_order_pages = 1ULL << order;
+    }
+    if (!ok) {
+        for (index = 0; index < order_pages; index++)
+            __free_page(head + index);
+        kvfree(alloc);
+        return NV_RS_STATUS_NO_MEMORY;
+    }
+    if (head) {
         for (index = 0; index < count; index++)
             alloc->pages[index] = head + index;
-        for (; index < total_order_pages; index++)
+        for (; index < order_pages; index++)
             __free_page(head + index);
     } else if (min_order) {
         index = nv_rs_alloc_aligned_chunks(alloc->pages, count, min_order);
@@ -7066,7 +7157,8 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         if (index < count) {
             /* Direct reclaim gets nothing from the pools while another thread holds nv_rs_rmapi_alloc_lock, and with
              * __GFP_RETRY_MAYFAIL the tail gives up then. Free what is missing here, waiting for the lock. */
-            if (nv_rs_rmapi_total_pool_pages() > 0 && nv_rs_rmapi_free_idle_pooled(count - index))
+            if (nv_rs_rmapi_total_pool_pages() > 0 &&
+                nv_rs_rmapi_free_idle_pooled(count - index, false))
                 index = nv_rs_alloc_noncontig_fresh_pages(alloc->pages, index, count, &allow_o9);
         }
         if (index < count) {
@@ -7300,7 +7392,7 @@ static void nv_rs_rmapi_gtt_map_unlocked(u32 gpu_id, u64 token)
         put_device(mapping.dev);
         return;
     }
-    pages = nv_rs_rmapi_dma_array_pages(alloc->count);
+    pages = nv_rs_rmapi_dma_map_pages(alloc->count);
     charged = nv_rs_alloc_reg_charge_map(token, pages, alloc->user_pinned, nv_rs_rmapi_total_pool_pages(),
                                          nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages(), &reserved);
     if (charged)
@@ -10175,7 +10267,7 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
     struct nv_rs_rmapi_dma_map *dm = NULL;
     struct device *dev;
     dma_addr_t dma;
-    u64 map_pages, sg_pages, reserved;
+    u64 map_pages, reserved;
     bool user_pinned, created = false;
     u32 rc = 0;
     int attempt = 0;
@@ -10342,7 +10434,6 @@ retry_lookup:
                              * and falls back to per-page admission for only the requested page. */
                             nv_rs_rmapi_dma_unmap_whole_discard(dm);
                             dm_needs_sync = false;
-                            whole_mapped = false;
                             nv_rs_rmapi_extra_charge_need = 0;
                         } else {
                             u64 extra_need = nv_rs_rmapi_extra_charge_need;
@@ -10361,26 +10452,12 @@ retry_lookup:
                     }
                 }
             }
-            if (!whole_mapped) {
-                sg_pages = alloc->count < 2 ? 0 : nv_rs_rmapi_dma_sg_pages(alloc->count);
-                if (sg_pages) {
-                    u64 back = sg_pages < dm->reserved ? sg_pages : dm->reserved;
-                    u64 fresh = sg_pages - back;
-
-                    dm->reserved -= back;
-                    dm->charge -= sg_pages;
-                    /* What the record had reserved returns to it; what the fresh budget paid returns to the budget.
-                     * Returning all of `sg_pages` to the record when part of them were fresh would leave the fresh
-                     * portion booked to a map that no longer carries them until the allocation is destroyed
-                     * (CodeRabbit on #566, round 11). */
-                    if (fresh)
-                        nv_rs_alloc_reg_uncharge_extra(fresh, user_pinned);
-                    nv_rs_alloc_reg_return_map_charge(alloc->token, back, user_pinned);
-                }
-            }
         }
-        if (!dm->sg_mapped)
+        if (!dm->sg_mapped) {
+            if (dm->count >= 2)
+                nv_rs_rmapi_dma_refund_sg(dm);
             memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
+        }
         insert_rc = nv_rs_dma_reg_insert(alloc, gpu_id, dev, dm, dm_needs_sync);
         if (insert_rc != 0) {
             /* drops the unpublished mapping, the charge and the device reference */
@@ -10795,13 +10872,9 @@ retry_lookup:
                 goto retry_dev;
             return nv_rs_rmapi_dma_admit_refusal(admit_rc, single_seg_only);
         }
-        /* A new map pays for its encoded addresses only; a lookup above charges nothing. Unlike the scalar lookup
-         * (nv_rs_rmapi_dma_map_pages), this one does not charge the scatterlist nv_rs_rmapi_dma_map_whole builds below:
-         * for a record's first map its pages stay in the record's own reservation. The record's side of the budget is
-         * taken now, under the lock: `alloc` carries no reference of its own, so a concurrent final release could free
-         * it before a later read. The record's own reservation covers its first map (nv_rs_alloc_reg_charge_map). */
+        /* Both lookups reserve the whole map before attempting the optional scatterlist. */
         user_pinned = alloc->user_pinned;
-        map_pages = nv_rs_rmapi_dma_array_pages(alloc->count);
+        map_pages = nv_rs_rmapi_dma_map_pages(alloc->count);
         if (!nv_rs_alloc_reg_charge_map(alloc->token, map_pages, user_pinned, nv_rs_rmapi_total_pool_pages(),
                                         nv_rs_rmapi_total_max_pages(),
                                         nv_rs_rmapi_memory_max_pages(), &reserved)) {
@@ -10885,8 +10958,11 @@ retry_lookup:
                 }
             }
         }
-        if (!dm->sg_mapped)
+        if (!dm->sg_mapped) {
+            if (dm->count >= 2)
+                nv_rs_rmapi_dma_refund_sg(dm);
             memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
+        }
         insert_rc = nv_rs_dma_reg_insert(alloc, gpu_id, dev, dm, dm_needs_sync);
         if (insert_rc != 0) {
             /* drops the unpublished mapping, the charge and the device reference */

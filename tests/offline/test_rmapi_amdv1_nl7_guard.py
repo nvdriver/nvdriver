@@ -928,8 +928,7 @@ static void check_lookups(struct device *dev, struct page **pages, u64 count, bo
     use_alloc(&alloc, dev, pages, count);
     for (int batch = 0; batch < 2; batch++) {
         for (size_t o = 0; o < ARRAY_SIZE(owns); o++) {
-            /* The single-page lookup pays for the scatterlist as well, the batched one for the page addresses. */
-            const u64 paid = batch ? array : with_table;
+            const u64 paid = with_table;
             const u64 own = owns[o], fresh = paid > own ? paid - own : 0;
             u64 dmas[4] = { 0 };
 
@@ -997,8 +996,7 @@ static void check_header_cost(struct device *dev, struct page **pages)
     }
 }
 
-/* A batched lookup with headroom for the page addresses alone, 17 pages for 32 MiB: admitted on every IOMMU, with the
- * unpadded scatterlist or, when that fails, page by page. */
+/* Both lookups need room for the whole map. A failed scatterlist returns its charge. */
 static void check_array_only_headroom(struct device *dev, struct page **pages, u64 count)
 {
     static struct nv_rs_rmapi_alloc alloc;
@@ -1010,7 +1008,9 @@ static void check_array_only_headroom(struct device *dev, struct page **pages, u
 
         g_fail_sg_alloc = fail == 1;
         g_fail_dma_map = fail == 2;
-        assert(look_up(true, 0, array, dmas) == 0);
+        assert(look_up(true, 0, array, dmas) == NV_RS_STATUS_NO_MEMORY);
+        check_ledger(0);
+        assert(look_up(true, 0, nv_rs_rmapi_dma_map_pages(count), dmas) == 0);
         g_fail_sg_alloc = false;
         g_fail_dma_map = false;
         assert(g_registered != NULL && g_registered->sg_mapped == (fail == 0));
@@ -1018,7 +1018,8 @@ static void check_array_only_headroom(struct device *dev, struct page **pages, u
         for (u64 i = 0; i < 4; i++)
             assert(dmas[i] == (fail ? DMA_OFFSET + page_to_phys(pages[1 + i]) :
                                       g_dma_iova_base + ((1 + i) << PAGE_SHIFT)));
-        assert(g_registered->charge == array && g_registered->reserved == 0 && g_extra_charged == array);
+        const u64 paid = fail ? array : nv_rs_rmapi_dma_map_pages(count);
+        assert(g_registered->charge == paid && g_registered->reserved == 0 && g_extra_charged == paid);
         assert(g_live_dma_maps == (fail ? 4 : 1));
         check_ledger(0);
         drop_registered(0);
@@ -1174,8 +1175,8 @@ static u32 look_up_single(u64 start, u64 budget, u64 *base)
 static void check_single_seg(struct device *dev, struct page **pages, u64 count)
 {
     static struct nv_rs_rmapi_alloc alloc;
-    const u64 array = nv_rs_rmapi_dma_array_pages(count);
-    const u64 peak = array + 4, keep = 2; /* two candidates and two tables; the guard page and its table */
+    const u64 array = nv_rs_rmapi_dma_map_pages(count);
+    const u64 peak = array + 2, keep = 1; /* two candidates, one extra table and the guard page */
     u64 base, dmas[4];
 
     use_alloc(&alloc, dev, pages, count);
@@ -1925,8 +1926,7 @@ int main(void)
 
         /* 12b. A fragmented allocation of 4 GiB less one page, which with the guard page just fits in one DMA segment
          *      boundary window: 4,096 two-page NL7 runs (32 MiB, the threshold) and 1,040,384 single
-         *      pages. The table reserved with the record (nv_rs_rmapi_dma_sg_pages(count)) leaves out the link entries,
-         *      33 pages here; the padding pays for them. */
+         *      pages. The reservation includes links and covers the table even with the guard entry. */
         {
             const u64 n = (1ULL << 20) - 1;
             const unsigned int nl7_runs = 4096U;
@@ -1962,13 +1962,13 @@ int main(void)
             g_alloc_page_calls = 0;
             assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, syn_ptrs, &bytes_nl7) == false);
             assert(g_alloc_page_calls == 0 && dm->sg_pad_page == NULL && g_extra_charged == 0);
-            assert(g_live_sg_chunks == table && table == paid + 33);
+            assert(g_live_sg_chunks == table && table <= paid);
 
-            /* The exact peak admits it; the guard page and the 33 pages stay charged. */
+            /* The exact peak admits it; only the guard page stays charged. */
             g_budget_limit = peak;
             g_peak_extra_charged = 0;
             assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, syn_ptrs, &bytes_nl7) == true);
-            assert(g_peak_extra_charged == peak && g_extra_charged == 34 && g_live_pad_pages == 1);
+            assert(g_peak_extra_charged == peak && g_extra_charged == 1 && g_live_pad_pages == 1);
             assert(g_live_sg_chunks == table);
             nv_rs_rmapi_dma_drop_sgt_locked(dm, false);
             assert(dm->sg_pad_page == NULL && g_live_pad_pages == 0 && g_extra_charged == 0);
@@ -2070,6 +2070,7 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
             "nv_rs_rmapi_dma_drop_sgt_locked",
             "nv_rs_rmapi_dma_span_base",
             "nv_rs_rmapi_dma_load_segments",
+            "nv_rs_rmapi_dma_refund_sg",
             "nv_rs_rmapi_dma_map_whole",
             "nv_rs_rmapi_dma_single_sg_base",
             "nv_rs_rmapi_dma_unmap_whole_discard",

@@ -514,6 +514,7 @@ static void nv_rs_alloc_reg_uncharge_extra(u64 pages, bool pinned)
 static void nv_rs_alloc_reg_return_map_charge(u64 token, u64 pages, bool pinned)
 {
     (void)pinned;
+    if (!pages) return;
     assert(token != 0 && token == g_charged_token);
     assert(pages <= g_charged_reserved);
     g_return_map_charge_calls++;
@@ -996,7 +997,7 @@ static void check_table_cases(struct device *dev, struct nv_rs_rmapi_alloc *allo
         assert(rc == table_cases[c].probe_rc && one == (rc ? CANARY : table_cases[c].seg[0].dma_address));
         assert((g_reg_dm != NULL) == used && g_mapped_tables == used && dev->refcnt == 1 + used);
         assert(g_live_tables == used);
-        assert(g_charged_fresh == (used ? 2 : 0) && g_charged_reserved == used);
+        assert(g_charged_fresh == (used ? 3 : 0) && g_charged_reserved == used);
 
         assert(nv_rs_rmapi_os_page_dma_batch(0, alloc->token, 0, TABLE_PAGES, out) == 0);
         assert(g_map_whole_calls == (used ? 1 : 2) && g_per_page_calls == !used);
@@ -1644,7 +1645,7 @@ int main(void)
                 for (u64 i = 0; i < step; i++)
                     assert(batch_out[i] == 0x80000000ULL + ((start + i) << PAGE_SHIFT));
                 assert(g_reg_dm != NULL && g_reg_dm->sg_mapped);
-                assert(g_charged_fresh == 2 && g_charged_reserved == 1);
+                assert(g_charged_fresh == 3 && g_charged_reserved == 1);
                 assert(g_charged_token == life_alloc.token && g_last_charged_token == life_alloc.token);
                 assert(pdev.dev.refcnt == 2 && nv_rs_rmapi_alloc_lock.locked == 0);
             }
@@ -1987,6 +1988,7 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
             "nv_rs_dma_sg_walk_next",
             "nv_rs_rmapi_dma_span_base",
             "nv_rs_rmapi_dma_load_segments",
+            "nv_rs_rmapi_dma_refund_sg",
             "nv_rs_rmapi_dma_map_whole",
             "nv_rs_rmapi_dma_single_sg_base",
             "nv_rs_dev_dma_skip_sync_safe",

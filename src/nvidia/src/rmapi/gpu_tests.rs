@@ -51274,6 +51274,231 @@ fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
 }
 
 #[test]
+fn a_refused_0x3e_request_reports_allocation_failure_first() {
+    use crate::rmapi::channel::NoEngine;
+    use crate::rmapi::memory::{self, MappingContext, OsMemory, OsToken};
+    use crate::rmapi::status;
+    use nv_rs_abi::NvStatus;
+
+    /// Counts the page work the memory classes ask of the operating system, so a request that never gets as far as an
+    /// allocation shows up as zero calls.
+    struct CountingOs {
+        allocs: u32,
+        frees: u32,
+        /// Answers NO_MEMORY from `alloc_pages`, so a request that also fails to allocate shows which status wins.
+        fail_allocs: bool,
+    }
+    impl OsMemory for CountingOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            self.allocs += 1;
+            if self.fail_allocs {
+                return Err(status::NO_MEMORY);
+            }
+            Ok(1)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {
+            self.frees += 1;
+        }
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Ok(0x1000)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            Some(0)
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::OK
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn flush_gpu_cache(&mut self, _: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+    }
+
+    let mut node = Box::new(Node::new());
+    let mut g = gsp_gpu(0, 0x0100, 0x2208, 0x1720_00a1);
+    if let Some(ref mut facts) = g.facts {
+        facts.video = Some(super::memory::VideoRegion {
+            base: 0x0080_0000,
+            last: 0x2_dff0_0000,
+        });
+    }
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+
+    let mut os = CountingOs {
+        allocs: 0,
+        frees: 0,
+        fail_allocs: false,
+    };
+    let mut engine = NoEngine;
+    let mut writes = UserWrites::default();
+    let user = caller(12, true, 1);
+    let client = root(&mut node, &user);
+    let alloc_obj = |n: &mut Node,
+                     o: &mut CountingOs,
+                     e: &mut NoEngine,
+                     cli: u32,
+                     par: u32,
+                     h: u32,
+                     cls: u32,
+                     p: &mut [u8],
+                     w: &mut UserWrites|
+     -> u32 {
+        let mut top = [0u8; 48];
+        top[0..4].copy_from_slice(&cli.to_le_bytes());
+        top[4..8].copy_from_slice(&par.to_le_bytes());
+        top[8..12].copy_from_slice(&h.to_le_bytes());
+        top[12..16].copy_from_slice(&cls.to_le_bytes());
+        if !p.is_empty() {
+            top[16..24].copy_from_slice(&1u64.to_le_bytes());
+            top[32..36].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        }
+        let call = Call {
+            caller: user,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        assert_eq!(n.execute_full(o, e, &call, &mut top, p, &mut [], w), 0);
+        u32::from_le_bytes(top[40..44].try_into().unwrap())
+    };
+
+    let mut dev_p = device_block(client);
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            client,
+            client,
+            0x101,
+            CLASS_DEVICE,
+            &mut dev_p,
+            &mut writes
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            client,
+            0x101,
+            0x102,
+            CLASS_SUBDEVICE,
+            &mut [0u8; 4],
+            &mut writes
+        ),
+        0
+    );
+    // attr bits 25:26 location 1 (system) and 27:28 physicality 2, one page: the request the memory tests use.
+    let sys_params = |attr2: u32| {
+        let mut p = [0u8; memory::PARAMS];
+        p[0..4].copy_from_slice(&0x7368_696du32.to_le_bytes());
+        p[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
+        p[28..32].copy_from_slice(&attr2.to_le_bytes());
+        p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+        p
+    };
+    // attr2 8:9 = 2: the parser records NOT_SUPPORTED, which no display exception covers.
+    let mut refused = sys_params(0x200);
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            client,
+            0x101,
+            0x103,
+            memory::CLASS_SYSTEM,
+            &mut refused,
+            &mut writes
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(os.allocs, 1);
+    assert_eq!(os.frees, 1, "the refused request returns its pages");
+    // attr2 bit 16: INVALID_STATE on this display-capable GPU is the NISO exception, so this one does allocate.
+    let mut allowed = sys_params(0x1_0000);
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            client,
+            0x101,
+            0x104,
+            memory::CLASS_SYSTEM,
+            &mut allowed,
+            &mut writes
+        ),
+        0
+    );
+    assert_eq!(os.allocs, 2, "the display exception still allocates");
+    os.fail_allocs = true;
+    let mut refused_again = sys_params(0x200);
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            client,
+            0x101,
+            0x105,
+            memory::CLASS_SYSTEM,
+            &mut refused_again,
+            &mut writes
+        ),
+        status::NO_MEMORY.0
+    );
+    assert_eq!(os.allocs, 3);
+    assert_eq!(os.frees, 1);
+}
+
+#[test]
 fn vbios_volt_rails_control_0x2080b213_matches_stock() {
     use crate::le::idx::put_u32;
     use crate::rmapi::ctrl_ext2::CMD_VOLT_B2_B213 as CMD;
