@@ -1578,7 +1578,13 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
         #[cfg(not(nv_rs_edu_guest))]
         let fast_joins = crate::gsp_route::take_modeset_awaken_joins();
         #[cfg(not(nv_rs_edu_guest))]
-        let flushed_awaken = crate::gsp_route::take_flushed_disp_awaken();
+        let mut flushed_awaken = crate::gsp_route::take_flushed_disp_awaken();
+        #[cfg(not(nv_rs_edu_guest))]
+        let boundary = free_client.map(|_| crate::gsp_route::next_awaken_batch());
+        #[cfg(not(nv_rs_edu_guest))]
+        let local = flushed_awaken.as_mut().map(crate::gsp_route::LocalAwakenPin::new);
+        #[cfg(not(nv_rs_edu_guest))]
+        let registration = local.as_ref().map(crate::gsp_route::LocalAwakenPin::register);
         #[cfg(not(nv_rs_edu_guest))]
         let kcb_joins = crate::ga10x::take_pending_kcb_joins();
         drop(_node_guard);
@@ -1628,8 +1634,12 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
         // `nvidia-modeset.ko` (zero UAF, zero lock inversion). The join above comes first, so an
         // older callback of the same listener has returned.
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(cb) = flushed_awaken {
-            crate::gsp_route::invoke_flushed_disp_awaken(cb);
+        if let (Some(registration), Some(batch)) = (registration, flushed_awaken) {
+            registration.invoke(batch);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if let (Some((client, object)), Some(boundary)) = (free_client, boundary) {
+            crate::gsp_route::join_flushed_awaken(client, object, boundary);
         }
     }
 }

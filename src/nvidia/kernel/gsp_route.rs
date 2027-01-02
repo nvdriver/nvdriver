@@ -15394,6 +15394,7 @@ static FAST_DISP_AWAKEN_HAS_NONFAST: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 #[derive(Clone, Copy)]
 struct PendingDispAwakenFree {
+    ancestors: [u32; MAX_SUBTREE_DEPTH],
     gpu_id: u32,
     client: u32,
     object: u32,
@@ -15422,13 +15423,15 @@ pub(crate) fn take_modeset_awaken_joins() -> u64 {
     unsafe { (*core::ptr::addr_of_mut!(MODESET_AWAKEN_JOINS)).take().unwrap_or(0) }
 }
 
-fn next_awaken_batch() -> u64 {
+pub(crate) fn next_awaken_batch() -> u64 {
     static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Queue entries remain in their original storage until this batch consumes them.
 pub(crate) struct FlushedAwakenBatch {
+    client: u32,
+    ancestors: [u32; MAX_SUBTREE_DEPTH],
     head: u32,
     deferred: usize,
     ring: Option<crate::ga10x::AwakenRingPin>,
@@ -15478,7 +15481,13 @@ pub(crate) fn take_flushed_disp_awaken() -> Option<FlushedAwakenBatch> {
 
 // Stack registrations allow nested flushes without allocating on the free path.
 // The fast lock protects the links. Only the owning thread accesses the pin.
-struct LocalAwakenPin {
+pub(crate) struct LocalAwakenPin {
+    id: u64,
+    client: u32,
+    handle: u32,
+    ancestors: [u32; MAX_SUBTREE_DEPTH],
+    has_ring: bool,
+    cancelled: core::cell::Cell<bool>,
     thread: u64,
     gpu: u32,
     pin: core::cell::Cell<Option<crate::ga10x::AwakenRingPin>>,
@@ -15487,10 +15496,25 @@ struct LocalAwakenPin {
 
 static mut LOCAL_AWAKEN_PINS: *const LocalAwakenPin = core::ptr::null();
 
-struct AwakenRegistration<'a>(&'a LocalAwakenPin);
+pub(crate) struct AwakenRegistration<'a>(&'a LocalAwakenPin);
 
 impl LocalAwakenPin {
-    fn register(&self) -> AwakenRegistration<'_> {
+    pub(crate) fn new(batch: &mut FlushedAwakenBatch) -> Self {
+        Self {
+            id: batch.id,
+            client: batch.client,
+            handle: batch.cb.h_event,
+            ancestors: batch.ancestors,
+            has_ring: batch.ring.is_some(),
+            cancelled: core::cell::Cell::new(false),
+            thread: crate::ga10x_events::current_thread_token(),
+            gpu: batch.ring.as_ref().map_or(0, crate::ga10x::AwakenRingPin::gpu_id),
+            pin: core::cell::Cell::new(batch.ring.take()),
+            next: core::cell::Cell::new(core::ptr::null()),
+        }
+    }
+
+    pub(crate) fn register(&self) -> AwakenRegistration<'_> {
         let _guard = FastSemSurfLockGuard::acquire();
         // SAFETY: the fast lock serializes the list and the guard borrows this node until unlink.
         unsafe {
@@ -15515,6 +15539,41 @@ impl Drop for AwakenRegistration<'_> {
     }
 }
 
+/// Join older matching batches after both RM locks are released. A nested
+/// free cancels the rest of its own batch instead of waiting on itself.
+pub(crate) fn join_flushed_awaken(client: u32, object: u32, boundary: u64) {
+    let me = crate::ga10x_events::current_thread_token();
+    let mut spins = 0;
+    loop {
+        let mut wait = false;
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            // SAFETY: the fast lock keeps registered nodes live and protects their links.
+            unsafe {
+                let mut current = LOCAL_AWAKEN_PINS;
+                while let Some(node) = current.as_ref() {
+                    if node.id < boundary && node.client == client
+                        && nv_rs_core::gpu::display::vblank_drain_selects(
+                            client, object, true, node.handle, &node.ancestors,
+                        )
+                    {
+                        if node.thread == me {
+                            node.cancelled.set(true);
+                        } else {
+                            wait = true;
+                        }
+                    }
+                    current = node.next.get();
+                }
+            }
+        }
+        if !wait {
+            return;
+        }
+        crate::ga10x_events::spin_then_sleep_pause(&mut spins);
+    }
+}
+
 pub(crate) fn release_local_awaken_pins(gpu: u32) {
     let thread = crate::ga10x_events::current_thread_token();
     let _guard = FastSemSurfLockGuard::acquire();
@@ -15533,52 +15592,62 @@ pub(crate) fn release_local_awaken_pins(gpu: u32) {
 /// Invokes a display AWAKEN kernel callback (`0x78`/`0x7e`) strictly outside all RM locks
 /// and spinlocks.
 #[inline(never)]
-pub(crate) fn invoke_flushed_disp_awaken(mut batch: FlushedAwakenBatch) {
-    let invoke_pending = |entry: &crate::ga10x_events::PendingKernelCb| {
-        invoke_disp_awaken(FlushedDispAwaken {
-            class: entry.class,
-            h_event: entry.h_event,
-            callback_fn: entry.callback_fn,
-            callback_arg: entry.callback_arg,
-            ev_data: entry.ev_data,
-            ev_data_words: entry.ev_data_words,
-            data: entry.data,
-            status: entry.status,
-        });
-    };
-    wait_fast_disp_awaken_inflight(batch.wait_mask);
-    if let Some(pin) = batch.ring.take() {
-        let local = LocalAwakenPin {
-            thread: crate::ga10x_events::current_thread_token(),
-            gpu: pin.gpu_id(),
-            pin: core::cell::Cell::new(Some(pin)),
-            next: core::cell::Cell::new(core::ptr::null()),
-        };
-        let _registration = local.register();
-        while let Some(pin) = local.pin.take() {
-            let entry = pin.events().pop_awaken(batch.id, batch.head);
-            local.pin.set(Some(pin));
-            let Some(entry) = entry else { break };
-            invoke_pending(&entry);
-        }
-        if local.pin.take().is_none() {
-            // Teardown retired the ring. Discard the remaining detached callbacks.
-            if batch.deferred != 0 {
-                while pop_deferred_awaken(batch.id).is_some() {}
+#[cfg(test)]
+fn invoke_flushed_disp_awaken(mut batch: FlushedAwakenBatch) {
+    let local = LocalAwakenPin::new(&mut batch);
+    let registration = local.register();
+    registration.invoke(batch);
+}
+
+impl AwakenRegistration<'_> {
+    #[inline(never)]
+    pub(crate) fn invoke(self, batch: FlushedAwakenBatch) {
+        let local = self.0;
+        let invoke_pending = |entry: &crate::ga10x_events::PendingKernelCb| {
+            if local.cancelled.get() {
+                return;
             }
-            return;
+            invoke_disp_awaken(FlushedDispAwaken {
+                class: entry.class,
+                h_event: entry.h_event,
+                callback_fn: entry.callback_fn,
+                callback_arg: entry.callback_arg,
+                ev_data: entry.ev_data,
+                ev_data_words: entry.ev_data_words,
+                data: entry.data,
+                status: entry.status,
+            });
+        };
+        wait_fast_disp_awaken_inflight(batch.wait_mask);
+        if local.has_ring {
+            while let Some(pin) = local.pin.take() {
+                let entry = pin.events().pop_awaken(batch.id, batch.head);
+                local.pin.set(Some(pin));
+                let Some(entry) = entry else { break };
+                invoke_pending(&entry);
+            }
+            if local.pin.take().is_none() {
+                // Teardown retired the ring. Discard the remaining detached callbacks.
+                if batch.deferred != 0 {
+                    while pop_deferred_awaken(batch.id).is_some() {}
+                }
+                return;
+            }
         }
-    }
-    if batch.deferred != 0 {
-        while let Some(entry) = pop_deferred_awaken(batch.id) {
-            invoke_pending(&entry);
+        if batch.deferred != 0 {
+            while let Some(entry) = pop_deferred_awaken(batch.id) {
+                invoke_pending(&entry);
+            }
         }
-    }
-    for _ in 0..batch.fast {
-        invoke_disp_awaken(batch.cb);
-    }
-    if batch.fired {
-        invoke_disp_awaken(batch.cb);
+        for _ in 0..batch.fast {
+            if local.cancelled.get() {
+                return;
+            }
+            invoke_disp_awaken(batch.cb);
+        }
+        if batch.fired && !local.cancelled.get() {
+            invoke_disp_awaken(batch.cb);
+        }
     }
 }
 
@@ -16006,9 +16075,12 @@ fn snapshot_disp_awaken_free(node: &Node, owner: u64, client: u32, object: u32) 
         disp_awaken_channel(node, ev.gpu_id, o.client, o.source, o.notify_index)
             == Some((is_core, src_inst))
     });
-    // SAFETY: Caller holds `nv_rs_rmapi_lock`, exclusively guarding `PENDING_DISP_AWAKEN_FREE`.
+    let mut ancestors = [0; MAX_SUBTREE_DEPTH];
+    // SAFETY: the node lock protects the live event and its parents until native free.
     unsafe {
+        crate::rmapi_node::object_ancestors(client, object, &mut ancestors);
         *core::ptr::addr_of_mut!(PENDING_DISP_AWAKEN_FREE) = Some(PendingDispAwakenFree {
+            ancestors,
             gpu_id: ev.gpu_id,
             client,
             object,
@@ -16041,6 +16113,7 @@ fn snapshot_disp_awaken_free(node: &Node, owner: u64, client: u32, object: u32) 
 #[inline(never)]
 fn flush_disp_awaken_on_free(pending: PendingDispAwakenFree) {
     let PendingDispAwakenFree {
+        ancestors,
         gpu_id,
         client,
         object,
@@ -16124,6 +16197,8 @@ fn flush_disp_awaken_on_free(pending: PendingDispAwakenFree) {
     // SAFETY: the node lock protects the batch until modeset takes it for post-lock delivery.
     unsafe {
         *core::ptr::addr_of_mut!(PENDING_FLUSHED_AWAKEN) = Some(FlushedAwakenBatch {
+            client,
+            ancestors,
             head,
             deferred,
             ring,
@@ -39500,6 +39575,56 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_subtree_free_joins_detached_awaken() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        static ENTERED: AtomicBool = AtomicBool::new(false);
+        static FINISHED: AtomicBool = AtomicBool::new(false);
+
+        extern "C" fn callback(_: *mut core::ffi::c_void) {
+            ENTERED.store(true, Ordering::Release);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            FINISHED.store(true, Ordering::Release);
+        }
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        for target in [2, 1] {
+            ENTERED.store(false, Ordering::Release);
+            FINISHED.store(false, Ordering::Release);
+            let mut ancestors = [0; MAX_SUBTREE_DEPTH];
+            ancestors[0] = 2;
+            let mut batch = FlushedAwakenBatch {
+                client: 1,
+                ancestors,
+                id: next_awaken_batch(),
+                head: 0,
+                ring: None,
+                deferred: 0,
+                wait_mask: 0,
+                fast: 0,
+                fired: true,
+                cb: FlushedDispAwaken {
+                    h_event: 3,
+                    class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                    callback_fn: callback as *const () as usize as u64,
+                    ..Default::default()
+                },
+            };
+            let local = LocalAwakenPin::new(&mut batch);
+            let registration = local.register();
+            let boundary = next_awaken_batch();
+            let free = std::thread::spawn(move || {
+                join_flushed_awaken(1, 4, boundary);
+                join_flushed_awaken(1, target, boundary);
+                assert!(FINISHED.load(Ordering::Acquire));
+            });
+            registration.invoke(batch);
+            free.join().unwrap();
+            assert!(ENTERED.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
     fn flushed_ring_callback_can_drain_its_gpu() {
         const GPU: u32 = 0x5153;
         static CALLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -39526,6 +39651,8 @@ mod tests {
                 }
                 let id = next_awaken_batch();
                 invoke_flushed_disp_awaken(FlushedAwakenBatch {
+                    client: 1,
+                    ancestors: [0; MAX_SUBTREE_DEPTH],
                     head: events.detach_awaken(GPU, 1, 2, id),
                     ring: ga10x::AwakenRingPin::new(GPU),
                     id,
@@ -39609,6 +39736,7 @@ mod tests {
                 let batch = {
                     let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
                     flush_disp_awaken_on_free(PendingDispAwakenFree {
+                        ancestors: [0; MAX_SUBTREE_DEPTH],
                         gpu_id: gpu,
                         client,
                         object,
