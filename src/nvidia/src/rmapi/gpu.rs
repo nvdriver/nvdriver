@@ -2600,7 +2600,7 @@ impl FbGeometry {
     #[inline]
     fn pre_gsp_fb_arch(boot0: u32) -> Option<u32> {
         let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
-        matches!(arch, 0x0e0 | 0x110 | 0x120 | 0x130 | 0x140).then_some(arch)
+        matches!(arch, 0x110 | 0x120 | 0x130 | 0x140).then_some(arch)
     }
 
     /// Decodes active FBPA subpartition mask (`i * 2 + s`), subpartition count, and FBIO partition
@@ -2684,7 +2684,7 @@ impl FbGeometry {
         }
         let (active_subp_mask, active_subpartitions, fbio_mask) =
             Self::decode_active_fbpa_subps(boot0, words[1], words[3], words[4])?;
-        let fbio_bc = if matches!(arch, 0x0e0 | 0x110 | 0x120) {
+        let fbio_bc = if matches!(arch, 0x110 | 0x120) {
             words[10]
         } else {
             words[9]
@@ -2722,11 +2722,7 @@ impl FbGeometry {
         if ltc_count == 0 {
             return None;
         }
-        let fbio_word = if matches!(arch, 0x0e0 | 0x110 | 0x120) {
-            10
-        } else {
-            9
-        };
+        let fbio_word = if matches!(arch, 0x110 | 0x120) { 10 } else { 9 };
         let mut rests_on = 0x3f | 1u16 << fbio_word;
         if matches!(arch, 0x110 | 0x120) && Self::is_valid_fb_pri(words[6]) && (words[6] >> 28) != 0
         {
@@ -4799,8 +4795,7 @@ impl GpuFacts {
             2..13 => CeMapping::words_used(arch) >> (index - 2) & 1 != 0,
             23..=28 => arch[0] == 0x140 || arch[..2] == [0x130, 0],
             ATTACH_FB..ATTACH_VGX_FUSE => match index - ATTACH_FB {
-                6 => maxwell,
-                10 => matches!(arch[0], 0x0e0 | 0x110 | 0x120),
+                6 | 10 => maxwell,
                 7..=9 => !maxwell,
                 _ => true,
             },
@@ -7158,6 +7153,11 @@ fn fill_gr_info(
     max_clips: u32,
     entries: &mut [[u8; 8]],
 ) -> NvStatus {
+    // Only GK104 (impl 4) has a verified GR info table; do not fall back to generic
+    // GV100 topology limits on GK106/GK107.
+    if arch[0] == 0x0e0 && arch[1] != 4 {
+        return status::NOT_SUPPORTED;
+    }
     // Both pointer-based controls copy their temporary list back only after every index succeeds.
     if entries.iter().any(|entry| get(entry, 0) > 0x39) {
         return status::INVALID_ARGUMENT;
@@ -7190,7 +7190,8 @@ fn fill_gr_info(
             0x18 | 0x1a | 0x35 => 0x1,
             0x1b | 0x25 => 0x10,
             0x1c | 0x1e => 0x3,
-            // GPU_CORE_COUNT, `_nv032881rm` / `_nv032882rm`: the same rule on every chip.
+            // GPU_CORE_COUNT: Kepler SMX has 192 CUDA cores/SM; later chips use 128/TPC.
+            0x1d if arch[0] == 0x0e0 => sm_count * 192,
             0x1d => tpc_count * 128,
             0x20 | 0x28 | 0x2b | 0x2d => 0x2,
             // TENSOR_CORE_COUNT, `_nv033141rm`: none on Kepler, Maxwell, and Pascal.
@@ -24437,8 +24438,10 @@ mod lowest_indexed_slot_tests {
             tpc_masks: [0x3, 0x3, 0, 0, 0, 0, 0, 0],
         };
         let mut entries = [[0u8; 8]; 1];
-        put(&mut entries[0], 0, 0x14); // LITTER_NUM_GPCS, fixed at 4 in the GK104 table
-        assert_eq!(fill_gr_info(gk107, &fs, 0, &mut entries), status::OK);
-        assert_ne!(get(&entries[0], 4), 4);
+        put(&mut entries[0], 0, 0x14); // LITTER_NUM_GPCS
+        assert_eq!(
+            fill_gr_info(gk107, &fs, 0, &mut entries),
+            status::NOT_SUPPORTED
+        );
     }
 }
