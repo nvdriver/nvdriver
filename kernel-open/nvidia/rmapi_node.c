@@ -149,6 +149,7 @@ static inline int nv_rs_rmapi_dma_map_sgt(struct device *dev, struct sg_table *s
 #include "acpi_power_adapter.h"
 #include "dmabuf_p2p.h"
 #include "entry_gate.h"
+#include "idle_power.h"
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
 #include "nv_rs_vm_flags.h"
@@ -2127,6 +2128,24 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
     return 0;
 }
 
+/* Why an open GPU did not sleep is else hard to find out: stock does not say it. */
+static void nv_rs_idle_print(struct seq_file *m, const struct nv_rs_idle_status *idle)
+{
+    static const char *const names[] = { "CUDA program", "dma-buf export", "display", "mapped KMS buffer",
+                                         "not supported", "video memory in use", "GPU busy", "runtime PM held",
+                                         "another GPU asleep" };
+    unsigned int i;
+
+    seq_printf(m, "Idle Sleeps:                %llu\n", (unsigned long long)idle->sleeps);
+    seq_puts(m, "Idle Sleep Blocked By:     ");
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+        if (idle->blockers & BIT(i))
+            seq_printf(m, " [%s]", names[i]);
+    if (idle->used)
+        seq_puts(m, " [recent use]");
+    seq_puts(m, idle->blockers || idle->used ? "\n\n" : " nothing\n\n");
+}
+
 static const char *nv_rs_idle_pstate_mode_str(int mode)
 {
     if (!nv_rs_idle_pstate())
@@ -2163,11 +2182,14 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
     s64 idle_secs = node ? atomic64_read(&node->idle_pstate_total_secs) : 0;
     s64 cap_mw = node ? atomic64_read(&node->power_cap_mw) : 0;
     struct nv_rs_laptop_tgp_snapshot tgp;
+    struct nv_rs_idle_status idle = { 0 };
+    bool fine = node && nv_rs_idle_status(READ_ONCE(node->gpu_id), &idle);
 
     (void)v;
+    /* RmGetDynamicPowerManagementStatus (580.178.04 dynamic-power.c) */
     seq_printf(m, "Runtime D3 status:          %s\n",
-               rtd3 ? "Enabled (coarse-grained)" : "Not supported");
-    seq_puts(m, "Video Memory:               Active\n");
+               fine && !(idle.blockers & NV_RS_IDLE_BLOCK_UNSUPPORTED) ? "Enabled (fine-grained)" : rtd3 ? "Enabled (coarse-grained)" : "Not supported");
+    seq_printf(m, "Video Memory:               %s\n", idle.asleep ? "Off" : "Active");
     seq_puts(m, "\nGPU Hardware Support:\n");
     seq_printf(m, " Video Memory Self Refresh: %s\n", nv_rs_supported_str(gcx & NV_RS_RMAPI_GCX_GC6));
     seq_printf(m, " Video Memory Off:          %s\n\n", nv_rs_supported_str(gcx & NV_RS_RMAPI_GCX_GCOFF));
@@ -2176,6 +2198,8 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
     seq_puts(m, " Status:                    Disabled\n\n");
     seq_printf(m, "Notebook Dynamic Boost:     %s\n\n",
                nv_rs_supported_str(nv_rs_acpi_nvpcf_present()));
+    if (fine)
+        nv_rs_idle_print(m, &idle);
     seq_printf(m, "Idle P-State Governor:      %s\n", nv_rs_idle_pstate_mode_str(mode));
     seq_printf(m, "Idle P-State Transitions:   %lld\n", (long long)transitions);
     seq_printf(m, "Idle P-State Total Seconds: %lld\n", (long long)idle_secs);
@@ -2908,10 +2932,15 @@ static ssize_t nv_rs_proc_gpu_prio_write_entry(struct file *file, const char __u
                                                loff_t *ppos)
 {
     ssize_t result = nv_rs_gate_enter();
+    u32 awake;
 
     if (result)
         return result;
-    result = nv_rs_proc_gpu_prio_write(file, ubuf, count, ppos);
+    result = nv_rs_idle_enter(&awake);
+    if (!result) {
+        result = nv_rs_proc_gpu_prio_write(file, ubuf, count, ppos);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }
@@ -12772,10 +12801,11 @@ static u8 nv_rs_rmapi_io_paused[NV_RS_RMAPI_MAX_GPUS];
  * keeps its thread from using a CPU for that long (stock divergence SD-190). It is short because the fault holds the
  * lock of the mapping or of the address space: mmap() waits no longer than it, and for an access from user mode neither
  * do signals and the freezer. Called without our locks. */
-static vm_fault_t nv_rs_rmapi_io_paused_fault(u8 paused)
+static vm_fault_t nv_rs_rmapi_io_paused_fault(int minor, u8 paused)
 {
     if (paused == NV_RS_IO_GONE)
         return VM_FAULT_SIGBUS;
+    nv_rs_idle_fault(READ_ONCE(nv_rs_rmapi_gpu_nodes[minor].gpu_id)); /* ends the pause of an idle sleep */
     usleep_range(1000, 2000);
     return VM_FAULT_NOPAGE;
 }
@@ -14314,10 +14344,15 @@ out:
 static long nv_rs_rmapi_ioctl_entry(struct file *file, unsigned int command, unsigned long argument)
 {
     long result = nv_rs_gate_enter();
+    u32 awake;
 
     if (result)
         return result;
-    result = nv_rs_rmapi_ioctl(file, command, argument);
+    result = nv_rs_idle_enter(&awake);
+    if (!result) {
+        result = nv_rs_rmapi_ioctl(file, command, argument);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }
@@ -14828,15 +14863,17 @@ static vm_fault_t nv_rs_dyn_bar1_fault(struct vm_fault *vmf)
     struct vm_area_struct *vma = vmf->vma;
     struct nv_rs_dyn_bar1_map *map = vma->vm_private_data;
     vm_fault_t result = VM_FAULT_SIGBUS;
+    int minor;
     u8 paused;
 
     if (!map)
         return VM_FAULT_SIGBUS;
     mutex_lock(&nv_rs_dyn_bar1_lock);
-    paused = map->revoked ? 0 : READ_ONCE(nv_rs_rmapi_io_paused[map->minor]);
+    minor = map->minor;
+    paused = map->revoked ? 0 : READ_ONCE(nv_rs_rmapi_io_paused[minor]);
     if (paused) {
         mutex_unlock(&nv_rs_dyn_bar1_lock);
-        return nv_rs_rmapi_io_paused_fault(paused);
+        return nv_rs_rmapi_io_paused_fault(minor, paused);
     }
     if (!map->revoked && vmf->pgoff >= map->pgoff &&
         nv_rs_rmapi_dyn_bar1_faultable(map->minor, map->generation)) {
@@ -16436,7 +16473,7 @@ static vm_fault_t nv_rs_rmapi_io_fault(struct vm_fault *vmf)
     paused = nv_rs_rmapi_io_paused[context->gpu];
     if (paused) {
         mutex_unlock(&nv_rs_rmapi_io_lock);
-        return nv_rs_rmapi_io_paused_fault(paused);
+        return nv_rs_rmapi_io_paused_fault(context->gpu, paused);
     }
     off = (u64)(vmf->pgoff - context->io_pgoff) << PAGE_SHIFT;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
@@ -16634,8 +16671,10 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             put_device(plat_dev);
             return rc;
         }
-        if (READ_ONCE(nv_rs_rmapi_io_paused[context->gpu])) {
-            rc = 0; /* the pages come with the faults after the pause */
+        /* A pause finds the pages of a mapping only once mmap() has returned, and an idle sleep can come at any time. */
+        if (READ_ONCE(nv_rs_rmapi_io_paused[context->gpu]) ||
+            nv_rs_idle_maps_by_fault(READ_ONCE(nv_rs_rmapi_gpu_nodes[context->gpu].gpu_id))) {
+            rc = 0; /* the pages come with the faults */
         } else if (mapping.alloc_ptr) {
             const struct nv_rs_io_scatter *sc = (const struct nv_rs_io_scatter *)mapping.alloc_ptr;
             unsigned long cur_addr = vma->vm_start;
@@ -17241,10 +17280,15 @@ static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
 static int nv_rs_rmapi_gpu_open_file_entry(struct inode *inode, struct file *file)
 {
     int result = nv_rs_gate_enter();
+    u32 awake;
 
     if (result)
         return result;
-    result = nv_rs_rmapi_gpu_open_index((int)iminor(inode), inode, file);
+    result = nv_rs_idle_enter(&awake);
+    if (!result) {
+        result = nv_rs_rmapi_gpu_open_index((int)iminor(inode), inode, file);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }
@@ -17255,30 +17299,43 @@ static int nv_rs_rmapi_gpu_misc_open_entry(struct inode *inode, struct file *fil
 {
     struct nv_rs_rmapi_gpu_node *node = container_of(file->private_data, struct nv_rs_rmapi_gpu_node, misc);
     int result = nv_rs_gate_try_enter();
+    u32 awake;
 
     if (result)
         return result;
     file->private_data = NULL;
-    result = nv_rs_rmapi_gpu_open_index((int)(node - nv_rs_rmapi_gpu_nodes), inode, file);
+    result = nv_rs_idle_enter(&awake); /* a wake-up needs no misc_mtx */
+    if (!result) {
+        result = nv_rs_rmapi_gpu_open_index((int)(node - nv_rs_rmapi_gpu_nodes), inode, file);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }
 static int nv_rs_rmapi_gpu_cdev_open_entry(struct inode *inode, struct file *file)
 {
     int result = nv_rs_gate_enter();
+    u32 awake;
 
     if (result)
         return result;
-    result = nv_rs_rmapi_gpu_cdev_open(inode, file);
+    result = nv_rs_idle_enter(&awake);
+    if (!result) {
+        result = nv_rs_rmapi_gpu_cdev_open(inode, file);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }
 static int nv_rs_rmapi_release_entry(struct inode *inode, struct file *file)
 {
+    u32 awake;
     int result;
 
     nv_rs_gate_enter_release();
+    awake = nv_rs_idle_get_all();
     result = nv_rs_rmapi_release(inode, file);
+    nv_rs_idle_put_all(awake);
     nv_rs_gate_exit();
     return result;
 }
@@ -18197,6 +18254,30 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client)
     nv_rs_pci_put(pci);
     return result;
 }
+
+/* The KMS module's own open says only that its device exists, and its operations wake the GPU themselves
+ * (nv_rs_idle_get): an idle sleep may lend the reference. Undone before the close, with the GPU awake. */
+void nv_rs_rmapi_kernel_open_lendable(u32 gpu_id, bool lendable)
+{
+    struct nv_rs_pci *pci = NULL;
+    int minor;
+
+    if (!nv_rs_rmapi_state)
+        return;
+    nv_rs_rmapi_lock_acquire();
+    minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, (gpu_id >> 16) & 0xffffU, (u8)(gpu_id >> 8), (u8)gpu_id);
+    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS)
+        pci = nv_rs_gpu_owner_pci_get(nv_rs_rmapi_gpu_nodes[minor].owner);
+    nv_rs_rmapi_node_unlock();
+    if (!pci)
+        return;
+    if (lendable)
+        nv_rs_pci_pm_lendable_add(pci);
+    else
+        nv_rs_pci_pm_lendable_remove(pci);
+    nv_rs_pci_put(pci);
+}
+EXPORT_SYMBOL(nv_rs_rmapi_kernel_open_lendable);
 
 void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client)
 {
