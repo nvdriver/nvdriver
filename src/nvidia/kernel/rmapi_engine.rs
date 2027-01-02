@@ -33817,6 +33817,7 @@ mod tests {
                 caller: &caller,
                 owner_of: &|_| Some(1),
                 isolation_of: &|_| Some(1),
+                pid_of: &|_| Some(0),
                 internal: &|_, class| Some(0x100 + class),
             };
             let mut construct = |parent, handle, class, params: &mut [u8]| {

@@ -14272,9 +14272,19 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
              * expected on non-ECC / VBIOS-subset SKUs, so suppress their routine dmesg chatter. */
             /* cmd=0x20809037 (6,024 B) with size=1 -> 0x1f is skipped for any caller: nvidia-powerd
              * 580.178.04 has a sampler that sends it about once a second. */
-            if (st == 0x56u &&
-                ((request.command == 0x2b && (id == 0xc639u || id == 0xc640u)) ||
-                 (request.command == 0x2a && (id == 0x2080a61du || id == 0x2080852fu)))) {
+            /* Per-second monitoring polls query controls that not every SKU implements:
+             * 0x20802096 (PERF20), 0x20801344 (FB), 0x20809038 (CLK_GET_FLAG_7F6),
+             * 0x20810110/0x20810111 (SUBBIN) and 0xc0e10105 (class C0E1) answer 0x56 on
+             * GV100 as well (REA-verified), and 0x90e70113 (INFOROM_BBX_GET_FLUSH_INFO)
+             * is 0x55 (NOT_READY) where the InfoROM black box is absent. NVML renders
+             * these as "N/A", so sample them like the #2354 pairs. */
+            if ((st == 0x56u &&
+                 ((request.command == 0x2b && (id == 0xc639u || id == 0xc640u)) ||
+                  (request.command == 0x2a && (id == 0x2080a61du || id == 0x2080852fu ||
+                                               id == 0x20802096u || id == 0x20801344u ||
+                                               id == 0x20809038u || id == 0x20810110u ||
+                                               id == 0x20810111u || id == 0xc0e10105u)))) ||
+                (request.command == 0x2a && id == 0x90e70113u && st == 0x55u)) {
                 /* #2354: sample the noisy pairs without consuming the normal failure budget.
                  * The rm_op trace retains individual failures, including non-poll callers. */
                 static DEFINE_RATELIMIT_STATE(noisy_unsupported, 60 * HZ, 1);

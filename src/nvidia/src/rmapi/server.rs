@@ -1093,7 +1093,7 @@ pub fn gsp_host_side_control(cmd: u32) -> bool {
 }
 
 /// The members of [`gsp_host_side_control`], in one place so every route and test iterates the same list.
-pub const GSP_HOST_SIDE_CONTROLS: [u32; 9] = [
+pub const GSP_HOST_SIDE_CONTROLS: [u32; 10] = [
     0x003e_0102,
     0x003e_0103,
     // [S] The host Device owns the default (g_device_nvoc.c flags 0x9, video_mem.c).
