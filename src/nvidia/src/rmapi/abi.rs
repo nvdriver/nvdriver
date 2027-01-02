@@ -128,9 +128,66 @@ pub fn resource(class: u32) -> Option<&'static ResourceDescriptor> {
     resource_in(current(), class)
 }
 
+/// Kepler (`GK104`) engine classes absent from the R580 `resources.rs` table.
+const KEPLER_RESOURCES: [ResourceDescriptor; 4] = [
+    ResourceDescriptor {
+        class: 0xa0b5,
+        internal_class: 0x2d0ee9,
+        parameter_size: 8,
+        required: false,
+        multi_instance: true,
+        any_parent: false,
+        flags: 0xa173,
+        free_priority: 0,
+        required_rights_count: 0,
+        parents: &[0x5d8d70],
+        class_info_symbol: "_nv002997rm",
+    },
+    ResourceDescriptor {
+        class: 0xa097,
+        internal_class: 0x97648,
+        parameter_size: 16,
+        required: false,
+        multi_instance: true,
+        any_parent: false,
+        flags: 0x8173,
+        free_priority: 0,
+        required_rights_count: 0,
+        parents: &[0x5d8d70],
+        class_info_symbol: "_nv003013rm",
+    },
+    ResourceDescriptor {
+        class: 0xa0c0,
+        internal_class: 0x97648,
+        parameter_size: 16,
+        required: false,
+        multi_instance: true,
+        any_parent: false,
+        flags: 0x8173,
+        free_priority: 0,
+        required_rights_count: 0,
+        parents: &[0x5d8d70],
+        class_info_symbol: "_nv003013rm",
+    },
+    ResourceDescriptor {
+        class: 0xa040,
+        internal_class: 0x97648,
+        parameter_size: 16,
+        required: false,
+        multi_instance: true,
+        any_parent: false,
+        flags: 0x8173,
+        free_priority: 0,
+        required_rights_count: 0,
+        parents: &[0x5d8d70],
+        class_info_symbol: "_nv003013rm",
+    },
+];
+
 pub fn resource_in(abi: Abi, class: u32) -> Option<&'static ResourceDescriptor> {
     match abi {
-        Abi::R580 => crate::rmapi::resource_lookup::first_by_class(class),
+        Abi::R580 => crate::rmapi::resource_lookup::first_by_class(class)
+            .or_else(|| KEPLER_RESOURCES.iter().find(|r| r.class == class)),
         Abi::Gmc => tables(abi).resources.iter().find(|r| r.class == class),
     }
 }
@@ -228,7 +285,19 @@ pub fn parameter_size_in(
     pointer_nonnull: bool,
 ) -> Result<u32, nv_rs_abi::NvStatus> {
     match abi {
-        Abi::R580 => resources::parameter_size(class, pointer_nonnull),
+        Abi::R580 => resources::parameter_size(class, pointer_nonnull).or_else(|err| {
+            let Some(desc) = KEPLER_RESOURCES.iter().find(|r| r.class == class) else {
+                return Err(err);
+            };
+            if desc.required && !pointer_nonnull {
+                return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+            }
+            Ok(if desc.required || pointer_nonnull {
+                desc.parameter_size
+            } else {
+                0
+            })
+        }),
         Abi::Gmc => {
             let desc = resource_in(abi, class).ok_or(nv_rs_abi::NvStatus::INVALID_CLASS)?;
             if desc.required && !pointer_nonnull {

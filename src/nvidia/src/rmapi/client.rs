@@ -556,7 +556,8 @@ pub fn driver_version_major_supported(version: &[u8]) -> bool {
     if v.is_empty() || crate::le::idx::eq(v, b"auto") {
         return true;
     }
-    version_matches_major(v, b"580")
+    version_matches_major(v, b"470")
+        || version_matches_major(v, b"580")
         || version_matches_major(v, b"615")
         || version_matches_major(v, b"620")
         || version_matches_major(v, b"621")
@@ -1062,12 +1063,14 @@ pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x214 `NV0000_CTRL_CMD_GPU_GET_PROBED_IDS` (384 bytes): `gpuIds[32]`, `excludedGpuIds[32]`
-/// and a third array at 0x100 that is written only for the listed GPUs.
+/// 0x214 `NV0000_CTRL_CMD_GPU_GET_PROBED_IDS` (384 bytes in R580; 256 bytes in R470):
+/// `gpuIds[32]`, `excludedGpuIds[32]`, and (when `params.len() >= 384`) a third array at
+/// `0x100` written only for the listed GPUs.
 pub fn probed_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
-    if params.len() < 384 {
+    if !super::r470_compat::is_probed_ids_len(params.len()) {
         return status::INVALID_PARAM_STRUCT;
     }
+    let has_extra = params.len() >= 384;
     let (mut listed, mut excluded) = (0, 0);
     for index in 0..MAX_GPUS {
         let Some(gpu) = system.probed(index) else {
@@ -1078,7 +1081,9 @@ pub fn probed_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
             excluded += 1;
         } else {
             put(params, 4 * listed, gpu.gpu_id);
-            put(params, 0x100 + 4 * listed, gpu.extra);
+            if has_extra {
+                put(params, 0x100 + 4 * listed, gpu.extra);
+            }
             listed += 1;
         }
     }
@@ -3787,6 +3792,8 @@ pub(crate) mod tests {
         for ok in [
             &b""[..],
             b"auto",
+            b"470",
+            b"470.256.02",
             b"580",
             b"580.178.04",
             b"580.196.07",
