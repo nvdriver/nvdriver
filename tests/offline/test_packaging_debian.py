@@ -75,8 +75,12 @@ def _parse_deb822_paragraphs(text: str) -> list[dict[str, str]]:
             current[last_key] += "\n" + raw
         else:
             key, val = raw.split(":", 1)
-            current[key.strip()] = val.strip()
-            last_key = key.strip()
+            # deb822 field names are case-insensitive; use one spelling for lookups.
+            key = key.strip().title()
+            if key in current:
+                raise ValueError(f"duplicate control field: {key}")
+            current[key] = val.strip()
+            last_key = key
     if current:
         paragraphs.append(current)
     return paragraphs
@@ -95,6 +99,20 @@ def _render_installer_udev_rules() -> str:
         ["bash", "-euo", "pipefail", "-c", "source tools/install_host_helpers.sh; nvdriver_udev_rules 1"],
         cwd=REPO_ROOT, check=True, capture_output=True, text=True,
     ).stdout
+
+
+class Deb822ParserTests(unittest.TestCase):
+    def test_rejects_duplicate_field(self) -> None:
+        with self.assertRaisesRegex(ValueError, "duplicate control field: Source"):
+            _parse_deb822_paragraphs("Source: a\nSource: b\n")
+
+    def test_rejects_case_variant_duplicate(self) -> None:
+        with self.assertRaisesRegex(ValueError, "duplicate control field: Build-Depends"):
+            _parse_deb822_paragraphs("Build-Depends: a\nbuild-depends: b\n")
+
+    def test_same_field_in_separate_paragraphs_is_accepted(self) -> None:
+        paragraphs = _parse_deb822_paragraphs("Package: a\n\npackage: b\n")
+        self.assertEqual([p["Package"] for p in paragraphs], ["a", "b"])
 
 
 class DebianPackagingTests(unittest.TestCase):
