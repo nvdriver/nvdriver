@@ -2779,10 +2779,7 @@ fn note_bulk_free(
     if staged == Ok(0) && native && peer_session_slot(gpu).is_some() && channel_evidence_intact(gpu) {
         let hold = |space| {
             // SAFETY: RM serializes this snapshot with peer installs and releases.
-            #[cfg(not(test))]
             unsafe { nv_rs_peer_hold_space(gpu, space) };
-            #[cfg(test)]
-            TEST_BULK_HOLD.set(Some((gpu, space)));
         };
         if unknown { hold(0); } else { g.objs.visit_client_spaces(client, hold); }
         return true;
@@ -16813,8 +16810,14 @@ pub(crate) fn ga10x_stop_channel(
     Some(objs::stop_channel(g, client, sub, handle, immediate))
 }
 
+#[cfg(not(test))]
 unsafe extern "C" {
     fn nv_rs_peer_hold_space(gpu: u32, space: u64);
+}
+
+#[cfg(test)]
+unsafe fn nv_rs_peer_hold_space(gpu: u32, space: u64) {
+    TEST_BULK_HOLD.set(Some((gpu, space)));
 }
 
 // BEGIN peer channel evidence
@@ -19995,7 +19998,7 @@ mod tests {
         crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 let g = ga10x::get(gpu).unwrap();
-                assert!(ensure_client(g, user, owner, root_process_id(&node, user, owner)));
+                assert!(ensure_client(g, false, user, owner, root_process_id(&node, user, owner)));
                 let token = find_root_slot(gpu, user).map(|i| roots_table()[i].pid_token).unwrap();
                 let mut params = reply(token);
                 assert_eq!(gpumon_samples_reply(gpu, || Some(620), &mut params), 0);
@@ -23533,7 +23536,9 @@ mod tests {
                 assert!(!peer_evidence_ready(gpu));
                 close(&mut node.gpu_nice, &node.gpus, owner);
                 assert!(find(client, 43).is_none());
-                assert!(!channel_evidence_intact(gpu));
+                // The retired mirror still blocks peers without latching uncertainty.
+                assert!(channel_evidence_intact(gpu));
+                assert!(!peer_evidence_ready(gpu));
             });
         });
     }

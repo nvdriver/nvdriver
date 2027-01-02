@@ -3080,7 +3080,7 @@ pub(crate) fn tu116_pair(a: u32, b: u32) -> bool {
     { let _ = (a,b); false }
 }
 
-pub(crate) fn native_pair(local:u32, remote:u32) -> bool {
+pub(crate) fn native_teardown(local: u32) -> bool {
     #[cfg(not(nv_rs_edu_guest))]
     // SAFETY: The caller holds the RM lock through the registered node lookup.
     unsafe { RMAPI_NODE_PTR.as_ref().is_some_and(|n| n.gpus.native_teardown(local)) }
