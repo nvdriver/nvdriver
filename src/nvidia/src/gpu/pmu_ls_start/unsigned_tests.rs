@@ -294,8 +294,8 @@ fn the_image_must_hold_the_last_dma_block() {
         crate::le::idx::put_u32(&mut record, offset, value);
     }
     for (bytes, fits) in [(0x101, false), (0x200, true)] {
-        let program = Program::new(&record, PROGRAM, bytes, InstanceMemory::Framebuffer, 0)
-            .unwrap();
+        let program =
+            Program::new(&record, PROGRAM, bytes, InstanceMemory::Framebuffer, 0).unwrap();
         assert_eq!(program.fits(0x400c_c080), fits);
     }
 }
