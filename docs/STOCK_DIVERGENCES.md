@@ -1862,6 +1862,25 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/gpu/kepler_bar1.rs` (`run_kepler_bar1_selftest`, comment `stock divergence SD-5410b`).
 - **Status:** open.
 
+### SD-3357: bare-metal Ada rebinds the BAR1 instance block via `0xb80f40` and uses the GA10x per-PDB invalidate
+
+- **Stock:** in 620.85.02 (`g_kern_bus_nvoc.c`, `kern_bus_tu102.c:275-325`), AD102..AD107 wire
+  `kbusBar1InstBlkBind_TU102` as VF-only while `g_kern_gmmu_nvoc.c` dispatches `kgmmuCommitTlbInvalidate_TU102` +
+  `kgmmuSetTlbInvalidationScope_GA100` (matching GA10x); Hopper+ switches to `kbusBar1InstBlkBind_GH100`.
+- **nvdriver:** `Bar1Invalidate::from_boot` maps `ArchFamily::Ada` to `Bar1Invalidate::Ampere` on bare metal too,
+  so BAR1 root updates and restores flush FB, rebind `0xb80f40` (`rebind_bar1`), issue
+  `VfTlbInvalidate::AmpereBar1`, check `root_entry_readable`, and capture `read_failure_diag` on failure.
+- **Why:** on bare-metal AD103 (RTX 4070 Ti SUPER, `0x193000a1`, 16 GiB ReBAR, GSP-RM 620.85.02), leaving
+  `ArchFamily::Ada` on `Bar1Invalidate::AllPdbs` skipped `rebind_bar1()` and caused the post-GSP_INIT BAR1
+  round-trip check to fail with `window->BAR1=0xbad0ac17, BAR1->window=0` (`-EIO`), unloading GSP-RM.
+- **Stock's likely reason:** guess: in stock, GSP-RM owns bare-metal BAR1 setup so `kbusBar1InstBlkBind_TU102` is
+  restricted to VF, whereas `nvdriver` replaces the BAR1 PDE root from the host after GSP init.
+- **Suspect it when:** an AD10x GPU fails BAR1 bring-up or rollback on `0xb80f40`/`0xb80f50` (for example on a SKU
+  or vGPU configuration where the VF BAR1 bind register behaves differently from GA10x), or hits VF MMU faults
+  during BAR1 root updates.
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`Bar1Invalidate::from_boot`, comment `stock divergence SD-3357`).
+- **Status:** open.
+
 ## UVM
 
 ### SD-5225: Non-GPL fallbacks for DMA-BUF export/import and UVM memcg/mm_ref/class_device/sysfs hooks

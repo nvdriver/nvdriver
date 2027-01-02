@@ -1365,10 +1365,13 @@ pub fn xal_fb_flush_wait(
 /// `Ga10xMem` stays on the generic invalidate.
 ///
 /// Turing uses [`VfTlbInvalidate::TuringBar1`]. GA10x (`ArchFamily::Ampere` with
-/// `implementation != 0`) uses [`VfTlbInvalidate::AmpereBar1`]. GA100 and every other
-/// family stay generic. Every root write flushes FB before invalidating, and `Turing`
-/// and `Ampere` rebind the BAR1 instance block (`kbusBar1InstBlkVasUpdate_GM107`,
-/// `kbusBar1InstBlkBind_TU102`; 580.178.04: `_nv039291rm`, `gsp_tu10x.bin` 580.196.07).
+/// `implementation != 0`) and AD10x (`ArchFamily::Ada`) use
+/// [`VfTlbInvalidate::AmpereBar1`]. GA100 and Hopper+ stay generic. Every root write
+/// flushes FB before invalidating, and `Turing` and `Ampere` rebind the BAR1 instance
+/// block (`kbusBar1InstBlkVasUpdate_GM107`, `kbusBar1InstBlkBind_TU102`; 580.178.04:
+/// `_nv039291rm`, `gsp_tu10x.bin` 580.196.07; 620.85.02: `g_kern_bus_nvoc.c`
+/// `kbusBar1InstBlkBind_TU102`, `g_kern_gmmu_nvoc.c` `kgmmuCommitTlbInvalidate_TU102` +
+/// `kgmmuSetTlbInvalidationScope_GA100`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bar1Invalidate {
@@ -1380,14 +1383,24 @@ pub enum Bar1Invalidate {
 type Bar1Result = core::result::Result<(), i32>;
 
 impl Bar1Invalidate {
-    /// One arch dispatch for the root write and any later BAR1 invalidate.
+    /// Selects the BAR1 root update and restore path.
     pub const fn from_boot(chip: crate::gpu::chip_arch::BootId) -> Self {
         use crate::gpu::chip_arch::ArchFamily;
         match chip.arch_family() {
             Some(ArchFamily::Turing) => Self::Turing,
-            // GA100 (implementation 0) keeps the generic invalidate. GA10x does not.
+            // GA100 (implementation 0) keeps the generic invalidate. GA10x and AD10x do not.
             Some(ArchFamily::Ampere) if chip.implementation != 0 => Self::Ampere,
+            // stock divergence SD-3357: rebind + per-PDB invalidate on bare-metal Ada too
+            Some(ArchFamily::Ada) => Self::Ampere,
             _ => Self::AllPdbs,
+        }
+    }
+
+    /// Dynamic BAR1 map and unmap retain the all-PDB invalidate on Ada.
+    pub const fn for_dynamic_mapping(self, chip: crate::gpu::chip_arch::BootId) -> Self {
+        match chip.arch_family() {
+            Some(crate::gpu::chip_arch::ArchFamily::Ada) => Self::AllPdbs,
+            _ => self,
         }
     }
 
@@ -1404,7 +1417,7 @@ impl Bar1Invalidate {
         )
     }
 
-    /// Reject a saved Turing or GA10x root if either DWORD reads as all ones.
+    /// Reject a saved Turing, GA10x, or AD10x root if either DWORD reads as all ones.
     pub const fn root_entry_readable(self, entry: u64) -> bool {
         match self {
             Self::AllPdbs => true,
@@ -1475,7 +1488,7 @@ impl Bar1Invalidate {
     }
 
     /// Captures BAR1 bind registers (`0xb80f40`/`0xb80f50`, `0x1704`/`0x1710`) and
-    /// VF PRI MMU fault state (`0xb83080..0xb83094`) when Turing or GA10x setup fails.
+    /// VF PRI MMU fault state (`0xb83080..0xb83094`) when Turing, GA10x, or AD10x setup fails.
     pub fn read_failure_diag(self, io: &impl Bar1RootIo) -> Option<Bar1FailureDiag> {
         match self {
             Self::Turing | Self::Ampere => {
