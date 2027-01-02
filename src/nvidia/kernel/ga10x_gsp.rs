@@ -7043,6 +7043,60 @@ impl Ga10xGsp {
         Ok(())
     }
 
+    /// Stops a MINION that an earlier GSP-RM left running, so that this GSP-RM loads its image and can start it again
+    /// after a sleep (stock divergence SD-5338). Without the reset only a sleep fails, so the boot goes on. A unit with
+    /// an active link is left alone, since the reset would drop that link. The boot also goes on when the unit is off or
+    /// did not come back on, because a retry would find the same state. How GSP-RM copes with that is untested.
+    #[inline(never)]
+    fn reset_nvlink_unit(&self) {
+        use nv_rs_core::gpu::nvlink_reset::{reset_running_minion, Outcome};
+        match reset_running_minion(&mut PciRegIo(self.pci, None), sleep_us) {
+            Ok(Outcome::NoUnit | Outcome::NotRunning) => {}
+            Ok(Outcome::Reset { unit, before }) => self.note(
+                b"NVLink unit reset (base, PMC bit, MINION status before)\0",
+                u64::from(unit.base),
+                u64::from(unit.reset_bit),
+                u64::from(before),
+                0,
+            ),
+            Ok(Outcome::LinkActive(unit)) => self.error(
+                b"NVLink unit left alone, a link is up, a sleep may fail (base, PMC bit)\0",
+                u64::from(unit.base),
+                u64::from(unit.reset_bit),
+                0,
+                0,
+            ),
+            Ok(Outcome::Off(unit)) => self.error(
+                b"NVLink unit is off in NV_PMC_ENABLE, left alone (base, PMC bit)\0",
+                u64::from(unit.base),
+                u64::from(unit.reset_bit),
+                0,
+                0,
+            ),
+            Ok(Outcome::Unconfirmed { unit, after }) => self.error(
+                b"NVLink unit reset, but MINION not confirmed as stopped, a sleep may fail (base, PMC bit, MINION status)\0",
+                u64::from(unit.base),
+                u64::from(unit.reset_bit),
+                u64::from(after),
+                0,
+            ),
+            Ok(Outcome::LeftOff(unit)) => self.error(
+                b"NVLink unit did not come back on after its reset (base, PMC bit)\0",
+                u64::from(unit.base),
+                u64::from(unit.reset_bit),
+                0,
+                0,
+            ),
+            Err(status) => self.error(
+                b"NVLink unit not reset, a sleep may fail (status)\0",
+                u64::from(status.0),
+                0,
+                0,
+                0,
+            ),
+        }
+    }
+
     #[inline(never)]
     fn boot(&mut self) -> Result<(), i32> {
         if !self.turing() {
@@ -7234,6 +7288,9 @@ impl Ga10xGsp {
             // SAFETY: `pcie_gen_ctx` was installed by `ga10x::boot` from a live `GpuLease`
             // that outlives this synchronous `ga10x_gsp::boot` call and is cleared on exit.
             unsafe { hook(ctx, self.pci) }?;
+        }
+        if self.gmc && self.turing() {
+            self.reset_nvlink_unit();
         }
         // each branch sets launch_reached at its first step that can start firmware on a falcon
         if fsp::boots_through_cot(self.fw_family) {
