@@ -99,6 +99,16 @@ const fn min_clocks(a: FllClocks, b: FllClocks) -> FllClocks {
 /// (`expected_baseline`, e.g. from `gp107_clock_transition::p8_idle_operating_point`): clocks at
 /// or below `expected_baseline`, rail supporting `expected_baseline.rail` while remaining at or
 /// below `rated` (and supporting `rated.rail` whenever any clock domain reaches `rated`).
+const fn clocks_valid(clocks: FllClocks) -> bool {
+    clocks.gpc_khz > 0 && clocks.xbar_khz > 0 && clocks.sys_khz > 0 && !slaves_exceed_gpc(clocks)
+}
+
+const fn clocks_touch_or_exceed(lower: FllClocks, upper: FllClocks) -> bool {
+    lower.gpc_khz >= upper.gpc_khz
+        || lower.xbar_khz >= upper.xbar_khz
+        || lower.sys_khz >= upper.sys_khz
+}
+
 fn rail_vid_valid(rail: LogicRail, vid_valid: &mut dyn FnMut(u32) -> bool) -> bool {
     vid_valid(rail.target_uv) && vid_valid(rail.minimum_uv)
 }
@@ -110,9 +120,7 @@ fn is_safe_baseline(
     vid_valid: &mut dyn FnMut(u32) -> bool,
 ) -> bool {
     let clocks_within_baseline = clocks_at_or_below(point.clocks, expected_baseline.clocks);
-    let touches_rated_clock = point.clocks.gpc_khz >= rated.clocks.gpc_khz
-        || point.clocks.xbar_khz >= rated.clocks.xbar_khz
-        || point.clocks.sys_khz >= rated.clocks.sys_khz;
+    let touches_rated_clock = clocks_touch_or_exceed(point.clocks, rated.clocks);
     validate_operating_point(point)
         && validate_operating_point(expected_baseline)
         && !slaves_exceed_gpc(point.clocks)
@@ -1248,8 +1256,7 @@ pub fn select_refreshed_rated_point(
     // rated candidate.
     let baseline_valid = validate_operating_point(baseline)
         && !slaves_exceed_gpc(baseline.clocks)
-        && vid_valid(baseline.rail.target_uv)
-        && vid_valid(baseline.rail.minimum_uv);
+        && rail_vid_valid(baseline.rail, &mut vid_valid);
     if !baseline_valid {
         return RatedRefreshOutcome::Invalidated {
             err: NvStatus::INVALID_ARGUMENT,
@@ -1306,23 +1313,14 @@ pub fn select_refreshed_rated_point(
             }),
         }
     };
-    let live_structurally_in_peak = validate_operating_point(live)
-        && !slaves_exceed_gpc(live.clocks)
-        && clocks_at_or_below(live.clocks, peak_clocks);
-    let live_vid_ok = vid_valid(live.rail.target_uv) && vid_valid(live.rail.minimum_uv);
-    if !live_structurally_in_peak || !live_vid_ok {
-        let baseline_rejected = live_structurally_in_peak
-            && !is_safe_baseline(
-                baseline,
-                baseline,
-                OperatingPoint {
-                    clocks: live.clocks,
-                    rail: merge_rails(live.rail, current_rated.rail),
-                },
-                &mut vid_valid,
-            );
+    let live_clocks_in_peak =
+        clocks_valid(live.clocks) && clocks_at_or_below(live.clocks, peak_clocks);
+    let live_rail_ok = validate_operating_point(live) && rail_vid_valid(live.rail, &mut vid_valid);
+    if !live_clocks_in_peak || !live_rail_ok {
+        let baseline_rejected =
+            live_clocks_in_peak && clocks_touch_or_exceed(baseline.clocks, live.clocks);
         return invalidated(
-            (validate_operating_point(live) && live_vid_ok).then_some(live.rail),
+            live_rail_ok.then_some(live.rail),
             baseline_rejected,
             &mut vid_valid,
         );
@@ -1339,8 +1337,7 @@ pub fn select_refreshed_rated_point(
         || !baseline_ok
         || !rail_supports(merged.rail, baseline.rail)
         || merged.rail.target_uv > MAX_BOOST3_VOLTAGE_UV
-        || !vid_valid(merged.rail.target_uv)
-        || !vid_valid(merged.rail.minimum_uv)
+        || !rail_vid_valid(merged.rail, &mut vid_valid)
     {
         return invalidated(Some(merged.rail), !baseline_ok, &mut vid_valid);
     }
@@ -3552,6 +3549,24 @@ mod tests {
             select_refreshed_rated_point(
                 current,
                 Some(sdt_offgrid_min),
+                peak.clocks,
+                baseline,
+                test_vid_grid_ok,
+            ),
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                recovery: None,
+            }
+        );
+        // Single-domain touch with an inverted rail (`minimum_uv > target_uv`) MUST also return
+        // `recovery: None` rather than bypassing baseline-touch rejection via failed rail
+        // structural validation.
+        let mut sdt_inverted_rail = single_domain_touch;
+        sdt_inverted_rail.rail.minimum_uv = 875_000;
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(sdt_inverted_rail),
                 peak.clocks,
                 baseline,
                 test_vid_grid_ok,
