@@ -487,7 +487,7 @@ mod tests {
         assert_eq!(decode_inst_mem0(u32::MAX), None);
         assert_eq!(decode_inst_mem0(0xbadf_0009), None);
         assert_eq!(
-            encode_inst_mem0(0xbad0_0000_00, EvoInstTarget::VidMem),
+            encode_inst_mem0(0x00ba_d000_0000, EvoInstTarget::VidMem),
             None
         );
 

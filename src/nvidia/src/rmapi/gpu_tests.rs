@@ -40980,6 +40980,18 @@ mod pr10_tests {
             ),
             status::STATE_IN_USE.0
         );
+        os.mapped_windows.retain(|window| *window != (0x2a00, 0x68_f000));
+
+        // Once the VMA closes, a live core object still excludes another client.
+        let core_params = [0u8; 40];
+        assert_eq!(
+            alloc(&mut node, &who, nv_disp, 0xc67d, &core_params).0,
+            status::OK.0
+        );
+        assert_eq!(
+            alloc_for_client(&mut node, &who2, cl2, disp4_2, 0xc67d, &core_params).0,
+            status::STATE_IN_USE.0
+        );
     }
 
     /// Stock `CONVERT_TO_V2` / `ctrlparamAcquire` boundary table (`rmapi_deprecated_control.c`
