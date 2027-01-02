@@ -161,6 +161,120 @@ For current results, correct the workload output and capture both runs again.
 In `report.json`, `suite_result` describes the last summary. `rejected_suites` lists
 the zero-based indices of summaries rejected by the parser, including earlier ones.
 
+### When VFIO is not available: coexistence with stock `nvidia.ko`
+
+If the host has no IOMMU (or is a VM without one) and stock `nvidia.ko` must keep serving
+other GPUs, load `nvidia_rs` only onto the test card with `pci_target=<BDF>` instead of
+unbinding stock driver-wide. Verified on 2× Tesla P40 (GP102) in this mode on `master`
+(`3f19491c`) and #545 (`7b1470fa`).
+
+**Before any GPU work:** get the operator's explicit approval for this exact test and
+commit. Identify the host, card, steps, risks (including the need for a reboot that
+may hang if stock cannot initialize the card), and recovery plan. Follow AGENTS.md
+section 2. On geodd03 use only the prescribed bring-up procedure through
+`sh tools/post_reboot.sh --first-open` with `BRINGUP` set for `0000:b3:00.0`.
+
+Require all 36 checks in `tools/validate_all.sh` to pass on a quiet tree before
+hardware testing. Before touching the driver or GPU, including after a reboot,
+check that `cat /proc/sys/kernel/tainted` shows no new oops bit and
+`ps -eLo stat,comm | grep -E '^D.*(nv_open_q|nvidia)'` prints nothing.
+If either check fails or is inconclusive, stop all GPU work and report to the operator.
+Give each command opening `/dev/nvidia*` its own short foreground timeout and check
+the result before proceeding. On timeout, stop and report without retrying.
+
+Preflight before step 1: the test card must have no live clients (stop containers or
+processes using it first — unbind does not wait for open file descriptors), and
+`readlink /sys/bus/pci/devices/<BDF>/driver` must end in `nvidia` (if it ends in
+`nvidia_rs`, a previous window did not tear down; complete step 6 first). Record a dmesg
+baseline (note the last line) and the card's `lspci -vv -s <BDF>`
+`LnkSta:` line, so later verdicts and the post-rebind check in step 6 compare against
+measured state rather than an assumed link value (a board may sit below its `LnkCap`
+while healthy — our P40s run 8GT/s x4 under stock despite an x16 `LnkCap`).
+
+1. **Release the test card from stock (per BDF):** `pci_target` only selects a probe
+   candidate and does not transfer a device already owned by stock NVIDIA (see the
+   [INSTALL.md side-by-side section](INSTALL.md)). Use an idle test card with no live clients,
+   never the desktop GPU. Check `readlink /sys/bus/pci/devices/<BDF>/driver`; if it ends in
+   `nvidia`, unbind only that card: `echo <BDF> | sudo tee /sys/bus/pci/drivers/nvidia/unbind`.
+   The other GPUs stay bound to stock.
+2. **Load order (master):** `nvidia_rs.ko` fails with `Unknown symbol nvdriver_pci_*`
+   unless the companion module is loaded first:
+   `sudo insmod kernel-open/nvidia_rs_dma_retention.ko` before
+   `sudo insmod kernel-open/nvidia_rs.ko pci_target=<BDF> runtime_engines=1 driver_version=<ver>`.
+   After loading, verify that `readlink /sys/bus/pci/devices/<BDF>/driver` ends in `nvidia_rs`.
+   If it does not, stop and do not run any workload.
+3. **RMAPI GPU node:** `rmapi_node.c` creates `/dev/nvidia-rs-rmapi-gpu<minor>` at load only when the
+   build defines `NV_RS_GPL_CLASS_DEVICE`, and no build file in the tree defines it. In a default build
+   the module registers a dynamic character major named `nvidia-rs-gpu` (see `/proc/devices`) and
+   creates no node. Create the node for the first listed GPU after load, reading the major each time
+   because it is dynamic:
+   `major=$(awk '$2=="nvidia-rs-gpu"{print $1}' /proc/devices) && sudo mknod -m 0600 /dev/nvidia-rs-rmapi-gpu0 c "$major" 0`.
+   Remove it after `rmmod nvidia_rs` with `sudo rm -f /dev/nvidia-rs-rmapi-gpu0`. Do not substitute the
+   diagnostic `/dev/nvidia-rs-<BDF>` node: `cuInit` returns `rc=100` (`CUDA_ERROR_NO_DEVICE`) silently
+   through it while the dmesg FECS/ACR verdict is unchanged, so the wrong-node failure is easy to
+   misread as the FECS block (observed directly on GP102: same build, same command, `rc=100` via the
+   BDF node and `rc=0` via `nvidia-rs-rmapi-gpu0`).
+4. **Skip `tools/bind_dev_nodes.sh`** — stock `nvidia.ko` owns `/dev/nvidia*` and udev rules.
+   Wrap every userspace command in `tools/rmapi_namespace_launcher.py` instead, with the
+   RMAPI GPU node from step 3 and matching BDF given explicitly (the launcher requires `--gpu-node` for any GPU command):
+   `sudo timeout 10s python3 tools/rmapi_namespace_launcher.py --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 --bdf 0=<BDF> -- <command>`.
+5. **NVML gap on master:** `nvidia-smi` reports `No devices were found` in coexistence
+   because NVML enumerates via `/proc/driver/nvidia/gpus`, which `nvidia_rs` skips while
+   stock `nvidia.ko` owns the procfs tree. #545's `nvidia-smi` works through the launcher.
+6. **Unload:** follow the [INSTALL.md unload procedure](INSTALL.md). Unbind the BDF from
+   `nvidia_rs` first (`echo <BDF> | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind`), then
+   `sudo rmmod nvidia_rs` and `sudo rmmod nvidia_rs_dma_retention`. `rmmod` without the unbind
+   fails with "Module is in use" even with no open fds.
+   On geodd03, after either `nvidia_rs` or `vfio-pci` has touched the card,
+   leave it unbound unless a stock rebind is explicitly required and the card
+   has been verified clean **before** rebinding. If uncertain, stop and escalate.
+   Rebind the card to stock (`echo <BDF> | sudo tee /sys/bus/pci/drivers/nvidia/bind`) only if
+   the unbind and both `rmmod` commands succeeded, and the card is not a Tesla P100 (`10de:15f8`)
+   started with `gp100.fw`. If any of them fails, stop: leave the card
+   unbound, do not rebind it to stock, and check `dmesg`. A retained DMA and BAR0 claim
+   ("retained pending disconnect" or "quarantined") means teardown is not proven.
+   A card with failed teardown must not be rebound to stock before a reboot.
+   A Tesla P100 started with `gp100.fw` stays unbound until a reboot even after successful teardown:
+   its first open starts ACR in the PMU, and the driver does not reset that state.
+   Do not use the INSTALL.md recovery steps in this mode. They write
+   `/sys/bus/pci/drivers/nvidia_rs/release_retained`, a sysfs function-level reset of the GPU, and
+   AGENTS.md section 2 forbids sysfs GPU resets and that write on this machine class. Do not write it
+   or reset any GPU through sysfs while stock `nvidia.ko` serves other GPUs. Stop, report the `dmesg`
+   output to the operator, and leave the reboot decision to them.
+   Timeout stop condition: after the unbind, `rmmod nvidia_rs` must succeed immediately. If it still
+   reports "Module is in use" with the card unbound, do not retry in a loop and do not attempt PCI
+   `remove`/`rescan` to force it — on GP102 this refusal was observed (twice, refcount 2) to persist
+   through both after an MMU-fault wedge (#1754), and only a reboot released the module. Treat it as
+   a failed teardown: stop and follow the reboot-decision rule above.
+   Successful `rmmod` alone does not prove a clean stock rebind. After rebinding, verify all three:
+   `timeout 5s nvidia-smi` lists the card; `lspci -vv -s <BDF>` `LnkSta:` matches the preflight baseline (our
+   P40s returned from the Gen1 x4 state held under `nvidia_rs` to the stock 8GT/s x4 with no reboot);
+   and `dmesg` shows no new NVRM/Xid lines since the baseline. If any check fails, stop: the card
+   is now bound to the stock driver, which can expose it to clients, so do not run workloads on
+   it and keep other clients off it. Record `dmesg` and escalate to the operator. This failure
+   mode was not observed in our windows (every rebind passed all three checks), so treat it as
+   uncharted: the only recovery from a stuck GPU state we verified on this hardware is a reboot,
+   and the reboot decision belongs to the operator. Re-verify all three checks after any reboot
+   before putting the card back in service. The `dmesg` ring is per-boot, so the preflight baseline
+   does not survive the reboot — but do **not** clear the log after reboot. Inspect the first kernel
+   messages with `journalctl -k -b 0 --no-pager | head -n 20` and review the full
+   output of `journalctl -k -b 0 --no-pager`. Confirm the log starts with the
+   boot banner and covers the entire boot without gaps.
+
+   Alternatively, run `sudo python3 tools/kernel_log.py` without flags and inspect
+   the first records and the full output. Default mode prints retained records and
+   marks detected gaps with `kernel log records are missing here`. It cannot detect
+   a prefix lost before opening the ring. Independently confirm coverage from boot
+   start against a continuous capture such as a serial console log. Plain `dmesg`
+   alone can miss early errors. If boot-start coverage is uncertain or records
+   are missing, treat coverage as unverified, keep clients off and escalate.
+   Review **all** `NVRM:` and `Xid` lines from the
+   current boot, not just
+   `Xid` / `probe failed` / `RmInitAdapter` — `NVRM: failed to initialize procfs.` (recorded in
+   `docs/FIELD-REPORT-gtx-1080-gp104.md`) matches none of those three. Any NVRM or Xid line beyond
+   the known-healthy startup lines (e.g. `NVRM: loading NVIDIA UNIX x86_64 Kernel Module`) is a
+   failure: keep clients off the card and escalate to the operator.
+
 ---
 
 ## 5. Step 3 — Bare-Metal Staged Bring-Up (`BRINGUP=0..9`)
