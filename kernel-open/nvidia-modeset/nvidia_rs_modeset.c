@@ -5054,12 +5054,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 						sink_obs_gen[bit] =
 							kms_dp_sink_bump_obs_locked(dev, bit);
 					}
-					mutex_lock(&nv_rs_dp_sink_lock);
-					dev->conn_probe_active--;
-					mutex_unlock(&nv_rs_dp_sink_lock);
-#ifdef __KERNEL__
-					wake_up_all(&nv_rs_dp_obs_wq);
-#endif
+					/* Keep the probe active until the new masks cover these generations. */
 					mutex_unlock(&dev->conn_probe_lock);
 					break;
 				}
@@ -5150,7 +5145,13 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		mutex_lock(&nv_rs_dp_sink_lock);
 		WRITE_ONCE(dev->dp_dpy_mask, dp_mask);
 		dev->dp_unclassified_mask = supported_mask & connected_mask & ~classified_mask;
+		if (supported_mask != 0U)
+			dev->conn_probe_active--;
 		mutex_unlock(&nv_rs_dp_sink_lock);
+#ifdef __KERNEL__
+		if (supported_mask != 0U)
+			wake_up_all(&nv_rs_dp_obs_wq);
+#endif
 		WRITE_ONCE(dev->edp_dpy_mask, edp_mask);
 		dev->hdmi_dpy_mask = hdmi_mask;
 		dev->connector_probe_ok = true;

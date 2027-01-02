@@ -3752,9 +3752,19 @@ static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) {{ re
 static u32 kms_map_nv0073_connector_type(u32 t, u32 dt, u8 *internal) {{
     (void)t; (void)dt; *internal = 0U; return NV_RS_KMS_CONN_DP;
 }}
+static bool check_classification;
 static void kms_query_connector_or_info(struct nv_rs_kms_device *dev,
                                         struct nv_rs_kms_connector_info *c) {{
-    (void)dev; c->or_type = 0U; c->or_protocol = 0xffffffffU; c->or_location = 0U;
+    if (check_classification) {{
+        /* A concurrent latch sees the old masks after the new generation bump. */
+        mutex_lock(&nv_rs_dp_sink_lock);
+        assert(dev->dp_dpy_mask == 0x2000U && dev->dp_unclassified_mask == 0U);
+        assert(dev->dp_sink_gen[14] != dev->dp_sink_pub_gen[14]);
+        assert(dev->conn_probe_active == 1U);
+        mutex_unlock(&nv_rs_dp_sink_lock);
+        check_classification = false;
+    }}
+    c->or_type = 0U; c->or_protocol = 0xffffffffU; c->or_location = 0U;
 }}
 
 {bump_fn}
@@ -3913,8 +3923,10 @@ int main(void) {{
     mock_connected_mask = 0x2000U;
     assert(kms_query_connectors(&dev, conns, 1U, &count) == 0 && count == 1U);
     assert(dev.dp_dpy_mask == 0x2000U && dev.dp_unclassified_mask == 0U);
+    check_classification = true;
     mock_connected_mask = 0x6000U;
     assert(kms_query_connectors(&dev, conns, 1U, &count) == 0 && count == 1U);
+    assert(!check_classification && dev.conn_probe_active == 0U);
     assert(dev.dp_dpy_mask == 0x2000U && dev.dp_unclassified_mask == 0x4000U);
     mock_supported_mask = 0x2000U;
     mock_connected_mask = 0U;
