@@ -316,7 +316,10 @@ fn kepler_classes_stay_unknown_on_r580_while_not_admitted() {
         assert!(abi::kepler_resource(false, class).is_none(), "{class:#x}");
         assert!(abi::kepler_resource(true, class).is_some(), "{class:#x}");
         assert!(abi::resource_in(Abi::R580, class).is_none(), "{class:#x}");
-        assert!(abi::parameter_size_in(Abi::R580, class, true).is_err(), "{class:#x}");
+        assert!(
+            abi::parameter_size_in(Abi::R580, class, true).is_err(),
+            "{class:#x}"
+        );
     }
     assert!(abi::kepler_resource(true, 0xdead).is_none());
 }
