@@ -196,6 +196,7 @@ int nv_rs_event_work_close(struct nv_rs_event_work *owner)
 #include <linux/wait.h>
 #include "clock_store_adapter.h"
 #include "event_work_adapter.h"
+#include "nv_rs_compat.h"
 struct nv_rs_event_work {spinlock_t lock;bool stopping;atomic_t pending;void (*callback)(void *);void *payload;};
 struct message {struct work_struct work;struct nv_rs_event_work *owner;};
 static struct workqueue_struct *event_queue;

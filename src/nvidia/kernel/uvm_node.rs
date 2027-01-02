@@ -27,6 +27,7 @@ use nv_rs_core::uvm::va_space::{
 use nv_rs_core::uvm::{mmu_v1, mmu_v2, mmu_v3, tools};
 
 unsafe extern "C" {
+    fn nv_rs_uvm_cpu_va_bits() -> u8;
     /// HMM H3c (`uvm_node.c`): the HMM blocks forget the PTE slots they recorded in the tree `(gpu_id, va_space)`,
     /// under `nv_rs_hmm_lock`, before its tables go or lose their video memory.
     fn nv_rs_uvm_hmm_tree_gone(gpu_id: u32, va_space: u64);
@@ -5212,6 +5213,7 @@ fn map_peer_bar1(
 fn map_global_ctx_buffers_with_flags(
     tree: &mut SysmemPageTree,
     globals: &[(u64, u64, u64); 3],
+    video: bool,
     privileged: bool,
 ) -> bool {
     let v1 = tree.v1;
@@ -5229,7 +5231,7 @@ fn map_global_ctx_buffers_with_flags(
                 SysmemPageTree::encode_pte_4k_for_mode(
                     v1,
                     p,
-                    true,
+                    video,
                     Protection::ReadWriteAtomic,
                     true,
                     mmu_v2::PTE_KIND_PITCH,
@@ -5251,7 +5253,7 @@ fn map_global_ctx_buffers_with_flags(
 
 #[cfg(test)]
 fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
-    map_global_ctx_buffers_with_flags(tree, globals, false)
+    map_global_ctx_buffers_with_flags(tree, globals, true, false)
 }
 
 fn alloc_tree(
@@ -6354,6 +6356,21 @@ impl Backend for KernelUvmBackend {
             Ok(attrs) => attrs,
             Err(st) => return Ok(st),
         };
+        // See `Engine::sysmem_cache_coherent`: pages the CPU caches or maps bypass the GPU L2;
+        // a cached mapping of other pages is recorded once a cached PTE may exist (below), so
+        // a later CPU map of them is refused.
+        let l2_tracked = !is_video
+            && cached
+            && !unsafe { rmapi_node::gpu_sysmem_cache_coherent(tree.gpu_id) };
+        // SAFETY: the UVM ioctl holds `nv_rs_rmapi_node_lock` (see `lookup_memory` above).
+        if l2_tracked
+            && (backing.cpu_cached
+                || !backing.gpu_cacheable
+                || !unsafe { rmapi_node::sysmem_gpu_cache_allowed(token_or_vram) })
+        {
+            cached = false;
+        }
+        let l2_cached = l2_tracked && cached;
         let kind = match tree.external_leaf_kind(&backing, attributes.format_type) {
             Ok(kind) => kind,
             Err(st) => return Ok(st),
@@ -6550,9 +6567,15 @@ impl Backend for KernelUvmBackend {
             cached,
             kind,
         );
+        // Cached PTEs stay after a completed map, or after a rollback (failed map or failed TLB
+        // flush) whose unmap or invalidation was not confirmed (`tlb_rollback_pending`).
         match result {
             Ok(()) => {
                 let st = finish_or_rollback_external_map(tree, base, length, None);
+                if l2_cached && (st == status::OK || tree.tlb_rollback_pending) {
+                    // SAFETY: as above, the node lock is held.
+                    unsafe { rmapi_node::sysmem_gpu_cached_installed(token_or_vram) };
+                }
                 if st != status::OK {
                     self.diagnostic = ExternalMapDiagnostic {
                         stage: c"tlb-flush".as_ptr(),
@@ -6570,6 +6593,10 @@ impl Backend for KernelUvmBackend {
                     failure.mapped_bytes,
                     Some(failure.status),
                 );
+                if l2_cached && failure.mapped_bytes != 0 && tree.tlb_rollback_pending {
+                    // SAFETY: as above, the node lock is held.
+                    unsafe { rmapi_node::sysmem_gpu_cached_installed(token_or_vram) };
+                }
                 self.diagnostic = ExternalMapDiagnostic {
                     stage: failure.stage.as_ptr(),
                     gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
@@ -6862,9 +6889,13 @@ impl Backend for KernelUvmBackend {
         out.runlist_id = runlist_id;
         out.tsg = Some(group_id);
         if runlist_id == 0 && ctx_vram != 0 && ctx_size != 0 {
+            // Bit 63 marks system memory for `map_channel_resource` (zero-FB carveout).
+            let sysmem = unsafe {
+                rmapi_node::channel_local_memory_is_sysmem(channel.client, channel.object)
+            };
             out.resources[0] = ChannelResource {
                 id: 0,
-                descriptor: ctx_vram,
+                descriptor: ctx_vram | (u64::from(sysmem) << 63),
                 alignment: PAGE_4K,
                 size: ctx_size,
                 page_size: PAGE_4K,
@@ -7003,13 +7034,14 @@ impl Backend for KernelUvmBackend {
             // fails the current bind while preserving retry on a later bind.
             if !resources.is_empty() && !tree.globals_mapped {
                 // SAFETY: UVM channel bind holds `nv_rs_rmapi_node_lock`.
-                let (globals, privileged) = unsafe {
+                let (globals, video, privileged) = unsafe {
                     (
                         rmapi_node::global_ctx_buffers_phys(gpu_id),
+                        !rmapi_node::gpu_local_memory_is_sysmem(gpu_id),
                         rmapi_node::gpu_global_ctx_privileged(gpu_id),
                     )
                 };
-                if !map_global_ctx_buffers_with_flags(tree, &globals, privileged) {
+                if !map_global_ctx_buffers_with_flags(tree, &globals, video, privileged) {
                     tree.flush_rollback_tlb();
                     return Ok(status::NO_MEMORY);
                 }
@@ -7093,6 +7125,8 @@ impl Backend for KernelUvmBackend {
             return Ok(status::NO_MEMORY);
         };
         let pool = &mut table.pools.as_mut_slice()[pool_idx];
+        // See `Engine::sysmem_cache_coherent`.
+        let cached = cached && unsafe { rmapi_node::gpu_sysmem_cache_coherent(tree.gpu_id) };
         let st = tree.map_semaphore_pool(
             mapping_slot,
             pool_idx,
@@ -9883,7 +9917,11 @@ fn environment(file: &UvmFile) -> Environment {
         MODULE_CONFIG.load(core::sync::atomic::Ordering::Acquire),
         open,
     );
-    Environment::stock(config).limited_to(hmm_support())
+    Environment {
+        // SAFETY: reads `TASK_SIZE`, fixed for this kernel; no arguments, no state.
+        cpu_va_bits: unsafe { nv_rs_uvm_cpu_va_bits() },
+        ..Environment::stock(config).limited_to(hmm_support())
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -23647,7 +23685,7 @@ mod tests {
             assert!(locked(|| map_global_ctx_buffers(t, &globals)));
             assert_global_ptes(t, 0);
             // Privileged mode sets `PTE_PRIVILEGE_TRUE` on every mapped global-buffer PTE.
-            assert!(locked(|| map_global_ctx_buffers_with_flags(t, &globals, true)));
+            assert!(locked(|| map_global_ctx_buffers_with_flags(t, &globals, true, true)));
             assert_global_ptes(t, mmu_v2::PTE_PRIVILEGE_TRUE);
             // Restore unprivileged control mappings for subsequent assertions.
             assert!(locked(|| map_global_ctx_buffers(t, &globals)));

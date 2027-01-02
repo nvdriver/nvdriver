@@ -381,14 +381,20 @@ enum mmu_notifier_event {
     MMU_NOTIFY_SOFT_DIRTY = 1,
     MMU_NOTIFY_RELEASE = 2,
     MMU_NOTIFY_MIGRATE = 3,
+#ifdef NV_RS_HAVE_MMU_NOTIFY_EXCLUSIVE
     MMU_NOTIFY_EXCLUSIVE = 4,
+#endif
 };
 
 struct mmu_notifier_range {
     unsigned long start;
     unsigned long end;
     enum mmu_notifier_event event;
+#ifdef NV_RS_HAVE_MMU_NOTIFY_EXCLUSIVE
     const void *owner;
+#else
+    const void *migrate_pgmap_owner;
+#endif
     bool blockable;
 };
 
@@ -1334,21 +1340,32 @@ static void test_notifier_and_invalidate(void)
     assert(mock_last_mni->invalidate_seq == 0 && mock_uvm_invalidate_calls == 0);
 
     /* Self-owned MIGRATE/EXCLUSIVE advances seq under lock, skips UVM invalidate. */
+#ifdef NV_RS_HAVE_MMU_NOTIFY_EXCLUSIVE
+#define RANGE_OWNER owner
+#else
+#define RANGE_OWNER migrate_pgmap_owner
+#endif
     r.event = MMU_NOTIFY_MIGRATE;
-    r.owner = nv_rs_hmm_devmem_owner_id();
+    r.RANGE_OWNER = nv_rs_hmm_devmem_owner_id();
     assert(mock_last_mni->ops->invalidate(mock_last_mni, &r, 13) == true);
     assert(mock_last_mni->invalidate_seq == 13 && mock_uvm_invalidate_calls == 0);
 
+#ifdef NV_RS_HAVE_MMU_NOTIFY_EXCLUSIVE
     r.event = MMU_NOTIFY_EXCLUSIVE;
     assert(mock_last_mni->ops->invalidate(mock_last_mni, &r, 14) == true);
     assert(mock_last_mni->invalidate_seq == 14 && mock_uvm_invalidate_calls == 0);
 
+    const unsigned long own_seq = 14;
+#else
+    const unsigned long own_seq = 13;
+#endif
+
     /* Non-blockable foreign event returns false without updating seq or calling UVM. */
     r.event = MMU_NOTIFY_UNMAP;
-    r.owner = NULL;
+    r.RANGE_OWNER = NULL;
     r.blockable = false;
     assert(mock_last_mni->ops->invalidate(mock_last_mni, &r, 15) == false);
-    assert(mock_last_mni->invalidate_seq == 14 && mock_uvm_invalidate_calls == 0);
+    assert(mock_last_mni->invalidate_seq == own_seq && mock_uvm_invalidate_calls == 0);
     assert(mock_uvm_unmapped_calls == 0);
 
     /* Blockable UNMAP advances seq, reports the unmap and calls nv_rs_uvm_hmm_invalidate with exact cookie/range. */
@@ -1365,7 +1382,7 @@ static void test_notifier_and_invalidate(void)
     /* Foreign-owner MIGRATE still invalidates GPU PTEs, and reports no unmap. */
     int other_owner = 0;
     r.event = MMU_NOTIFY_MIGRATE;
-    r.owner = &other_owner;
+    r.RANGE_OWNER = &other_owner;
     assert(mock_last_mni->ops->invalidate(mock_last_mni, &r, 17) == true);
     assert(mock_last_mni->invalidate_seq == 17 && mock_uvm_invalidate_calls == 2);
     assert(mock_uvm_unmapped_calls == 1);
@@ -2027,15 +2044,17 @@ class HmmAdapterHostTests(unittest.TestCase):
             self.assertEqual(res.stdout.strip(), "OK")
 
     def test_hmm_adapter_full_enabled(self) -> None:
-        self._compile_and_run(
-            HARNESS_FULL_C,
-            [
-                "-DCONFIG_HMM_MIRROR=1",
-                "-DCONFIG_MMU_NOTIFIER=1",
-                "-DCONFIG_DEVICE_PRIVATE=1",
-                "-DNV_RS_HAVE_MIGRATE_DEVICE_RANGE=1",
-            ],
-        )
+        for exclusive in (False, True):
+            with self.subTest(exclusive=exclusive):
+                defines = [
+                    "-DCONFIG_HMM_MIRROR=1",
+                    "-DCONFIG_MMU_NOTIFIER=1",
+                    "-DCONFIG_DEVICE_PRIVATE=1",
+                    "-DNV_RS_HAVE_MIGRATE_DEVICE_RANGE=1",
+                ]
+                if exclusive:
+                    defines.append("-DNV_RS_HAVE_MMU_NOTIFY_EXCLUSIVE=1")
+                self._compile_and_run(HARNESS_FULL_C, defines)
 
     def test_hmm_adapter_disabled_stubs(self) -> None:
         self._compile_and_run(

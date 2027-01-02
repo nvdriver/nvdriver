@@ -10,6 +10,7 @@
 #include <asm/barrier.h>
 #include "dma_adapter.h"
 #include "gsp_dma_adapter.h"
+#include "nv_rs_compat.h"
 #include "pci_adapter.h"
 
 extern void *nv_rs_pci_pdev(struct nv_rs_pci *p);

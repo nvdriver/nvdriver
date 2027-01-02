@@ -65,6 +65,21 @@ struct nv_rs_hmm_notifier {
     u64 cookie;
 };
 
+/* Whether `range` is one of the driver's own migrations: a MMU_NOTIFY_MIGRATE or MMU_NOTIFY_EXCLUSIVE range whose
+ * pgmap owner is ours. NULL owner (no device-private support) never matches. Linux 5.14 added MMU_NOTIFY_EXCLUSIVE and
+ * renamed the field from `migrate_pgmap_owner` to `owner`; earlier kernels never send the exclusive event. */
+static bool nv_rs_hmm_own_migration(const struct mmu_notifier_range *range)
+{
+    if (!nv_rs_hmm_devmem_owner_id())
+        return false;
+#if defined(NV_RS_HAVE_MMU_NOTIFY_EXCLUSIVE)
+    return (range->event == MMU_NOTIFY_MIGRATE || range->event == MMU_NOTIFY_EXCLUSIVE) &&
+           range->owner == nv_rs_hmm_devmem_owner_id();
+#else
+    return range->event == MMU_NOTIFY_MIGRATE && range->migrate_pgmap_owner == nv_rs_hmm_devmem_owner_id();
+#endif
+}
+
 /*
  * hmm_invalidate (uvm_hmm.c:416-517): soft-dirty and release events need nothing (a full-range MMU_NOTIFY_UNMAP
  * follows the release in exit_mmap); a non-blockable range (only the OOM reaper) is refused; otherwise the sequence is
@@ -87,8 +102,7 @@ static bool nv_rs_hmm_invalidate(struct mmu_interval_notifier *mni, const struct
      * nv_rs_hmm_range_fault result another block got before the page moved is retried rather than mapped (its system
      * page is released once the move completes). Never called with nv_rs_hmm_mutex held: the migrations start
      * without it. NULL owner (no device-private support) never matches a range's owner. */
-    if ((range->event == MMU_NOTIFY_MIGRATE || range->event == MMU_NOTIFY_EXCLUSIVE) &&
-        nv_rs_hmm_devmem_owner_id() && range->owner == nv_rs_hmm_devmem_owner_id()) {
+    if (nv_rs_hmm_own_migration(range)) {
         mutex_lock(&nv_rs_hmm_mutex);
         mmu_interval_set_seq(mni, cur_seq);
         mutex_unlock(&nv_rs_hmm_mutex);

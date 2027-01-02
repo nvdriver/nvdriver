@@ -44,6 +44,7 @@
 #include <linux/workqueue.h>
 #include <linux/workqueue.h>
 #include "dmabuf_p2p.h"
+#include "nv_rs_compat.h"
 #include "pci_adapter.h"
 #include "rmapi_node.h"
 

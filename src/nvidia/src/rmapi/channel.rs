@@ -1133,6 +1133,22 @@ pub trait Engine {
         self.dummy_page(gpu)
     }
 
+    /// Whether the memory the engine allocates for itself (page tables, instance blocks,
+    /// [`Self::default_page_dir`]) is coherent system memory rather than video memory: a
+    /// zero-FB GPU (`GV11B`) has no video memory.
+    fn local_memory_is_sysmem(&self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// Whether a GPU-cacheable system-memory mapping stays coherent with CPU writes. On
+    /// `GV11B` the GPU L2 is not invalidated by CPU stores, so a cached GPFIFO or pushbuffer
+    /// line goes stale (nvgpu maps its own sysmem buffers uncached, `nvgpu_dma_alloc_map_sys`);
+    /// there a mapping of pages the CPU caches is made volatile whatever the client asked for
+    /// (see `Node::map_dma_backing_to_engine`).
+    fn sysmem_cache_coherent(&self, gpu: u32) -> bool {
+        !self.local_memory_is_sysmem(gpu)
+    }
+
     /// Root page directory for one explicitly owned native VA space on a pre-GSP GPU
     /// (`LiveEngine::ensure_native_space_pdb`): stock keeps one directory per space, so two
     /// clients of one process cannot collide at the same VA in the shared default root.
@@ -3873,7 +3889,7 @@ impl<A: RmAlloc> Table<A> {
             PageDir {
                 address: pdb,
                 entries: 0,
-                sysmem: false,
+                sysmem: engine.local_memory_is_sysmem(request.gpu),
             }
         } else {
             cleanup_rm_group(self, engine);
@@ -4373,6 +4389,7 @@ impl<A: RmAlloc> Table<A> {
         let shares = &self.shares;
         let group = physical.group;
         let dummy = engine.dummy_page(gpu);
+        let dummy_sysmem = engine.local_memory_is_sysmem(gpu);
         // Resolve per-space native roots for other context shares before the closures below
         // borrow `engine` for `apply`: `space_of` cannot call `engine.native_space_pdb`.
         let mut native_dirs: DynVec<(u32, PageDir)> = DynVec::new();
@@ -4399,7 +4416,7 @@ impl<A: RmAlloc> Table<A> {
                     Ok(Some(pdb)) => PageDir {
                         address: pdb,
                         entries: 0,
-                        sysmem: false,
+                        sysmem: dummy_sysmem,
                     },
                     Ok(None) => continue,
                     Err(st) => {
@@ -4425,7 +4442,9 @@ impl<A: RmAlloc> Table<A> {
             if physical.subcontexts >> veid & 1 == 0 {
                 // The zombie-subcontext workaround: VEID 0 points at the dummy page
                 // while no context share holds it.
-                return Ok(dummy.filter(|_| veid == 0).map(image::dummy_words));
+                return Ok(dummy
+                    .filter(|_| veid == 0)
+                    .map(|address| image::dummy_words(address, dummy_sysmem)));
             }
             // Another context share of the group, in its own address space. (Not in
             // the executed cases.)

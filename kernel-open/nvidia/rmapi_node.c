@@ -160,6 +160,7 @@ static inline int nv_rs_rmapi_dma_map_sgt(struct device *dev, struct sg_table *s
 #include "rmapi_node.h"
 #include "nv_rs_trace_emit.h"
 #include "uvm_node.h"
+#include "nv_rs_compat.h"
 #ifdef CONFIG_PROC_FS
 #ifdef __has_include
 #if __has_include(<generated/compile.h>)
@@ -1320,18 +1321,26 @@ static u64 nv_rs_rmapi_total_max_pages(void)
  * allocation of more than half of RAM (stock divergence SD-162). Without them, 256 MiB per live
  * GPU. */
 #define NV_RS_RMAPI_MEMORY_MAX_PAGES ((256ull << 20) >> PAGE_SHIFT)
+static u64 nv_rs_rmapi_total_max_pages(void);
 static u64 nv_rs_rmapi_memory_max_pages(void)
 {
     u64 live_gpus = 0;
     u64 base_pages;
+    bool zero_fb = false;
     int i;
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
-        if (nv_rs_rmapi_gpu_nodes[i].live)
+        if (nv_rs_rmapi_gpu_nodes[i].live) {
             live_gpus++;
+            zero_fb |= nv_rs_rmapi_gpu_nodes[i].is_platform;
+        }
     }
     if (live_gpus == 0)
         live_gpus = 1;
     base_pages = live_gpus * NV_RS_RMAPI_MEMORY_MAX_PAGES;
+    /* A platform GPU (Tegra) has no framebuffer: every "video memory" allocation CUDA makes on
+     * it is system memory from this budget, so it gets the whole ceiling, not half of RAM. */
+    if (nv_rs_runtime_engines() && zero_fb)
+        return nv_rs_rmapi_total_max_pages();
     if (nv_rs_runtime_engines()) {
         u64 total = nv_rs_rmapi_total_max_pages();
         if (total > base_pages)
@@ -17541,6 +17550,22 @@ static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
     return nv_rs_rmapi_primary_vga(pdev) || nv_rs_rmapi_console_size(pdev) != 0;
 }
 
+/* Services the runtime engine interrupts of a platform GPU from its own IRQ thread. */
+void nv_rs_rmapi_node_service_gpu_interrupts(u32 gpu_id)
+{
+    if (!nv_rs_rmapi_state)
+        return;
+    nv_rs_rmapi_lock_acquire();
+    nv_rs_rmapi_service_interrupts_for_gpu(gpu_id);
+    mutex_unlock(&nv_rs_rmapi_lock);
+}
+
+/* The runtime GPU id of the device node at domain:bus:slot. */
+u32 nv_rs_rmapi_gpu_id_for_bdf(u32 domain, u8 bus, u8 slot)
+{
+    return ((domain & 0xffffU) << 16) | ((u32)bus << 8) | (u32)slot;
+}
+
 static void nv_rs_rmapi_gpu_rollback_add_locked(const struct nv_rs_rmapi_gpu *gpu, u32 gpu_id, bool has_owner)
 {
     lockdep_assert_held(&nv_rs_rmapi_lock);
@@ -17580,7 +17605,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         .ports = { desc->ports[0], desc->ports[1] },
         .root_port = desc->root_port,
     };
-    gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
+    gpu_id = nv_rs_rmapi_gpu_id_for_bdf(gpu.domain, gpu.bus, gpu.slot);
     nv_rs_rmapi_lock_acquire();
     gpu.reserved_minors = nv_rs_rmapi_reserved_minors;
     minor = nv_rs_rmapi_gpu_add(nv_rs_rmapi_state, &gpu);
@@ -18005,8 +18030,7 @@ static void nv_rs_rmapi_modeset_remove_gpu(u32 gpu_id, u32 domain, u8 bus, u8 sl
 static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct pci_dev *pdev,
                                            bool *out_runtime_stopped)
 {
-    u32 remove_gpu_id = (((u32)domain & 0xffffU) << 16) |
-                        ((u32)bus << 8) | (u32)slot;
+    u32 remove_gpu_id = nv_rs_rmapi_gpu_id_for_bdf(domain, bus, slot);
     void (*release)(void *cookie) = NULL;
     void *cookie = NULL;
     struct nv_rs_gpu_owner *owner = NULL;

@@ -195,6 +195,8 @@ static unsigned int fixture_pci_claim_refs;
 enum { BUS_NOTIFY_UNBOUND_DRIVER, BUS_NOTIFY_DEL_DEVICE };
 static inline void dma_free_coherent(struct device *dev, size_t len, void *cpu, dma_addr_t address)
 { (void)dev; (void)len; (void)address; kfree(cpu); }
+static struct device *get_device(struct device *d){return d;}
+static void put_device(struct device *d){(void)d;}
 static struct pci_dev*pci_dev_get(struct pci_dev*p){p->references++;return p;}
 static void pci_dev_put(struct pci_dev*p){assert(p->references>1);p->references--;if(p==lookup_device)lookup_puts++;}
 static struct pci_dev*pci_get_domain_bus_and_slot(int domain,unsigned int bus,unsigned int devfn){

@@ -467,7 +467,8 @@ impl GpuTable {
                 mobile: gsp && gpu.facts.as_ref().is_some_and(|f| f.mobile),
                 ..IdFlags::default()
             };
-            flags.set_zero_fb(gpu.facts.as_ref().and_then(|f| f.zero_fb_display));
+            // gpumgrGetGpuInfoV2: a zero-FB GPU is SOC with SOC_TYPE IGPU (or DISPLAY_AND_IGPU).
+            flags.set_zero_fb(gpu.facts.as_ref().and_then(GpuFacts::zero_fb_topology));
             gpu.attached = Some(AttachedGpu {
                 gpu_id: gpu.card.gpu_id,
                 gpu_instance: free_instance.ok_or(ENOSPC)?,
@@ -862,7 +863,11 @@ impl GpuTable {
         self.gpus
             .iter()
             .flatten()
-            .find(|gpu| gpu.facts.as_ref().is_some_and(|f| &f.uuid == uuid))
+            .find(|gpu| {
+                gpu.facts
+                    .as_ref()
+                    .is_some_and(|f| crate::le::idx::eq(&f.gid_uuid(gpu.card.gpu_id), uuid))
+            })
             .map(|gpu| (gpu.card.minor_number, gpu.card.gpu_id))
     }
     /// PCI BAR0 physical base address of a GPU, if present and non-zero.
@@ -1291,6 +1296,41 @@ mod tests {
         check(&table, 0x120);
         table.set_zero_fb(0x100, None);
         check(&table, 0);
+    }
+    #[test]
+    fn gv11b_id_info_is_an_igpu_soc_without_a_published_topology() {
+        use crate::rmapi::client::{id_info, id_info_v2};
+        use crate::rmapi::gpu::GpuFacts;
+        use crate::rmapi::status;
+        let mut table = GpuTable::new();
+        let mut card = card(0, 0);
+        card.fb_size = 0;
+        card.fb_address = 0;
+        table
+            .add(Gpu {
+                card,
+                extra: 0,
+                excluded: false,
+                attached: None,
+                opens: 0,
+                facts: Some(GpuFacts::new(0x15b0_00a1, 0, 0x10de, 0xa1)),
+            })
+            .unwrap();
+        table.open(0).unwrap();
+        let check = |table: &GpuTable, expected: u32| {
+            let mut legacy = [0u8; 40];
+            let mut v2 = [0u8; 32];
+            legacy[..4].copy_from_slice(&0u32.to_le_bytes());
+            v2[..4].copy_from_slice(&legacy[..4]);
+            assert_eq!(id_info(table, &mut legacy), status::OK);
+            assert_eq!(id_info_v2(table, &mut v2), status::OK);
+            assert_eq!(legacy[4..8], expected.to_le_bytes());
+            assert_eq!(v2[4..8], expected.to_le_bytes());
+        };
+        // SOC (bit 5) with SOC_TYPE IGPU (2 << 7): libcuda then allocates from system memory.
+        check(&table, 0x120);
+        table.set_in_use(0, true);
+        check(&table, 0x121);
     }
     pub fn card(bus: u8, minor: u32) -> CardInfo {
         CardInfo {

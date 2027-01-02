@@ -52,6 +52,10 @@
 #include "rmapi_node.h"
 #include "uvm_node.h"
 #include "hmm_adapter.h"
+#include "nv_rs_compat.h"
+#ifndef NV_RS_UVM_GFP_ACCOUNT
+#define NV_RS_UVM_GFP_ACCOUNT __GFP_ACCOUNT
+#endif
 
 #define NV_RS_UVM_MAP_EXTERNAL_ALLOCATION 0x21
 #define NV_RS_UVM_MIGRATE 0x33u
@@ -714,6 +718,14 @@ extern void nv_rs_uvm_dma_release_storage(void);
 /* Leaf mutex serializing Rust's `UvmCpuDmaLedger` (never acquires uvm or rmapi locks). */
 static DEFINE_MUTEX(nv_rs_uvm_cpu_dma_lock);
 
+/* `uvm_cpu_num_va_bits()`: fls64(TASK_SIZE - 1) + 1 (48 on x86-64 with four-level
+ * paging, 49 on arm64 with 48-bit VA). */
+u8 nv_rs_uvm_cpu_va_bits(void);
+u8 nv_rs_uvm_cpu_va_bits(void)
+{
+    return (u8)(fls64(TASK_SIZE - 1) + 1);
+}
+
 void *nv_rs_uvm_dev_get(u32 gpu_id)
 {
     struct device *dev = nv_rs_rmapi_gpu_device_get(gpu_id);
@@ -1189,7 +1201,7 @@ int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out)
     struct page *p;
     if (!phys_out || !cpu_out)
         return -EINVAL;
-    p = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+    p = alloc_page(GFP_KERNEL | NV_RS_UVM_GFP_ACCOUNT | __GFP_ZERO);
     if (!p)
         return -ENOMEM;
     *phys_out = (u64)PFN_PHYS(page_to_pfn(p));
@@ -1467,7 +1479,9 @@ int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 co
         struct page *head = NULL;
 
         for (; order > 0; order--) {
-            head = alloc_pages(((GFP_KERNEL_ACCOUNT | __GFP_ZERO) & ~__GFP_DIRECT_RECLAIM) | __GFP_NOWARN,
+            /* Inserted into the user's VMA: accounted only where stock is (NV_RS_UVM_GFP_ACCOUNT). */
+            head = alloc_pages(((GFP_KERNEL | NV_RS_UVM_GFP_ACCOUNT | __GFP_ZERO) & ~__GFP_DIRECT_RECLAIM) |
+                                   __GFP_NOWARN,
                                order);
             if (head) {
                 split_page(head, order);
@@ -1475,7 +1489,7 @@ int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 co
             }
         }
         if (!head)
-            head = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+            head = alloc_page(GFP_KERNEL | NV_RS_UVM_GFP_ACCOUNT | __GFP_ZERO);
         if (!head)
             return -ENOMEM;
         for (i = 0; i < (1u << order); i++, done++) {
@@ -2355,14 +2369,15 @@ static struct nv_rs_hmm_block *nv_rs_uvm_hmm_block_alloc(struct mm_struct *mm)
 {
     struct nv_rs_hmm_block *block;
 /* stock divergence SD-5225: non-GPL UVM memcg/mm_ref/class_device/sysfs fallbacks. */
-#if IS_ENABLED(CONFIG_MEMCG) && defined(NV_RS_GPL_MEMCG)
+#if IS_ENABLED(CONFIG_MEMCG) && defined(NV_RS_GPL_MEMCG) && !defined(NV_RS_UVM_NO_ACTIVE_MEMCG)
     struct mem_cgroup *memcg = get_mem_cgroup_from_mm(mm), *old = set_active_memcg(memcg);
 
     block = kvzalloc(sizeof(*block), GFP_KERNEL_ACCOUNT);
     set_active_memcg(old);
     mem_cgroup_put(memcg);
 #else
-    block = kvzalloc(sizeof(*block), GFP_KERNEL_ACCOUNT);
+    (void)mm;
+    block = kvzalloc(sizeof(*block), GFP_KERNEL | NV_RS_UVM_GFP_ACCOUNT);
 #endif
     return block;
 }

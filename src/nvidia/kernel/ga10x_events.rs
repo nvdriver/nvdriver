@@ -3123,7 +3123,8 @@ impl Gv100 {
         0
     }
 
-    fn unmask_hw(&self, owner_arm: bool) -> i32 {
+    /// Enables our non-stall bits; `msi` re-arms the PCIe MSI first (a V100; GV11B has no XVE).
+    fn unmask_hw(&self, owner_arm: bool, msi: bool) -> i32 {
         let pci = self.pci.load(Ordering::Relaxed);
         if self.p4.is_some() {
             let rc = {
@@ -3163,7 +3164,7 @@ impl Gv100 {
             return ENODEV;
         }
         self.on.store(true, Ordering::Release);
-        let mut rc = if m == 0 { 0 } else { wr_rc(pci, MSI_REARM, 0) };
+        let mut rc = if m == 0 || !msi { 0 } else { wr_rc(pci, MSI_REARM, 0) };
         if rc == 0 && m != 0 {
             rc = wr_rc(pci, PMC_INTR_EN_SET_NONSTALL, m);
         }
@@ -3321,7 +3322,7 @@ unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
             || (owner_arm && e.inner.is_none()) || (!owner_arm && rc == 0)
         {
             // Arm healthy non-stall sources or publish delivery after a successful stall-only arm.
-            rc = e.unmask_hw(owner_arm);
+            rc = e.unmask_hw(owner_arm, true);
         }
         rc
     }
@@ -3662,6 +3663,104 @@ unsafe fn gv100_alone_with(
         );
         rc
     }
+}
+
+// ---- GV11B ----
+//
+// Tegra GV11B has GV100's PMC non-stall tree and sources (nvgpu `gv11b_mc_intr_nonstall`: `mc_intr_r(1)` 0x104, the
+// engine bits from `top_device_info`; `gr_intr_nonstall_r` 0x400120, `ce_intr_status_r(i)` 0x104410 + 128 i), on
+// the SoC's own "nonstall" interrupt line (device tree `interrupt-names`) instead of a PCIe MSI: there is no XVE to
+// re-arm. platform_driver.c calls these from that line's handlers while the runtime engine is up; the entry is the
+// V100 table's, keyed and owned by the runtime's register lease.
+
+/// The GV11B entry of the lease `pci`, if started.
+fn gv11b_entry(pci: *mut c_void) -> Option<&'static Gv100> {
+    if pci.is_null() {
+        return None;
+    }
+    GV100
+        .0
+        .iter()
+        // SAFETY: the table is static; entries are only rebound by their owner, and a reader
+        // matches the entry by its atomic `pci` before using it, as `gv100_entry` does.
+        .map(|cell| unsafe { &*cell.get() })
+        .find(|e| e.pci.load(Ordering::Acquire) == pci && e.owner == pci)
+}
+
+/// Starts RM events for the GV11B runtime on lease `pci` (RM GPU id `gpu`): enables GR's and the copy engines'
+/// non-stall bits. Returns the enabled `NV_PMC_INTR(1)` mask, 0 when events are off or no source was found.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_events_start(pci: *mut c_void, gpu: u32) -> u32 {
+    // SAFETY: the module setting query takes no arguments and needs no lease.
+    if !unsafe { nv_rs_ga10x_events_enabled() } || pci.is_null() {
+        return 0;
+    }
+    // Bound as `gv100_alone` binds: under `EventsLock`, with no chained stall servicer.
+    let e = {
+        let _lock = crate::gp100_events::EventsLock::acquire();
+        gv100_entry(pci, gpu, None).map(|e| {
+            e.owner = pci;
+            e.inner = None;
+            e.inner_ctx = core::ptr::null_mut();
+            e.inner_is_live_irq = false;
+            e
+        })
+    };
+    let Some(e) = e else {
+        return 0;
+    };
+    if e.unmask_hw(true, false) != 0 {
+        gv100_owner_closed(pci);
+        return 0;
+    }
+    e.mask.load(Ordering::Acquire)
+}
+
+/// Hard IRQ of the "nonstall" line: [`HANDLED`] / [`WAKE_THREAD`] when one of our sources was pending, else
+/// [`NONE`] (the caller's own handling goes on).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_events_top(pci: *mut c_void) -> u32 {
+    match gv11b_entry(pci) {
+        Some(e) if e.on.load(Ordering::Acquire) && e.top_outcome().0 => {
+            if e.pending.load(Ordering::Acquire) != 0 {
+                WAKE_THREAD
+            } else {
+                HANDLED
+            }
+        }
+        _ => NONE,
+    }
+}
+
+/// IRQ thread of the "nonstall" line: posts the slots the hard IRQ could not.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_events_thread(pci: *mut c_void) {
+    if let Some(e) = gv11b_entry(pci) {
+        if e.on.load(Ordering::Acquire) {
+            post(
+                e.gpu.load(Ordering::Acquire),
+                &e.pending,
+                &e.on,
+                &e.posts,
+                &e.busy,
+            );
+        }
+    }
+}
+
+/// Stops the events of lease `pci` and disables their bits. The caller then waits for the line's handlers
+/// (`synchronize_irq`) before [`nv_rs_gv11b_events_release`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_events_stop(pci: *mut c_void) {
+    if let Some(e) = gv11b_entry(pci) {
+        e.mask_hw();
+    }
+}
+
+/// Frees the entry of lease `pci` once no handler can reach it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_events_release(pci: *mut c_void) {
+    gv100_owner_closed(pci);
 }
 
 #[cfg(test)]
@@ -5234,27 +5333,27 @@ mod retry_race_tests {
         MODE.store(0, Ordering::Release);
         REARM_BEFORE_SET.store(0, Ordering::Release);
         SET_WRITES.store(0, Ordering::Release);
-        assert_eq!(e.unmask_hw(false), 0);
+        assert_eq!(e.unmask_hw(false, true), 0);
         assert_eq!(REARM_BEFORE_SET.load(Ordering::Acquire), 2);
         assert_eq!(SET_WRITES.load(Ordering::Acquire), 1);
         assert!(e.on.load(Ordering::Acquire));
         MODE.store(6, Ordering::Release);
         SET_WRITES.store(0, Ordering::Release);
-        assert_eq!(e.unmask_hw(false), -19);
+        assert_eq!(e.unmask_hw(false, true), -19);
         assert_eq!(SET_WRITES.load(Ordering::Acquire), 0);
         assert!(!e.on.load(Ordering::Acquire));
         MODE.store(0, Ordering::Release);
-        assert_eq!(e.unmask_hw(false), 0);
+        assert_eq!(e.unmask_hw(false, true), 0);
         assert!(e.on.load(Ordering::Acquire));
         MODE.store(1, Ordering::Release);
         assert_eq!(e.mask_hw(), ESTALE);
         assert!(!e.on.load(Ordering::Acquire));
         MODE.store(2, Ordering::Release);
-        assert_eq!((e.top_outcome(), e.mask_hw(), e.unmask_hw(false)), ((false, false), ESTALE, ENODEV));
+        assert_eq!((e.top_outcome(), e.mask_hw(), e.unmask_hw(false, true)), ((false, false), ESTALE, ENODEV));
         assert!(!e.on.load(Ordering::Acquire));
         MODE.store(0, Ordering::Release);
         assert_eq!(e.mask_hw(), 0);
-        assert_eq!(e.unmask_hw(false), 0);
+        assert_eq!(e.unmask_hw(false, true), 0);
         assert!(e.on.load(Ordering::Acquire));
         extern "C" fn retire(owner: *mut c_void) {
             gv100_owner_closed(owner);

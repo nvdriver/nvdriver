@@ -414,6 +414,59 @@ fn vulkan_framebuffer_list_reports_the_per_gpu_cache_only_mode() {
 }
 
 #[test]
+fn zero_fb_gpu_fb_info_v1_matches_v2() {
+    let mut gpu = Gp100Subdevice::with_chip(0x15b0_00a2, 0x15b0_10de);
+    gpu.facts().bars = Some(PciBars {
+        bar0: 0,
+        bar0_size: 16 << 20,
+        bar1: 0,
+        bar1_size: 0,
+        bar2: 0,
+        bar2_size: 0,
+    });
+    let call = Call {
+        caller: gpu.who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    // RAM_SIZE, TOTAL_RAM_SIZE, HEAP_SIZE, HEAP_FREE, USABLE_RAM_SIZE, IS_ZERO_FB.
+    let indices = [0x07u32, 0x08, 0x09, 0x16, 0x20, 0x36];
+    let mut inline = [0u8; 1028];
+    inline[..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+    for (entry, index) in inline[4..].as_chunks_mut::<8>().0.iter_mut().zip(indices) {
+        entry[..4].copy_from_slice(&index.to_le_bytes());
+        entry[4..].fill(0xa5);
+    }
+    let mut nested = inline[4..4 + indices.len() * 8].to_vec();
+    let mut top = [0; 16];
+    top[..4].copy_from_slice(&inline[..4]);
+    top[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+    for (cmd, params, extra) in [
+        (CMD_FB_INFO_V1, &mut top[..], &mut nested[..]),
+        (CMD_FB_INFO_V2, &mut inline[..], &mut [][..]),
+    ] {
+        assert_eq!(
+            capability_control(
+                &mut gpu.node,
+                &mut super::channel::NoEngine,
+                &call,
+                [gpu.client, gpu.subdevice],
+                cmd,
+                params,
+                extra,
+            ),
+            status::OK.0,
+            "control {cmd:#x}"
+        );
+    }
+    assert_eq!(nested, inline[4..4 + nested.len()]);
+    let values: std::vec::Vec<u32> = (0..indices.len())
+        .map(|i| word(&nested, i * 8 + 4))
+        .collect();
+    assert_eq!(values, [0, 0, 0, 0, 0, 1]);
+}
+
+#[test]
 fn vulkan_bus_capability_list_uses_the_gpu_va_width_in_both_layouts() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
@@ -17262,6 +17315,35 @@ fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
         u16::from_le_bytes([partial_caps[6], partial_caps[7]]),
         0x03e8
     );
+
+    // Xavier silicon: both PCEs on LCE2, so LCE2 is the only async CE and reads and writes
+    // system memory.
+    let mut xavier = [0xbadf_1000u32; PCE_COUNT + GRCE_COUNT];
+    xavier[0] = 2;
+    xavier[1] = 2;
+    xavier[9] = 0x4000_0002;
+    xavier[10] = 0x4000_0002;
+    let xavier_ce = CeMapping::from_registers_for_arch(arch, &xavier).unwrap();
+    let mut xavier_caps = [0u8; 136];
+    assert_eq!(
+        ce_all_caps_for_arch(arch, 0, &xavier_ce, &mut xavier_caps),
+        status::OK
+    );
+    assert_eq!(xavier_caps[0x80], 0x07);
+    assert_eq!(u16::from_le_bytes([xavier_caps[4], xavier_caps[5]]), 0x03ec);
+
+    // Both PCEs on LCE3: the sole async CE gets both system-memory directions too.
+    let mut lce3 = xavier;
+    lce3[0] = 3;
+    lce3[1] = 3;
+    let lce3_ce = CeMapping::from_registers_for_arch(arch, &lce3).unwrap();
+    let mut lce3_caps = [0u8; 136];
+    assert_eq!(
+        ce_all_caps_for_arch(arch, 0, &lce3_ce, &mut lce3_caps),
+        status::OK
+    );
+    assert_eq!(lce3_caps[0x80] & 0x0c, 0x08);
+    assert_eq!(u16::from_le_bytes([lce3_caps[6], lce3_caps[7]]), 0x03ec);
 }
 
 /// The unit limits that the GL and Vulkan libraries read: GPCs (index 0x14), TPCs in a GPC (0x17) and SMs in a TPC (0x20).
@@ -19516,20 +19598,18 @@ fn gv11b_clock_defaults_follow_bpmp_dvfs_policy() {
     let gv11b_boot0 = 0x15b0_00a2;
     let (base, boost, mclk) = GpuFacts::arch_clock_defaults(gv11b_boot0);
 
-    // Base and boost are the OPP ceilings of the default and maximum power envelopes.
+    // Base is the OPP ceiling of the default power envelope; boost is the top OPP (MAXN),
+    // which stock R35 reports as both the clock rate and the memory clock rate [O].
     assert_eq!(base, max_gpcclk_for_power_mw(GV11B_PWR_LIMITS.default_mw));
-    assert_eq!(boost, max_gpcclk_for_power_mw(GV11B_PWR_LIMITS.max_mw));
-    assert_eq!((base, boost), (675_750, 905_250));
+    assert_eq!(boost, GV11B_GPCCLK_OPP_KHZ[GV11B_GPCCLK_OPP_KHZ.len() - 1]);
+    assert_eq!((base, boost, mclk), (675_750, 1_377_000, 1_377_000));
     assert!(GV11B_GPCCLK_OPP_KHZ.contains(&base));
-    assert!(GV11B_GPCCLK_OPP_KHZ.contains(&boost));
     assert!(base < boost);
-    // EMC belongs to BPMP: no borrowed HBM2 default.
-    assert_eq!(mclk, 0);
 
     let facts = GpuFacts::new(gv11b_boot0, 0x15b0_10de, 0, 0xa2);
     assert!(facts.is_gv11b());
     assert_eq!(facts.live_gpc_khz, base);
-    assert_eq!(facts.live_mclk_khz, 0);
+    assert_eq!(facts.live_mclk_khz, mclk);
     assert_eq!(facts.power_limit_mw, GV11B_PWR_LIMITS.default_mw);
 }
 
@@ -19555,7 +19635,7 @@ fn the_l2_cache_is_write_back_only_on_the_tegra_chip() {
 }
 
 #[test]
-fn gv11b_virtual_pstate_reports_dvfs_clocks_without_borrowed_mclk() {
+fn gv11b_virtual_pstate_reports_dvfs_clocks() {
     let read = |vpstate: u32| {
         let mut params = std::vec![0u8; 532];
         params[0..4].copy_from_slice(&vpstate.to_le_bytes());
@@ -19572,10 +19652,72 @@ fn gv11b_virtual_pstate_reports_dvfs_clocks_without_borrowed_mclk() {
         let word = |o: usize| u32::from_le_bytes(reply[o..o + 4].try_into().unwrap());
         (word(28), word(44))
     };
-    let (base, boost, _) = GpuFacts::arch_clock_defaults(0x15b0_00a2);
-    assert_eq!(read(0x0001_0000), (boost, 0)); // CUDA_MAX
-    assert_eq!(read(0x0000_0800), (base, 0)); // FULL_DEFLECTION
-    assert_eq!(read(0x0000_0400), (boost, 0)); // INFLECTION0
+    let (base, boost, mclk) = GpuFacts::arch_clock_defaults(0x15b0_00a2);
+    assert_eq!(read(0x0001_0000), (boost, mclk)); // CUDA_MAX
+    assert_eq!(read(0x0000_0800), (base, mclk)); // FULL_DEFLECTION
+    assert_eq!(read(0x0000_0400), (boost, mclk)); // INFLECTION0
+}
+
+#[test]
+fn gv11b_bus_info_reports_axi_in_domain_zero() {
+    let read = |boot0: u32, device: u16| {
+        let mut params = std::vec![0u8; 420];
+        params[0..4].copy_from_slice(&2u32.to_le_bytes());
+        params[4..8].copy_from_slice(&0x0u32.to_le_bytes()); // TYPE
+        params[12..16].copy_from_slice(&0x2cu32.to_le_bytes()); // DOMAIN_NUMBER
+        let (st, reply) = subdevice_control_on(boot0, device, CMD_BUS_INFO_V2, params);
+        assert_eq!(st, status::OK.0);
+        let word = |o: usize| u32::from_le_bytes(reply[o..o + 4].try_into().unwrap());
+        (word(8), word(16))
+    };
+    // NV2080_CTRL_BUS_INFO_TYPE_AXI on the SoC GPU, PCI_EXPRESS on a V100.
+    assert_eq!(read(0x15b0_00a2, 0x15b0).0, 8);
+    assert_eq!(read(0x15b0_00a2, 0x15b0).1, 0);
+    assert_eq!(read(0x1400_00a1, 0x1db5).0, 3);
+}
+
+#[test]
+fn gv11b_bus_info_caps_reports_chip_integrated() {
+    // libcuda's own query: 3 entries TYPE, CAPS, COHERENT_DMA_FLAGS; Integrated = (CAPS == 2).
+    let caps = |boot0: u32, device: u16| {
+        let mut params = std::vec![0u8; 420];
+        params[0..4].copy_from_slice(&3u32.to_le_bytes());
+        params[12..16].copy_from_slice(&0x2u32.to_le_bytes()); // CAPS
+        params[20..24].copy_from_slice(&0xbu32.to_le_bytes()); // COHERENT_DMA_FLAGS
+        let (st, reply) = subdevice_control_on(boot0, device, CMD_BUS_INFO_V2, params);
+        assert_eq!(st, status::OK.0);
+        u32::from_le_bytes(reply[16..20].try_into().unwrap())
+    };
+    // PDB_PROP_GPU_ZERO_FB set: CAPS_CHIP_INTEGRATED (2); discrete V100: 0.
+    assert_eq!(caps(0x15b0_00a2, 0x15b0), 2);
+    assert_eq!(caps(0x1400_00a1, 0x1db5), 0);
+}
+
+#[test]
+fn fb_geometry_decodes_gv11b_from_ltc_registers() {
+    // Tegra194: 2 LTCs, 2 slices/LTC, 128 KiB/slice; no FBPA, so the FBIO words are PRI errors.
+    let words: [u32; 11] = [
+        1,               // 0x22438 NUM_FBPS
+        0xbadf_1100,     // 0x2243c NUM_FBPAS
+        0,               // 0x21d38 OPT_FBP
+        0xbadf_1100,     // 0x21c14 OPT_FBIO
+        0xbadf_1100,     // 0x21c00 OPT_HALF_FBPA
+        2,               // 0x12006c ENUMERATE_RESULTS_L2
+        0xbadf_1100,     // 0x17e480 CBC_PARAM
+        (2 << 16) | 128, // 0x14058c LTC0 TSTG_INFO_1
+        (2 << 16) | 128, // 0x17e58c LTCS TSTG_INFO_1
+        0xbadf_1100,     // 0x9a0590 FBIO_BROADCAST
+        0xbadf_1100,     // 0x10f590
+    ];
+    let geo = FbGeometry::from_registers(0x15b0_00a2, &words).unwrap();
+    assert_eq!(geo.l2_cache_bytes, 512 * 1024);
+    assert_eq!((geo.ltc_count, geo.lts_count), (2, 4));
+    assert_eq!((geo.bus_width, geo.ram_type), (256, 0x0d));
+    assert_eq!((geo.fbp_count, geo.fbp_mask), (1, 1));
+    // Without a readable LTC count there is no geometry.
+    let mut dead = words;
+    dead[5] = 0xbadf_1100;
+    assert_eq!(FbGeometry::from_registers(0x15b0_00a2, &dead), None);
 }
 
 #[test]
@@ -24508,6 +24650,8 @@ mod pr10_tests {
         reject_compressible_scrub: bool,
         fail_all_scrub: bool,
         space_active: bool,
+        /// A zero-FB GPU (GV11B): its local memory, and so its native roots, is system memory.
+        local_sysmem: bool,
         allow_channel_alloc: bool,
         defer_dma_commit: bool,
         retired_space_ids: Vec<u64>,
@@ -24615,6 +24759,9 @@ mod pr10_tests {
         }
         fn present(&self, _: u32) -> bool {
             self.space_active
+        }
+        fn local_memory_is_sysmem(&self, _: u32) -> bool {
+            self.local_sysmem
         }
         fn evict_sysmem_from_l2(&mut self, gpu: u32) -> Result<(), nv_rs_abi::NvStatus> {
             if let Some(log) = &self.dma_cleanup_log {
@@ -25751,6 +25898,17 @@ mod pr10_tests {
     /// space is freed, and only through the engine handle that owns the space.
     #[test]
     fn freeing_native_explicit_space_releases_its_cached_root() {
+        freeing_native_explicit_space_releases_its_cached_root_with(false);
+    }
+
+    /// On a zero-FB GPU the native root is engine-owned memory too: a later map into the space
+    /// reuses it, and teardown returns it to the engine.
+    #[test]
+    fn zero_fb_freeing_native_explicit_space_releases_its_cached_root() {
+        freeing_native_explicit_space_releases_its_cached_root_with(true);
+    }
+
+    fn freeing_native_explicit_space_releases_its_cached_root_with(local_sysmem: bool) {
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1073u32;
         let mut gpu = v100(0);
@@ -25777,6 +25935,7 @@ mod pr10_tests {
         let who = caller(15, false, 1);
         let mut os = TestOs::default();
         let mut eng = TestEngine::active();
+        eng.local_sysmem = local_sysmem;
         let cl = root(&mut node, &who);
         let mut dev_p = device_block(cl);
         dev_p[16..20].copy_from_slice(&0x4u32.to_le_bytes());
@@ -25843,6 +26002,19 @@ mod pr10_tests {
         map_top[8..12].copy_from_slice(&0x7111u32.to_le_bytes());
         map_top[12..16].copy_from_slice(&0x4301u32.to_le_bytes());
         map_top[0x18..0x20].copy_from_slice(&0x4000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            0
+        );
+        // A second map into the space reuses the recorded native root.
         assert_eq!(
             run_escape(
                 &mut node,
@@ -25932,6 +26104,16 @@ mod pr10_tests {
     /// until the retired channel drops its page-directory references.
     #[test]
     fn native_space_root_release_defers_while_a_channel_uses_it() {
+        native_space_root_release_defers_while_a_channel_uses_it_with(false);
+    }
+
+    /// A zero-FB GPU's channels record the native root in the system-memory aperture.
+    #[test]
+    fn zero_fb_native_space_root_release_defers_while_a_channel_uses_it() {
+        native_space_root_release_defers_while_a_channel_uses_it_with(true);
+    }
+
+    fn native_space_root_release_defers_while_a_channel_uses_it_with(local_sysmem: bool) {
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1074u32;
         let mut gpu = v100(0);
@@ -25951,6 +26133,7 @@ mod pr10_tests {
         let mut os = TestOs::default();
         let mut eng = TestEngine::active();
         eng.allow_channel_alloc = true;
+        eng.local_sysmem = local_sysmem;
         let cl = root(&mut node, &who);
         let dev_p = device_block(cl); // va_mode 2 (MULTIPLE_VASPACES)
         let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
@@ -26005,7 +26188,7 @@ mod pr10_tests {
         );
         assert_eq!(eng.native_pdb_calls, vec![(gpu_id, sid)]);
         let root = eng.native_space_pdb_cached(gpu_id, sid).unwrap();
-        assert!(node.classes.root_in_use(sid, gpu_id, root, false));
+        assert!(node.classes.root_in_use(sid, gpu_id, root, local_sysmem));
 
         // Freeing the space cascades to the group, shares and channel; the channel becomes
         // retired and keeps its page-directory roots, so the native root release is deferred.
@@ -26031,7 +26214,7 @@ mod pr10_tests {
             eng.released_native_pdbs
         );
         assert!(eng.native_pdbs.contains(&(sid, root)));
-        assert!(node.classes.root_in_use(0, gpu_id, root, false));
+        assert!(node.classes.root_in_use(0, gpu_id, root, local_sysmem));
 
         // Forgetting the retired channel clears its roots and the queued release retries.
         node.classes
@@ -26040,7 +26223,7 @@ mod pr10_tests {
         node.classes.retry_pending_native_root_releases(&mut eng);
         assert_eq!(eng.released_native_pdbs, vec![(gpu_id, sid)]);
         assert!(!eng.native_pdbs.contains(&(sid, root)));
-        assert!(!node.classes.root_in_use(sid, gpu_id, root, false));
+        assert!(!node.classes.root_in_use(sid, gpu_id, root, local_sysmem));
     }
 
     /// P0-3: Maxwell (MMU v1, GM107) keeps `native_default_root == false` and its explicit
@@ -43706,6 +43889,23 @@ fn dma_get_caps_is_0x19_for_every_turing_plus_chip_index() {
     assert_eq!(
         ctrl_ext::dma_caps(ctrl_ext::DMA_CAPS_DEFAULT_CHIP_INDEX),
         0x19
+    );
+}
+
+#[test]
+fn zero_fb_gpu_reports_no_local_ram_in_fb_info_v2() {
+    let mut params = [0u8; 0x404];
+    let pairs: [(u32, u32); 5] = [(0x7, 7), (0x8, 8), (0x16, 0x16), (0x1b, 0x1b), (0x36, 0)];
+    crate::le::set::u32(&mut params, 0, pairs.len() as u32);
+    for (i, (index, data)) in pairs.iter().enumerate() {
+        crate::le::set::u32(&mut params, 4 + i * 8, *index);
+        crate::le::set::u32(&mut params, 8 + i * 8, *data);
+    }
+    crate::rmapi::gpu::fb_info_v2_zero_fb(&mut params);
+    let data = |i: usize| crate::le::u32(&params, 8 + i * 8);
+    assert_eq!(
+        [data(0), data(1), data(2), data(3), data(4)],
+        [0, 0, 0, 0x1b, 1]
     );
 }
 

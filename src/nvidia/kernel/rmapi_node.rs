@@ -3413,6 +3413,36 @@ pub(crate) struct ExternalMemory {
     pte_kind: u8,
     pub device_read_only: bool,
     pub gpu_cacheable: bool,
+    /// The CPU maps the pages cached: `NV_MEMORY_CACHED` system memory and pinned user pages.
+    pub cpu_cached: bool,
+}
+
+/// [`nv_rs_core::rmapi::memory::Table::sysmem_gpu_cache_allowed`] on the node's memory table.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn sysmem_gpu_cache_allowed(pages: u64) -> bool {
+    // SAFETY: the node lock is held (caller), so the node is not shared.
+    unsafe {
+        RMAPI_NODE_PTR
+            .as_mut()
+            .is_some_and(|node| node.classes.memory.sysmem_gpu_cache_allowed(pages))
+    }
+}
+
+/// [`nv_rs_core::rmapi::memory::Table::sysmem_gpu_cached_installed`] on the node's memory table.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn sysmem_gpu_cached_installed(pages: u64) {
+    // SAFETY: the node lock is held (caller), so the node is not shared.
+    unsafe {
+        if let Some(node) = RMAPI_NODE_PTR.as_mut() {
+            node.classes.memory.sysmem_gpu_cached_installed(pages);
+        }
+    }
 }
 
 impl ExternalMemory {
@@ -3453,23 +3483,25 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<ExternalM
             .classes
             .memory
             .find(client, handle)?;
-        let (is_video, address, pte_kind, read_only, gpu_cacheable) = match obj.backing {
+        let (is_video, address, pte_kind, read_only, gpu_cacheable, cpu_cached) = match obj.backing
+        {
             Backing::System {
                 pages,
+                cache,
                 gpu_cacheable,
                 pte_kind,
                 ..
-            } => (false, pages, pte_kind, false, gpu_cacheable),
+            } => (false, pages, pte_kind, false, gpu_cacheable, cache == 0),
             Backing::UserPages {
                 pages,
                 writable,
                 gpu_cacheable,
                 pte_kind,
                 ..
-            } => (false, pages, pte_kind, !writable, gpu_cacheable),
+            } => (false, pages, pte_kind, !writable, gpu_cacheable, true),
             Backing::Video {
                 offset, pte_kind, ..
-            } => (true, offset, pte_kind, false, true),
+            } => (true, offset, pte_kind, false, true, false),
             _ => return None,
         };
         Some(ExternalMemory {
@@ -3480,6 +3512,7 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<ExternalM
             pte_kind,
             device_read_only: obj.device_read_only || read_only,
             gpu_cacheable,
+            cpu_cached,
         })
     }
 }
@@ -4580,6 +4613,47 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     _sysmem: bool,
 ) -> nv_rs_abi::NvStatus {
     nv_rs_core::rmapi::status::OK
+}
+
+/// Whether `gpu`'s engine keeps its "video memory" in system memory (the `GV11B` zero-FB
+/// carveout), so context and global buffers are mapped with a system aperture.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_local_memory_is_sysmem(gpu: u32) -> bool {
+    // SAFETY: the caller holds the node lock, excluding mutable access to LIVE_ENGINES.
+    unsafe {
+        nv_rs_core::rmapi::channel::Engine::local_memory_is_sysmem(
+            &*ptr::addr_of!(LIVE_ENGINES),
+            gpu,
+        )
+    }
+}
+
+/// `Engine::sysmem_cache_coherent` of `gpu`'s engine.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_sysmem_cache_coherent(gpu: u32) -> bool {
+    // SAFETY: the caller holds the node lock, excluding mutable access to LIVE_ENGINES.
+    unsafe {
+        nv_rs_core::rmapi::channel::Engine::sysmem_cache_coherent(
+            &*ptr::addr_of!(LIVE_ENGINES),
+            gpu,
+        )
+    }
+}
+
+/// [`gpu_local_memory_is_sysmem`] for the GPU of a channel.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_local_memory_is_sysmem(client: u32, handle: u32) -> bool {
+    // SAFETY: the caller holds the node lock, as required for both lookups.
+    unsafe { channel_gpu_id(client, handle).is_ok_and(|gpu| gpu_local_memory_is_sysmem(gpu)) }
 }
 
 /// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
@@ -9763,6 +9837,90 @@ mod recovery_tests {
 pub(crate) struct Gv100RuntimeFacts {
     pub(crate) thermal_limits: Option<nv_rs_core::rmapi::nvml_ctrl::Gv100HwmonLimits>,
     pub(crate) bar1_static_bytes: Option<u64>,
+}
+
+/// Zero-FB counterpart of [`activate_runtime`] for a platform GPU (`GV11B`): the engine's
+/// "VRAM" is `carveout`, there is no BAR1, no video heap for RM clients and no NVLink.
+///
+/// The GPU is already published when this runs, so ioctls and the platform interrupt service
+/// can reach `RMAPI_NODE_PTR` and `LIVE_ENGINES`: they are changed under the node lock, taken
+/// with the same order as `deactivate_runtime` (outer RM API lock released first).
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock`; `pci` is a live platform lease.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn activate_runtime_zero_fb(
+    pci: *mut core::ffi::c_void,
+    main_ctx_size: u64,
+    carveout: crate::rmapi_engine::ZeroFbCarveout,
+    golden: &nv_rs_core::gpu::gv11b_golden::Gv11bNetlistLists<'_>,
+) -> Result<(), i32> {
+    // SAFETY: the caller holds the RM API lock released here and retaken below; every return
+    // of `activate_runtime_zero_fb_locked` comes back here, so both locks are balanced.
+    unsafe {
+        nv_rs_rm_api_unlock();
+        nv_rs_rmapi_node_lock();
+        let result = activate_runtime_zero_fb_locked(pci, main_ctx_size, carveout, golden);
+        nv_rs_rmapi_node_unlock();
+        nv_rs_rm_api_lock();
+        result
+    }
+}
+
+/// The platform confirmed the zero-FB GPU `gpu_id` stopped and frees its carveout next:
+/// retained retirement work is dropped (see `LiveEnginePool::forget_stopped_zero_fb`).
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock` and not the node lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn forget_stopped_zero_fb(gpu_id: u32) {
+    // SAFETY: lock order as in `activate_runtime_zero_fb` (RM API lock released, node lock
+    // taken, then the reverse); the engine pool is only changed under the node lock.
+    unsafe {
+        nv_rs_rm_api_unlock();
+        nv_rs_rmapi_node_lock();
+        (*ptr::addr_of_mut!(LIVE_ENGINES)).forget_stopped_zero_fb(gpu_id);
+        nv_rs_rmapi_node_unlock();
+        nv_rs_rm_api_lock();
+        // As after `deactivate_runtime`: UVM backings waiting on the dropped lifetime go now.
+        crate::uvm_interface_ffi::reclaim_retired_engine_backings();
+    }
+}
+
+/// [`activate_runtime_zero_fb`] with the node lock held.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn activate_runtime_zero_fb_locked(
+    pci: *mut core::ffi::c_void,
+    main_ctx_size: u64,
+    carveout: crate::rmapi_engine::ZeroFbCarveout,
+    golden: &nv_rs_core::gpu::gv11b_golden::Gv11bNetlistLists<'_>,
+) -> Result<(), i32> {
+    // SAFETY: the node lock is held (caller), so the node and engine pool are not shared.
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return Err(-19);
+        }
+        let node = &mut *node_ptr;
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return Err(-19);
+        }
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        engines.activate_zero_fb(
+            gpu_id,
+            pci,
+            main_ctx_size,
+            carveout,
+            golden,
+            &node.classes.channels,
+        )?;
+        if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            facts.gv100_gr_static_info_loaded = engines.by_gpu(gpu_id).is_some();
+            facts.video = None;
+        }
+        Ok(())
+    }
 }
 
 /// # Safety

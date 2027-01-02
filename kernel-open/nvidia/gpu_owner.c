@@ -1933,6 +1933,8 @@ u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci)
     struct pci_dev *pdev;
     if (!device)
         return U32_MAX;
+    if (!dev_is_pci(device))
+        return nv_rs_pci_platform_gpu_id(pci);
     pdev = to_pci_dev(device);
     return nv_rs_pci_dev_id32(pdev);
 }

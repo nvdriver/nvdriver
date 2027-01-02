@@ -459,6 +459,7 @@ struct iommu_domain;
 struct device {
     const char *init_name;
     int lock_held;
+    int references;
     u64 dma_mask;
     u64 coherent_dma_mask;
     unsigned int max_seg_size;
@@ -515,6 +516,8 @@ void device_lock(struct device *dev);
 int device_trylock(struct device *dev);
 void device_unlock(struct device *dev);
 
+struct device *get_device(struct device *dev);
+void put_device(struct device *dev);
 struct pci_dev *pci_dev_get(struct pci_dev *p);
 void pci_dev_put(struct pci_dev *p);
 int pci_enable_device_mem(struct pci_dev *p);
@@ -801,6 +804,16 @@ int device_trylock(struct device *dev) {
 }
 void device_unlock(struct device *dev) { dev->lock_held--; }
 
+struct device *get_device(struct device *dev) {
+    if (dev) dev->references++;
+    return dev;
+}
+void put_device(struct device *dev) {
+    if (dev) {
+        assert(dev->references > 0);
+        dev->references--;
+    }
+}
 struct pci_dev *pci_dev_get(struct pci_dev *p) { p->refcount++; return p; }
 void pci_dev_put(struct pci_dev *p) { assert(p->refcount > 0); p->refcount--; }
 int pci_enable_device_mem(struct pci_dev *p) {

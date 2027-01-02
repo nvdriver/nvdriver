@@ -109,3 +109,27 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 ## Target stock ABI for the bridge conformance checks
 
 `make uvm-bridge` / `make modeset-bridge` run `tools/check_{uvm,modeset}_symbol_conformance.py`. Select the stock release with `TARGET_STOCK_ABI=580|620|<release>` (make) or `--target-stock-abi` / `NV_RS_TARGET_STOCK_ABI` (scripts); a release major or a full release such as `620.73.04` is accepted. Without a target the checks behave as before: the exact stock symbol/CRC gate is skipped when the installed `nvidia.ko` is not the reference release (`version.mk`, 580.178.04). With a target the gate is mandatory, a stock `nvidia.ko` of another release is refused (exit 1 with an error), and the UVM check expects 76 (580) or 79 (620) `nvUvmInterface*` imports unless `--expected-symbol-count` says otherwise. For UVM the target also selects what is built: a 620 target compiles the Rust core and the UVM bridge with the 620.73.04 layouts, and no target means the 580 layouts. Pass the same target to every `make` command that builds the core (`modules`, `uvm-bridge`, `modeset-bridge`, `modules_install`), or export `NV_RS_TARGET_STOCK_ABI` once: a command without it rebuilds the core for 580, and a 620 UVM bridge then refuses to load beside that core until both are rebuilt with one target. 580.178.04 remains the parity reference.
+
+## Linux 5.10 (Jetson L4T R35, arm64)
+
+`kernel-open/nvidia/nv_rs_compat.h` holds the fallbacks for interfaces newer than the 5.10.216-tegra kernel of
+JetPack 5. It is included by the adapters that need it and is empty outside Kbuild (`NV_RS_KBUILD_PROBED`), so the
+host fixtures compile unchanged. Each fallback is selected by a header probe in `compat_probes.mk`:
+
+| Interface (first kernel) | Probe define | Fallback on older kernels |
+|---|---|---|
+| `in_hardirq()` (5.11) | macro itself | `in_irq()` |
+| `TASK_SIZE_MAX` on arm64 (5.11) | macro itself | `TASK_SIZE_64` |
+| `pci_rebar_bytes_to_size`, `pci_rebar_get_possible_sizes` (5.12) | `NV_RS_HAVE_PCI_REBAR_SIZES` | no sizes reported, BAR1 never resized; `pci_find_host_bridge` (not exported) yields NULL |
+| `dma_resv_wait_timeout` (5.14) | `NV_RS_HAVE_DMA_RESV_WAIT_TIMEOUT` | `dma_resv_wait_timeout_rcu` |
+| `sg_alloc_table_from_pages_segment` (5.15) | `NV_RS_HAVE_SG_ALLOC_TABLE_FROM_PAGES_SEGMENT` | `__sg_alloc_table_from_pages` |
+| memcg accounting of UVM pages (5.14, `int_active_memcg` export) | `NV_RS_UVM_GFP_ACCOUNT`, `NV_RS_UVM_NO_ACTIVE_MEMCG` (version) | `0`, as stock `NV_UVM_GFP_FLAGS_ACCOUNT`; on 5.10 an accounted page is `PageKmemcg` and `vm_insert_page()` fails with `-EINVAL`. HMM blocks are not charged to the mm's cgroup either (`set_active_memcg()` needs the same export) |
+| `file_open_root(const struct path *, …)` (5.12) | `NV_RS_HAVE_FILE_OPEN_ROOT_PATH` | the dentry/mount form with the path's two fields |
+| `MMU_NOTIFY_EXCLUSIVE`, `mmu_notifier_range.owner` (5.14) | `NV_RS_HAVE_MMU_NOTIFY_EXCLUSIVE` | only `MMU_NOTIFY_MIGRATE`, matched on `migrate_pgmap_owner` (`hmm_adapter.c`) |
+| `struct pci_driver.dev_groups` (5.11) | `NV_RS_HAVE_PCI_DRIVER_DEV_GROUPS` | `.driver.dev_groups`, the `struct device_driver` field the PCI core copies it to |
+| `pcie_reset_flr` (5.15) | `NV_RS_HAVE_PCIE_RESET_FLR` | `pcie_has_flr()` for a probe, else `pcie_flr()` |
+| `pci_dev_trylock`, `pci_dev_unlock` (exported 5.15) | `NV_RS_HAVE_PCI_DEV_TRYLOCK` | their `drivers/pci/pci.c` bodies: `device_trylock` + `pci_cfg_access_trylock` |
+| `is_swiotlb_force_bounce` (5.16) | `NV_RS_HAVE_IS_SWIOTLB_FORCE_BOUNCE` | `false` (`swiotlb_force` is not exported; Jetson does not boot with `swiotlb=force`) |
+
+`nvidia_rs_drm.ko` needs the DRM helper hooks that take `struct drm_atomic_state` (5.13); `Kbuild` builds it only
+when `NV_RS_DRM_ATOMIC_STATE_HOOKS` probes `y`. On the Jetson kernels the display belongs to the Tegra driver.

@@ -100,6 +100,8 @@ mod gsp_route;
 mod gv100_objbus_load;
 #[allow(dead_code)]
 mod gv11b_platform;
+#[cfg(not(nv_rs_edu_guest))]
+mod gv11b_runtime;
 #[allow(dead_code)]
 mod hypervisor;
 #[allow(dead_code)]

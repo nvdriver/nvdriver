@@ -2223,6 +2223,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if !self.classes.memory.mapping_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        // See `Engine::sysmem_cache_coherent`: on a zero-FB GPU the L2 does not see CPU stores,
+        // so pages the CPU maps (pushbuffers, GPFIFOs, notifiers) are never GPU-cached.
+        if let Backing::System { pages, .. } = object.backing
+            && let Err(status) = crate::rmapi::gpu::sysmem_cpu_map(
+                &self.gpus,
+                &mut self.classes.memory,
+                object.gpu,
+                pages,
+            )
+        {
+            return status;
+        }
         match object.backing {
             Backing::System { pages, spilled, .. } => {
                 // The client sees a spilled object as video memory, where REFLECTED is accepted: it maps DIRECT.
@@ -2609,6 +2621,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Some(PageDir {
                         address: pdb,
                         entries: 0,
+                        // `sysmem` marks a client-supplied system-memory directory; this root is
+                        // the engine's own, also on a zero-FB GPU (see `release_native_space_root`).
                         sysmem: false,
                     }),
                 );
@@ -3672,6 +3686,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let st = match backing {
             Backing::System {
                 pages,
+                cache,
                 gpu_cacheable,
                 shared,
                 pte_kind,
@@ -3686,19 +3701,38 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     pte_kind,
                     plan.virt_kind,
                 ) {
-                    engine.map_space_sysmem_with_flags(
+                    // Without CPU/GPU-L2 coherence pages the CPU caches (NV_MEMORY_CACHED = 0)
+                    // or maps (`Table::sysmem_cpu_map`) bypass the GPU L2 whatever the map
+                    // flags ask; "device" memory no CPU maps stays cached, and is recorded
+                    // once a cached PTE may exist so a later CPU map of it is refused.
+                    let l2_tracked = !volatile && !engine.sysmem_cache_coherent(plan.gpu);
+                    let cached = l2_tracked
+                        && cache != 0
+                        && gpu_cacheable
+                        && self.classes.memory.sysmem_gpu_cache_allowed(pages);
+                    let page_count = plan.map_len.div_ceil(0x1000);
+                    let st = engine.map_space_sysmem_with_flags(
                         plan.gpu,
                         plan.space_pdb,
                         plan.va_aligned,
                         pages,
                         plan.mem_off_aligned / 0x1000,
-                        plan.map_len.div_ceil(0x1000),
+                        page_count,
                         pte_kind,
                         // shared pages and a GPU's RUSD buffer (written by GSP-RM) map read-only
                         read_only || shared || self.classes.rusd.is_buffer(plan.mem.gpu, pages),
-                        volatile,
+                        volatile || (l2_tracked && !cached),
                         plan.dma_sparse,
-                    )
+                    );
+                    // An empty map, or a failed one whose rollback was confirmed, left no cached
+                    // PTE behind.
+                    if cached
+                        && page_count != 0
+                        && (st == status::OK || engine.last_map_unconfirmed())
+                    {
+                        self.classes.memory.sysmem_gpu_cached_installed(pages);
+                    }
+                    st
                 } else {
                     status::INVALID_ARGUMENT
                 }
@@ -3727,7 +3761,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         plan.map_len.div_ceil(0x1000),
                         pte_kind,
                         read_only,
-                        volatile,
+                        volatile || !engine.sysmem_cache_coherent(plan.gpu),
                         plan.dma_sparse,
                     )
                 } else {
@@ -4938,6 +4972,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             };
             let _ = self.server.free(caller, root, alloc.new, &mut bound);
             return status::INSUFFICIENT_RESOURCES;
+        }
+        // The legacy allocation maps the new pages for the caller right away.
+        if let Err(status) = crate::rmapi::gpu::sysmem_cpu_map(
+            &self.gpus,
+            &mut self.classes.memory,
+            object.gpu,
+            pages,
+        ) {
+            let mut bound = Bound {
+                classes: &mut self.classes,
+                gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
+                os,
+                engine,
+                nested: &mut [],
+            };
+            let _ = self.server.free(caller, root, alloc.new, &mut bound);
+            return status;
         }
         if caller.is_kernel() {
             let address = match os.kernel_map_va(object.gpu, pages, 0, size) {

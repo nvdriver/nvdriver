@@ -2577,6 +2577,63 @@ impl FbGeometry {
         0x0010_f590, // [10] NV_PFB_FBPA_FBIO_BROADCAST (Maxwell, _nv045583rm)
     ];
 
+    /// Pascal / Volta (`_nv044942rm`; nvgpu `gp10b_determine_L2_size_bytes`): `TSTG_INFO_1`
+    /// [20:16] = slices/LTC, [15:0] = KiB/slice, unicast LTC0 first, then the broadcast copy.
+    /// Returns `(LTS count, L2 bytes)`.
+    /// Also returns the words the result rests on (see [`Self::decode`]).
+    fn tstg_l2(ltc_count: u32, words: &[u32; Self::REGISTERS.len()]) -> Option<(u32, u32, u16)> {
+        let tstg1_ok =
+            |v: u32| Self::is_valid_fb_pri(v) && (v & 0xffff) != 0 && ((v >> 16) & 0x1f) != 0;
+        let (tstg1, rests_on) = if tstg1_ok(words[7]) {
+            (words[7], 1 << 7 | 1 << 8)
+        } else if tstg1_ok(words[8]) {
+            (words[8], 1 << 8)
+        } else {
+            return None;
+        };
+        let lts = ltc_count.saturating_mul((tstg1 >> 16) & 0x1f);
+        Some((
+            lts,
+            lts.saturating_mul(tstg1 & 0xffff).saturating_mul(1024),
+            rests_on,
+        ))
+    }
+
+    /// Tegra194 `GV11B`: the L2 is read as on Pascal/Volta, and the LTC count is the priv
+    /// ring's (nvgpu `gm20b_priv_ring_enum_ltc`). There is no FBPA: DRAM is the SoC's 256-bit
+    /// LPDDR4x, which stock (R35 nvgpu + libcuda) reports as `cudaDevAttrGlobalMemoryBusWidth`
+    /// 256 [O]; `NV2080_CTRL_FB_INFO_RAM_TYPE_LPDDR4` (`0xd`, "T21x and later") [A].
+    fn gv11b_decode(words: &[u32; Self::REGISTERS.len()]) -> Option<(Self, u16)> {
+        let valid = Self::is_valid_fb_pri;
+        let ltc_count = if valid(words[5]) { words[5] & 0x1f } else { 0 };
+        if ltc_count == 0 {
+            return None;
+        }
+        let (lts_count, l2_cache_bytes, mut rests_on) = Self::tstg_l2(ltc_count, words)?;
+        rests_on |= 1 << 5;
+        let num_fbps = if valid(words[0]) { words[0] & 0x1f } else { 0 };
+        let fbp_mask = match num_fbps {
+            1..=16 if valid(words[2]) => {
+                rests_on |= 1 << 0 | 1 << 2;
+                (!words[2]) & ((1u32 << num_fbps) - 1)
+            }
+            _ => 1,
+        };
+        let geometry = Self {
+            bus_width: 256,
+            ram_type: 0x0d,
+            fbp_count: fbp_mask.count_ones().max(1),
+            fbp_mask: if fbp_mask == 0 { 1 } else { fbp_mask },
+            // No FBPA and no FBIO partitions: DRAM belongs to the SoC memory controller.
+            partition_mask: 0,
+            l2_cache_bytes,
+            ltc_count,
+            lts_count,
+            active_subp_mask: 0,
+        };
+        Some((geometry, rests_on))
+    }
+
     /// Fallback GV100 (Tesla V100 HBM2) geometry used when hardware registers have not been read.
     pub const fn gv100_default() -> Self {
         Self {
@@ -2669,6 +2726,10 @@ impl FbGeometry {
     /// [`Self::from_registers`], and the words the result rests on (bit i for word i). The unicast L2 word
     /// (7) also counts as the broadcast word (8) that it goes before.
     pub fn decode(boot0: u32, words: &[u32; Self::REGISTERS.len()]) -> Option<(Self, u16)> {
+        let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
+        if arch == 0x150 && ((boot0 >> 20) & 0xf) == 0xb {
+            return Self::gv11b_decode(words);
+        }
         let arch = Self::pre_gsp_fb_arch(boot0)?;
         if !Self::is_valid_fb_pri(words[0]) || !Self::is_valid_fb_pri(words[2]) {
             return None;
@@ -2747,22 +2808,9 @@ impl FbGeometry {
             let lts = ltc_count.saturating_mul(slices_per_ltc);
             (lts, lts.saturating_mul(128 * 1024))
         } else {
-            // Pascal / Volta (`_nv044942rm`): `TSTG_INFO_1` [20:16] = slices/LTC, [15:0] = KiB/slice.
-            let tstg1_ok =
-                |v: u32| Self::is_valid_fb_pri(v) && (v & 0xffff) != 0 && ((v >> 16) & 0x1f) != 0;
-            let tstg1 = if tstg1_ok(words[7]) {
-                rests_on |= 1 << 7 | 1 << 8;
-                words[7]
-            } else if tstg1_ok(words[8]) {
-                rests_on |= 1 << 8;
-                words[8]
-            } else {
-                return None;
-            };
-            let slices_per_ltc = (tstg1 >> 16) & 0x1f;
-            let slice_size_kb = tstg1 & 0xffff;
-            let lts = ltc_count.saturating_mul(slices_per_ltc);
-            (lts, lts.saturating_mul(slice_size_kb).saturating_mul(1024))
+            let (lts, bytes, tstg_rests_on) = Self::tstg_l2(ltc_count, words)?;
+            rests_on |= tstg_rests_on;
+            (lts, bytes)
         };
         if lts_count == 0 || l2_cache_bytes == 0 {
             return None;
@@ -3626,16 +3674,18 @@ impl GpuFacts {
     }
 
     /// GV11B (Xavier) has no VBIOS P-state table: BPMP owns GPCCLK and EMC.
-    /// Base and boost are the BPMP OPP ceilings of the default and maximum
-    /// nvpmodel power envelopes. EMC is SoC DRAM, not a GPU MCLK, so it is
-    /// left unknown (0) rather than borrowed from another board.
+    /// Base is the BPMP OPP ceiling of the default nvpmodel power envelope; boost is the
+    /// top GPCCLK OPP, the MAXN ceiling. Stock (R35 nvgpu + libcuda) reports that top OPP as
+    /// both `cudaDevAttrClockRate` and `cudaDevAttrMemoryClockRate` (1377000 kHz) [O], so
+    /// the memory clock follows it.
+    /// stock divergence SD-1949f
     fn gv11b_clock_defaults() -> (u32, u32, u32) {
-        use crate::gpu::gv11b_dvfs::max_gpcclk_for_power_mw;
+        use crate::gpu::gv11b_dvfs::{max_gpcclk_for_power_mw, GV11B_GPCCLK_OPP_KHZ};
         use crate::rmapi::nvml_ctrl::GV11B_PWR_LIMITS;
 
         let base_khz = max_gpcclk_for_power_mw(GV11B_PWR_LIMITS.default_mw);
-        let boost_khz = max_gpcclk_for_power_mw(GV11B_PWR_LIMITS.max_mw);
-        (base_khz, boost_khz, 0)
+        let maxn_khz = GV11B_GPCCLK_OPP_KHZ[GV11B_GPCCLK_OPP_KHZ.len() - 1];
+        (base_khz, maxn_khz, maxn_khz)
     }
 
     pub fn new(boot0: u32, device_id: u32, subsystem_id: u32, revision: u8) -> Self {
@@ -4958,6 +5008,18 @@ impl GpuFacts {
             0x0
         }
     }
+    /// No local framebuffer: the GPU works out of system memory (`PDB_PROP_GPU_ZERO_FB`,
+    /// set by stock RM for Tegra SoC iGPUs).
+    pub fn is_zero_fb(&self) -> bool {
+        self.is_gv11b()
+    }
+    /// The zero-FB topology for the GPU id info (`IdFlags::set_zero_fb`): what GSP-RM published
+    /// ([`Self::zero_fb_display`]), else `Some(false)` for a GPU without a framebuffer of its own
+    /// ([`Self::is_zero_fb`]: SOC, SOC_TYPE IGPU; the Tegra display is not the GPU's), else `None`.
+    pub fn zero_fb_topology(&self) -> Option<bool> {
+        self.zero_fb_display
+            .or_else(|| self.is_zero_fb().then_some(false))
+    }
     /// Tegra194 Xavier integrated Volta GPU (`GV11B`, `0x150:0xb` / `0x15b`).
     pub fn is_gv11b(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -6034,19 +6096,29 @@ fn pcie_gen_info_from_caps(caps: cpu_rm_info::LinkCaps) -> Option<u32> {
     Some((gpu_code << 20) | (cur_code << 16) | (gen_code << 12))
 }
 
+/// `soc_igpu`: a Tegra SoC iGPU, which stock RM runs with `PDB_PROP_GPU_ZERO_FB` set and on
+/// the AXI bus interface; both facts hold for every such GPU this driver supports (GV11B).
 fn bus_info_lookup(
     gpu_id: u32,
     family: Option<ArchFamily>,
     link_caps: Option<cpu_rm_info::LinkCaps>,
     irq: Option<u32>,
+    soc_igpu: bool,
     idx: u32,
 ) -> Option<u32> {
+    // A Tegra SoC GPU sits on AXI (`gpuGetBusIntfType` of T234D/T264D returns
+    // `NV2080_CTRL_BUS_INFO_TYPE_AXI`, open RM 580.95.05 `g_gpu_nvoc.c`) [A], in PCI domain 0
+    // as stock reports it [O]; the platform id's domain is only our own tag.
+    // stock divergence SD-1949g
+    if soc_igpu && idx == 0x0 {
+        return Some(8);
+    }
     // Stock _nv029319rm (0x144ec0) copies its stored IntLine, including zero. Without an
     // active engine there is no live number to give (stock divergence SD-283).
     if idx == cpu_rm_info::BUS_INFO_INDEX_INTLINE {
         return irq;
     }
-    let domain = gpu_id >> 16;
+    let domain = if soc_igpu { 0 } else { gpu_id >> 16 };
     let bus = (gpu_id >> 8) & 0xff;
     let slot = gpu_id & 0xff;
     if let Some(caps) = link_caps {
@@ -6055,8 +6127,17 @@ fn bus_info_lookup(
         }
     }
     Some(match idx {
-        0x0 => 3,           // PCIe
-        0x2 => 0,           // CAPS
+        0x0 => 3, // PCIe
+        // CAPS: `_nv029319rm` returns 2 (`CAPS_CHIP_INTEGRATED`) when GPU+0x92b
+        // (`PDB_PROP_GPU_ZERO_FB`) is set, else 0 [D]. libcuda derives
+        // `cudaDevAttrIntegrated` from `data == 2` (aarch64 file offset 0x41ccf4) [D].
+        0x2 => {
+            if soc_igpu {
+                2
+            } else {
+                0
+            }
+        }
         0x3 => 0x0445_4103, // PCIE_GPU_LINK_CAPS
         0x6 => 0x057a_3903, // PCIE_DOWNSTREAM_LINK_CAPS
         0x7 => 0x1103_0100, // PCIE_GPU_LINK_CTRL_STATUS
@@ -6079,7 +6160,7 @@ fn bus_info_lookup(
 
 /// 0x20801823 `NV2080_CTRL_CMD_BUS_GET_INFO_V2` (`_nv057427rm` -> `_nv029319rm` [D], 420 bytes).
 pub fn bus_info_v2(gpu_id: u32, params: &mut [u8]) -> NvStatus {
-    bus_info_v2_for_family(gpu_id, None, None, None, params)
+    bus_info_v2_for_family(gpu_id, None, None, None, false, params)
 }
 
 fn bus_info_v2_for_family(
@@ -6087,6 +6168,7 @@ fn bus_info_v2_for_family(
     family: Option<ArchFamily>,
     link_caps: Option<cpu_rm_info::LinkCaps>,
     irq: Option<u32>,
+    soc_igpu: bool,
     params: &mut [u8],
 ) -> NvStatus {
     let count = crate::le::get::u32(params, 0).unwrap_or(0) as usize;
@@ -6098,6 +6180,7 @@ fn bus_info_v2_for_family(
         family,
         link_caps,
         irq,
+        soc_igpu,
         &mut params[4..4 + 8 * count],
         false,
     )
@@ -6108,12 +6191,13 @@ fn bus_info_list(
     family: Option<ArchFamily>,
     link_caps: Option<cpu_rm_info::LinkCaps>,
     irq: Option<u32>,
+    soc_igpu: bool,
     entries: &mut [u8],
     legacy: bool,
 ) -> NvStatus {
     for entry in entries.as_chunks_mut::<8>().0 {
         let idx = get(entry, 0);
-        let Some(val) = bus_info_lookup(gpu_id, family, link_caps, irq, idx) else {
+        let Some(val) = bus_info_lookup(gpu_id, family, link_caps, irq, soc_igpu, idx) else {
             // Stock divergence SD-283: stock knows 0..=0x33 (0x144aa0–0x144ee0). Where we
             // have no data, V1 says "not supported" and NVML shows N/A.
             return if legacy && idx <= 0x33 {
@@ -6157,7 +6241,7 @@ pub fn nvdec_caps_v1_table<'a>(
 /// `count * 8` nested list of `(index, data)` pairs).
 #[inline(never)]
 pub fn bus_info_v1(gpu_id: u32, params: &[u8], nested: &mut [u8]) -> NvStatus {
-    bus_info_v1_for_family(gpu_id, None, None, None, params, nested)
+    bus_info_v1_for_family(gpu_id, None, None, None, false, params, nested)
 }
 
 #[inline(never)]
@@ -6166,6 +6250,7 @@ fn bus_info_v1_for_family(
     family: Option<ArchFamily>,
     link_caps: Option<cpu_rm_info::LinkCaps>,
     irq: Option<u32>,
+    soc_igpu: bool,
     params: &[u8],
     nested: &mut [u8],
 ) -> NvStatus {
@@ -6179,6 +6264,7 @@ fn bus_info_v1_for_family(
         family,
         link_caps,
         irq,
+        soc_igpu,
         &mut nested[..8 * count],
         true,
     )
@@ -6374,7 +6460,7 @@ fn dispatch_fb_info<A: RmAlloc>(
         Ok((used, heap_stats)) => {
             let bar1_stats = os.bar1_aperture_stats(gpu_id);
             if method_id == CMD_FB_INFO_V1 {
-                fb_info_v1_with_stats(
+                let st = fb_info_v1_with_stats(
                     bars,
                     fb_topology_for_gpu(gpu, gpu.fb_geo),
                     Some(gpu.props.cache_only_mode),
@@ -6385,7 +6471,13 @@ fn dispatch_fb_info<A: RmAlloc>(
                     bar1_stats,
                     params,
                     nested,
-                )
+                );
+                // Same zero-FB values as the v2 reply; the v1 count was validated above.
+                if st == status::OK && gpu.is_zero_fb() {
+                    let count = get(params, 0) as usize;
+                    fb_info_zero_fb_pairs(nested, 0, count);
+                }
+                st
             } else {
                 fb_info_v2_for_gpu_with_explicit_heap_and_stats(
                     gpu,
@@ -6523,7 +6615,7 @@ fn fb_info_v2_for_gpu_with_explicit_heap_and_stats(
     params: &mut [u8],
 ) -> NvStatus {
     let topology = fb_topology_for_gpu(gpu, fb_geo);
-    fb_info_v2_with_arch_heap_opt(
+    let st = fb_info_v2_with_arch_heap_opt(
         bars,
         usable_vram_bytes,
         explicit_heap_bytes,
@@ -6533,7 +6625,38 @@ fn fb_info_v2_for_gpu_with_explicit_heap_and_stats(
         topology,
         Some(gpu.props.cache_only_mode),
         params,
-    )
+    );
+    if st == status::OK && gpu.is_zero_fb() {
+        fb_info_v2_zero_fb(params);
+    }
+    st
+}
+
+/// Zero-FB values of `NV2080_CTRL_CMD_FB_GET_INFO_V2` (`kmemsysGetFbInfos`, open RM
+/// 580.95.05 `kern_mem_sys_ctrl.c`, `PDB_PROP_GPU_ZERO_FB`): no local RAM, no heap,
+/// `IS_ZERO_FB` 1 and `FB_IS_BROKEN` 0. Entries are `{index, data}` pairs after the count.
+pub(crate) fn fb_info_v2_zero_fb(params: &mut [u8]) {
+    let count = crate::le::u32(params, 0) as usize;
+    fb_info_zero_fb_pairs(params, 4, count);
+}
+
+/// The zero-FB overrides on `count` `{index, data}` pairs starting at byte `base` of `list`:
+/// the v2 reply holds them after its count word, the v1 nested list from byte 0.
+fn fb_info_zero_fb_pairs(list: &mut [u8], base: usize, count: usize) {
+    for i in 0..count.min(FB_INFO_MAX_LIST_SIZE) {
+        let at = base + i * 8;
+        let Some(index) = crate::le::get::u32(list, at) else {
+            break;
+        };
+        let data = match index {
+            // RAM_SIZE, TOTAL_RAM_SIZE, HEAP_SIZE, MAPPABLE_HEAP_SIZE, HEAP_BASE_KB,
+            // LARGEST_FREE_REGION_SIZE_KB/BASE_KB, HEAP_FREE, FB_IS_BROKEN, USABLE_RAM_SIZE
+            0x7 | 0x8 | 0x9 | 0xa | 0x11 | 0x12 | 0x13 | 0x16 | 0x18 | 0x20 => 0,
+            0x36 => 1,
+            _ => continue,
+        };
+        crate::le::set::u32(list, at + 4, data);
+    }
 }
 
 struct FbInfoKib {
@@ -7708,6 +7831,8 @@ pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
 /// - Pascal GP100: PCIe (no NVLink) as recorded on the Tesla P100 PCIe (#286); with active
 ///   NVLink GRCE0/1 = `0x01e3` (shared) or `0x01e1`, CE2 = `0x03e4` (`SYSMEM_READ`),
 ///   CE3 = `0x03e8` (`SYSMEM_WRITE`), NVLink CEs 4..5 = `0x03f0`, `present` from `mapping` (#177).
+/// - GV11B (`0x150`): GRCE0/1 = `0x01e3` (shared) or `0x01e1`, async CE2 = `0x03e4` and
+///   CE3 = `0x03e8`, or `0x03ec` (`SYSMEM_READ | SYSMEM_WRITE`) for the only async LCE.
 /// - Volta (`0x140`, GV100) and default: delegates verbatim to [`ce_all_caps`].
 pub fn ce_all_caps_for_arch(
     arch: [u32; 3],
@@ -7825,6 +7950,13 @@ pub fn ce_all_caps_for_arch(
             if present == 0 {
                 present = 0x0f;
             }
+            // A single async LCE carries both system-memory directions, the rule the RM's PCE
+            // assignment applies when one PCIe LCE is configured (`kernel_ce_gb100.c`:
+            // `numLces == 1` -> `SYSMEM_READ | SYSMEM_WRITE`). Xavier's GV11B maps its PCEs to
+            // LCE2 only, and libcuda needs a `SYSMEM_WRITE` CE for device-to-host copies. The
+            // rule is by count, so a sole LCE3 gets both directions as well.
+            // stock divergence SD-1949e
+            let single_async = matches!(present & 0x0c, 0x04 | 0x08);
             for lce in 0..4usize {
                 if (present >> lce) & 1 == 0 {
                     continue;
@@ -7837,6 +7969,7 @@ pub fn ce_all_caps_for_arch(
                             0x01e1
                         }
                     }
+                    2 | 3 if single_async => 0x03ec,
                     2 => 0x03e4,
                     _ => 0x03e8,
                 };
@@ -10041,6 +10174,22 @@ pub trait EvictionEngine: Engine {
 }
 
 /// State of the GPU-bound objects, beside the resource server's handle database.
+/// The CPU maps `backing` (a map call or a mapping made at allocation): on a zero-FB GPU, whose
+/// L2 does not see CPU stores (`Engine::sysmem_cache_coherent`), its system pages are then never
+/// GPU-cached, through any handle ([`memory::Table::sysmem_cpu_map`]).
+pub(crate) fn sysmem_cpu_map<A: RmAlloc>(
+    gpus: &GpuTable,
+    memory: &mut memory::Table<A>,
+    gpu: u32,
+    pages: memory::OsToken,
+) -> Result<(), NvStatus> {
+    if gpus.facts(gpu).is_some_and(GpuFacts::is_zero_fb) {
+        memory.sysmem_cpu_map(pages)
+    } else {
+        Ok(())
+    }
+}
+
 pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     // Owns the unpublished GTT allocation and an export pin on the source.
     pending_evictions: Slab<(memory::Object, Backing), 0, A>,
@@ -12230,7 +12379,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             return;
         };
-        if self.channels.root_in_use(gpu, root, false) {
+        // The engine's root is in its local memory, which is system memory on a zero-FB GPU:
+        // its channels record it in that aperture.
+        if self
+            .channels
+            .root_in_use(gpu, root, engine.local_memory_is_sysmem(gpu))
+        {
             self.defer_native_root_release(gpu, space_id);
             return;
         }
@@ -16883,6 +17037,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 return err;
             }
         }
+        if request.kernel_mapping
+            && self.gpus.facts(device.gpu_id).is_some_and(GpuFacts::is_zero_fb)
+            && !self.classes.memory.sysmem_l2_reserve()
+        {
+            self.os.free_pages(
+                device.gpu_id,
+                pages,
+                count,
+                request.contiguous,
+                request.cache,
+            );
+            return status::INSUFFICIENT_RESOURCES;
+        }
         if request.kernel_mapping {
             if let Err(status) = self.os.kernel_map(device.gpu_id, pages, request.size) {
                 self.os.free_pages(
@@ -16921,6 +17088,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 duped: false,
             },
         );
+        // The notifier's kernel mapping exists from now on. New pages hold no GPU L2 state and
+        // the room was reserved above, so recording that cannot fail.
+        if result == status::OK && request.kernel_mapping {
+            let _ = sysmem_cpu_map(self.gpus, &mut self.classes.memory, gpu, pages);
+        }
         // No table entry owns the pages after a failed insert.
         if result != status::OK {
             if request.kernel_mapping {
@@ -20251,13 +20423,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // The cached IRQ can outlive the MSI vector after PCI error recovery.
                 let irq = self.engine.irq_line(entry.gpu_id);
                 if method.id == CMD_BUS_INFO_V2 {
-                    bus_info_v2_for_family(entry.gpu_id, family, gpu.pcie_link_caps, irq, params)
+                    bus_info_v2_for_family(
+                        entry.gpu_id,
+                        family,
+                        gpu.pcie_link_caps,
+                        irq,
+                        gpu.is_zero_fb(),
+                        params,
+                    )
                 } else {
                     bus_info_v1_for_family(
                         entry.gpu_id,
                         family,
                         gpu.pcie_link_caps,
                         irq,
+                        gpu.is_zero_fb(),
                         params,
                         self.nested,
                     )

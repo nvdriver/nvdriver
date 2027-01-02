@@ -5295,7 +5295,7 @@ fn ga10x_dma_map_requires_local_video_and_uses_target_gpu_for_system_pages() {
     let (_, lookup_user) = lookup.split_once("Backing::UserPages {").unwrap();
     let lookup_user = lookup_user.split_once("Backing::Video").unwrap().0;
     assert!(lookup_user.contains("gpu_cacheable"));
-    assert!(lookup_user.contains("(false, pages, pte_kind, !writable, gpu_cacheable)"));
+    assert!(lookup_user.contains("(false, pages, pte_kind, !writable, gpu_cacheable, true)"));
 }
 
 #[test]

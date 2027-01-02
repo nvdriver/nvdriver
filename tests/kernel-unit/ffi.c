@@ -393,6 +393,8 @@ u32 nv_rs_test_uvm_frees_of(const void *cpu)
     return found;
 }
 bool nv_rs_uvm_pt_location_vid(void) { return true; }
+/* `uvm_cpu_num_va_bits()` of an x86-64 kernel with four-level paging (`uvm_node.c`). */
+uint8_t nv_rs_uvm_cpu_va_bits(void) { return 48; }
 int nv_rs_uvm_alloc_pt_block_for_dev(void *dev, u32 bytes, uint64_t *dma, void **cpu, bool *coherent)
 {
     void *ptr = NULL;

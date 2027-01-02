@@ -483,10 +483,16 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
                pdev->dev.mock_dev_refs == dev_refs_base + 5);
         assert(pdev->dev.mock_dma_allocs - pdev->dev.mock_dma_frees == 5);
 
-        /* Subsequent probe+remove with reset_control_assert == 0 reclaims all 5 retained buffers. */
+        /* Subsequent probe+remove with reset_control_assert == 0 reclaims all 5 retained buffers;
+         * the probe reset path forgets retained runtime work while they are still live. */
         rst->assert_rc = 0;
         tegra_gv11b_bringup = 1U;
-        assert(nv_rs_platform_probe(pdev) == 0);
+        {
+            int forgets = nv_rs_mock_runtime_forgets;
+
+            assert(nv_rs_platform_probe(pdev) == 0);
+            assert(nv_rs_mock_runtime_forgets == forgets + 1 && nv_rs_mock_forget_retained_live == 5);
+        }
         nv_rs_platform_remove(pdev);
         assert(rst->deasserted == 0);
         assert(!pdev->dev.mock_dma[0].live && !pdev->dev.mock_dma[1].live &&
@@ -674,7 +680,13 @@ static void test_cold_bringup(struct platform_device *pdev, struct clk *c_gpu,
         /* Post-detach GENPD_NOTIFY_OFF delivered via domain chain with pdev->dev detached
          * reclaims all 5 buffers, unlinks domain notifier, and tears down pd_dev before unregister. */
         dummy_genpd.mock_poweroff_fail = false;
-        nv_rs_mock_fire_genpd_off(&dummy_genpd);
+        {
+            int forgets = nv_rs_mock_runtime_forgets;
+
+            /* The deferred OFF reclaim forgets retained runtime work before freeing the buffers. */
+            nv_rs_mock_fire_genpd_off(&dummy_genpd);
+            assert(nv_rs_mock_runtime_forgets > forgets && nv_rs_mock_forget_retained_live == 5);
+        }
         assert(dummy_genpd.power_notifiers == NULL && dummy_genpd.attached_devs == 0U &&
                nv_rs_mock_pd_devs_live == 0);
         assert(nv_rs_mock_recs_live == 0 && nv_rs_mock_module_refs == 0 &&
@@ -1192,6 +1204,10 @@ static void test_platform_hwmon_live_poll(void)
     memset(&sample, 0, sizeof(sample));
     assert(nv_rs_mock_hwmon_poll_fn(nv_rs_mock_hwmon_poll_cookie, &sample) == 0);
     assert(sample.gpc_mhz == 675U);
+    /* nvgpu tegra_gp10b_clocks: the probe requests gpu 1 GHz, pwr 204 MHz, fuse max. */
+    assert(c_gpu.requested_hz == 1000000000UL);
+    assert(c_pwr.requested_hz == 204000000UL);
+    assert(c_fuse.requested_hz == UINT_MAX);
     assert(sample.power_cap_uw == 15000000ULL);
     assert(sample.temp_max_mc == 95000);
     assert(sample.temp_crit_mc == 105000);
@@ -1256,7 +1272,30 @@ static void test_platform_hwmon_live_poll(void)
     assert(nv_rs_mock_plat_registered == 0);
 }
 
+static void test_runtime_fault_poll(void)
+{
+    struct nv_rs_platform_gpu g = {0};
+    struct platform_device pdev = {0};
+    unsigned int calls = nv_rs_mock_runtime_services;
+
+    platform_set_drvdata(&pdev, &g);
+    assert(nv_rs_platform_prepare(&pdev) == 0);
+    nv_rs_platform_start_fault_poll(&g);
+    assert(nv_rs_platform_prepare(&pdev) == -EBUSY);
+    assert(g.rt_active);
+    assert(g.rt_fault_poll.work.pending && g.rt_fault_poll.work.delay == 5UL);
+    g.rt_fault_poll.work.delay = 0;
+    nv_rs_mock_run_pending_works();
+    assert(nv_rs_mock_runtime_services == calls + 1);
+    assert(g.rt_fault_poll.work.pending && g.rt_fault_poll.work.delay == 5UL);
+    WRITE_ONCE(g.rt_active, false);
+    assert(cancel_delayed_work_sync(&g.rt_fault_poll));
+    assert(!g.rt_fault_poll.work.pending);
+}
+
 int main(void) {
+    test_runtime_fault_poll();
+    assert(tegra_gv11b_runtime_mb == 32U);
     static u32 bar0[0x2000 / 4];
     struct platform_device pdev;
     struct clk c_gpu = { .rate_hz = 675000000UL }, c_pwr = {0}, c_fuse = {0};

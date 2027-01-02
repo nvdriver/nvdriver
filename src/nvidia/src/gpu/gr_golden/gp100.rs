@@ -335,6 +335,7 @@ pub fn create_golden_diag<I: Io>(
     create_golden_diag_with(
         &mut Patient(io),
         inst_block_phys,
+        Aperture::Video,
         ctxsw_reset_gm107,
         |io| io.write32(SCC_CTXSW_INIT, 1),
         |io| replay_init_lists(io, regions, pascal, cb),

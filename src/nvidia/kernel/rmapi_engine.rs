@@ -1989,6 +1989,11 @@ const NOTE_GOLDEN: u32 = 0x474f_0001;
 const NOTE_GOLDEN_STEP: u32 = 0x474f_0002;
 const NOTE_GOLDEN_MB0: u32 = 0x474f_0003;
 const NOTE_GOLDEN_STAT: u32 = 0x474f_0004;
+/// Last register golden creation read back as a PRI error, and the value read.
+const NOTE_GOLDEN_PRI_REG: u32 = 0x474f_0005;
+const NOTE_GOLDEN_PRI_VAL: u32 = 0x474f_0006;
+/// The `GV11B` L2 flush after the golden save failed.
+const NOTE_GOLDEN_L2_FLUSH: u32 = 0x474f_000e;
 const NOTE_IRQ_SERVICED: u32 = 0x4952_0001;
 const NOTE_IRQ_STORM: u32 = 0x4952_0002;
 const NOTE_PGRAPH_EXCEPTION: u32 = 0x4952_0003;
@@ -2062,6 +2067,11 @@ const GOLDEN_PAGEPOOL_SIZE: u64 = global_buffer_size(gr_global_buffers::pagepool
     false,
 )) as u64;
 const GOLDEN_CTX_VA: u64 = 0x1_0040_0000;
+/// `GV11B` per-VEID FECS header and patch buffer of the golden scratch context, below
+/// `GOLDEN_BUNDLE_CB_VA` in the same PDE0.
+const GOLDEN_VEID_HEADER_VA: u64 = 0x1_0000_1000;
+const GOLDEN_PATCH_VA: u64 = 0x1_0000_2000;
+const GOLDEN_PATCH_BYTES: u64 = 0x2000;
 const GOLDEN_ATTRIB_CB_VA: u64 = 0x1_0100_0000;
 const _: () = assert!(
     GOLDEN_ATTRIB_CB_VA - GOLDEN_CTX_VA
@@ -2117,8 +2127,140 @@ const fn global_buffer_size(size: Option<gr_global_buffers::Size>) -> u32 {
 }
 
 const PRAMIN_WIN_REG: u64 = 0x1700;
+
+/// System-memory carveout that stands in for VRAM on a zero-FB GPU (Tegra194 `GV11B`), the way
+/// stock RM serves Thor (`memmgrInitZeroFbRegionsHal_GB10B`): every "VRAM" address of the engine
+/// is an IOVA inside `[iova, iova + bytes)`, the CPU reaches it through the coherent kernel
+/// mapping `kva` instead of the BAR0 PRAMIN window, and the GPU through the SYS_MEM_COHERENT
+/// aperture (`platform_gv11b_tegra.c` sets `honors_aperture`, so VID_MEM is not an option).
+// stock divergence SD-1949
+#[derive(Clone, Copy)]
+pub struct ZeroFbCarveout {
+    pub kva: *mut u8,
+    pub iova: u64,
+    pub bytes: u64,
+}
+
+/// The BAR2 VM `LiveEngine::gv11b_bar2_bind` gives a zero-FB GPU: the `NV_PBUS_BAR2_BLOCK`
+/// value the platform probe had bound, restored on deactivate.
+#[derive(Clone, Copy)]
+struct Gv11bBar2 {
+    prev_block: u32,
+}
+
+impl ZeroFbCarveout {
+    /// Kernel pointer to `len` bytes at IOVA `phys`, or `None` outside the carveout.
+    fn at(&self, phys: u64, len: u64) -> Option<*mut u8> {
+        let off = phys.checked_sub(self.iova)?;
+        if off.checked_add(len)? > self.bytes {
+            return None;
+        }
+        // SAFETY: the checked range lies within the live coherent allocation.
+        Some(unsafe { self.kva.add(off as usize) })
+    }
+    /// Kernel pointer to the aligned word at IOVA `phys`, or `None` outside the carveout or
+    /// for an address that is not 4-byte aligned (a volatile word access requires it).
+    fn word_at(&self, phys: u64) -> Option<*mut u32> {
+        let p = self.at(phys, 4)?;
+        if p as usize & 3 != 0 {
+            return None;
+        }
+        Some(p.cast::<u32>())
+    }
+    fn read32(&self, phys: u64) -> Option<u32> {
+        let p = self.word_at(phys)?;
+        // SAFETY: `word_at` returned an aligned pointer to 4 bytes inside the live carveout.
+        Some(unsafe { core::ptr::read_volatile(p) })
+    }
+    fn write32(&self, phys: u64, value: u32) -> Option<()> {
+        let p = self.word_at(phys)?;
+        // SAFETY: `word_at` returned an aligned pointer to 4 bytes inside the live carveout.
+        unsafe { core::ptr::write_volatile(p, value) };
+        Some(())
+    }
+    fn zero(&self, phys: u64, bytes: u64) -> Option<()> {
+        self.at(phys, bytes)?;
+        let mut off = 0u64;
+        while off < bytes {
+            self.write32(phys + off, 0)?;
+            off += 4;
+        }
+        Some(())
+    }
+}
+
+/// Netlist input of golden-context creation, by chip family: the GV100 sequence (`gr_golden`,
+/// from RM 580) or the `GV11B` one (`gv11b_golden`, from nvgpu).
+#[derive(Clone, Copy)]
+pub enum GoldenInput<'a> {
+    Gv100(&'a nv_rs_core::gpu::gr_golden::GoldenRegions<'a>),
+    Gv11b(&'a nv_rs_core::gpu::gv11b_golden::Gv11bNetlistLists<'a>),
+}
+
+impl LiveEngine {
+    /// Aperture of the memory the engine allocates for itself (page tables, instance blocks,
+    /// runlists, context buffers): VID_MEM, or SYS_MEM_COHERENT on a zero-FB GPU.
+    #[inline]
+    fn local_aperture(&self) -> Aperture {
+        if self.zero_fb.is_some() {
+            Aperture::SystemCoherent
+        } else {
+            Aperture::Video
+        }
+    }
+
+    /// Low bits of a V2 directory pointer to an engine-owned table. VID_MEM is aperture 1 (`2`);
+    /// sysmem follows `gp10b` `update_gmmu_pde3_locked`: SYS_MEM_COH (`4`) | VOL (`8`).
+    #[inline]
+    fn local_pde_bits(&self) -> u64 {
+        if self.zero_fb.is_some() { 0xc } else { 2 }
+    }
+
+    /// V2 directory pointer to the engine-owned table at `child`.
+    #[inline]
+    fn local_pde(&self, child: u64) -> u64 {
+        ((child >> 12) << 8) | self.local_pde_bits()
+    }
+
+    /// Whether `entry` is a V2 directory pointer (aperture bits 2:0) into engine-owned memory.
+    #[inline]
+    fn is_local_pde(&self, entry: u64) -> bool {
+        entry & 0x7 == self.local_pde_bits() & 0x7
+    }
+
+    /// Valid V2 PTE for an engine-owned, GPU-cacheable 4 KiB page (VID_MEM `1`, or
+    /// SYS_MEM_COH `5` as `gp10b` `update_pte` writes it for a cacheable sysmem mapping).
+    #[inline]
+    fn local_pte(&self, phys: u64) -> u64 {
+        ((phys >> 12) << 8) | if self.zero_fb.is_some() { 5 } else { 1 }
+    }
+
+    /// RAMIN `PAGE_DIR_BASE` low word for a root directory at `pde3` (target bits 1:0,
+    /// VER2 + 64 KiB big pages `0xc00`).
+    #[inline]
+    fn local_pdb_lo(&self, pde3: u64) -> u32 {
+        ((pde3 as u32) & !0xfff) | 0xc00 | if self.zero_fb.is_some() { 2 } else { 0 }
+    }
+
+    /// `fb_mmu_invalidate_pdb` for a root directory at `pdb`: address 31:4, aperture bit 1
+    /// (VID_MEM 0, SYS_MEM 1).
+    #[inline]
+    fn local_invalidate_pdb(&self, pdb: u64) -> u32 {
+        invalidate_pdb_word(pdb, self.zero_fb.is_some())
+    }
+
+    /// `fifo_runlist_base` for a runlist buffer at `buf`: pointer 27:0, target 29:28
+    /// (VID_MEM 0, SYS_MEM_COH 2).
+    #[inline]
+    fn local_runlist_base(&self, buf: u64) -> u32 {
+        ((buf >> 12) as u32) | if self.zero_fb.is_some() { 2 << 28 } else { 0 }
+    }
+}
 const PRAMIN_BASE: u64 = 0x70_0000;
 const BUS_FLUSH_REG: u64 = 0x7_0000;
+/// `flush_l2_flush_dirty_r` / `flush_l2_system_invalidate_r` (`hw_flush_gv11b.h`).
+const L2_FLUSH_DIRTY_REG: u64 = 0x7_0010;
+const L2_SYSTEM_INVALIDATE_REG: u64 = 0x7_0004;
 const TIMER_LO_REG: u64 = 0x9400;
 const TIMER_HI_REG: u64 = 0x9410;
 pub(crate) const CCSR_BASE: u64 = 0x80_0000;
@@ -2754,8 +2896,15 @@ impl DynBar1Io for Gv100Bar1Io<'_> {
     }
 
     fn invalidate_bar1(&self, pde3: u64) -> Result<(), NvStatus> {
-        invalidate_gv100_bar1_pci(self.pci, pde3)
+        invalidate_gv100_bar1_pci(self.pci, pde3, false)
     }
+}
+
+/// `fb_mmu_invalidate_pdb` for a root directory at `pdb`: address 31:4, aperture bit 1
+/// (VID_MEM 0, SYS_MEM 1; a zero-FB GPU's directories are in system memory).
+#[inline]
+fn invalidate_pdb_word(pdb: u64, sysmem: bool) -> u32 {
+    (((pdb >> 12) as u32) << 4) | if sysmem { 2 } else { 0 }
 }
 
 /// Bridges `LiveEngine`'s PCI/VRAM bump allocator to [`gp104_bar1_dynamic::Gp104Bar1Bus`].
@@ -2961,13 +3110,13 @@ fn wait_gv100_mmu_pci(pci: *mut c_void, mask: u32) -> Result<(), NvStatus> {
 }
 
 #[inline(never)]
-fn invalidate_gv100_bar1_pci(pci: *mut c_void, pdb: u64) -> Result<(), NvStatus> {
+fn invalidate_gv100_bar1_pci(pci: *mut c_void, pdb: u64, sysmem: bool) -> Result<(), NvStatus> {
     if pci.is_null() || pdb == 0 {
         return Err(status::INVALID_STATE);
     }
     uflush_checked_pci(pci, BUS_FLUSH_REG, 3)?;
     wait_gv100_mmu_pci(pci, 0x00ff_0000)?;
-    pci_write32_checked(pci, MMU_INVALIDATE_PDB_REG, ((pdb >> 12) as u32) << 4)?;
+    pci_write32_checked(pci, MMU_INVALIDATE_PDB_REG, invalidate_pdb_word(pdb, sysmem))?;
     pci_write32_checked(pci, MMU_INVALIDATE_UPPER_REG, ((pdb >> 40) & 0xf_ffff) as u32)?;
     pci_write32_checked(pci, MMU_INVALIDATE_REG, 0x8000_00c5)?;
     wait_gv100_mmu_pci(pci, 0x8000)?;
@@ -2996,6 +3145,16 @@ pub struct LiveEngine {
     pub gpu_id: u32,
     pub pci: *mut c_void,
     pub arch_mode: EngineArchMode,
+    /// Set on a zero-FB GPU: "VRAM" is this sysmem carveout ([`ZeroFbCarveout`]).
+    pub zero_fb: Option<ZeroFbCarveout>,
+    /// FECS may still reference the scratch instance and its page tables.
+    gv11b_scratch_pending: bool,
+    /// Bytes of the mapped global `ATTRIBUTE_CB` (chip dependent; see `setup_golden_instance_block`).
+    attrib_cb_bytes: u64,
+    /// Last `(register, value)` golden creation read back as a PRI error (diagnostic note).
+    golden_last_pri_error: (u32, u32),
+    /// `GV11B` floorsweeping config read at activation (zero-FB golden and channel contexts).
+    gv11b_cfg: Option<nv_rs_core::gpu::gv11b_golden::Gv11bGrConfig>,
     /// PTOP copy-engine runlists and `NV_PMC_ENABLE` reset bits, cached after the first
     /// fully readable table.
     ptop_copy: Option<legacy_fifo::PascalCopyPtop>,
@@ -3011,6 +3170,8 @@ pub struct LiveEngine {
     /// Raw VRAM method buffers allocated when `bar2_plan` is absent, tracked by `group_id`
     /// so `method_buffers_free` recycles them on immediate free, deferred teardown, and rollback.
     pub raw_method_bufs: KernelVec<(u32, [u64; RUNQUEUES])>,
+    /// Zero-FB (`GV11B`) BAR2 VM that reaches the raw method buffers, see `gv11b_bar2_bind`.
+    gv11b_bar2: Option<Gv11bBar2>,
     pascal_userd_bar1: Option<PascalUserdBar1>,
     maxwell_flush: Option<MaxwellFlushPage>,
     /// Explicit degraded-admission marker on GP100/GP104/GP106/GP107 when `activate_legacy`
@@ -3419,6 +3580,11 @@ impl LiveEngine {
             gpu_id: 0,
             pci: core::ptr::null_mut(),
             arch_mode: EngineArchMode::VoltaGv100,
+            zero_fb: None,
+            gv11b_scratch_pending: false,
+            attrib_cb_bytes: 0,
+            golden_last_pri_error: (0, 0),
+            gv11b_cfg: None,
             ptop_copy: None,
             bar1_identity_base: 0,
             bar1_identity_bytes: 0,
@@ -3427,6 +3593,7 @@ impl LiveEngine {
             method_buf_bytes: DEFAULT_GV100_METHOD_BUF_BYTES,
             method_bufs: KernelVec::new(),
             raw_method_bufs: KernelVec::new(),
+            gv11b_bar2: None,
             pascal_userd_bar1: None,
             maxwell_flush: None,
             pascal_driver_userd_degraded: false,
@@ -4696,6 +4863,16 @@ impl LiveEngine {
         pci_read32_checked(self.pci, offset)
     }
 
+    /// A completed read whose value is not a PRI error word (`gv11b_acr::is_pri_error`): only
+    /// such a value may confirm a hardware state or be written back later.
+    fn pci_read32_valid(&self, offset: u64) -> Result<u32, NvStatus> {
+        let v = self.pci_read32_checked(offset)?;
+        if nv_rs_core::gpu::gv11b_acr::is_pri_error(v) {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(v)
+    }
+
     fn pci_write32_checked(&self, offset: u64, value: u32) -> Result<(), NvStatus> {
         pci_write32_checked(self.pci, offset, value)
     }
@@ -4740,6 +4917,11 @@ impl LiveEngine {
     }
 
     fn pramin_read64_checked(&self, phys: u64) -> Result<u64, NvStatus> {
+        if let Some(c) = self.zero_fb {
+            let lo = c.read32(phys).ok_or(status::INVALID_ADDRESS)?;
+            let hi = c.read32(phys + 4).ok_or(status::INVALID_ADDRESS)?;
+            return Ok(u64::from(lo) | (u64::from(hi) << 32));
+        }
         pramin_read64_checked_pci(self.pci, phys)
     }
 
@@ -4761,10 +4943,17 @@ impl LiveEngine {
         first: (u64, u32),
         second: (u64, u32),
     ) -> Result<(), (NvStatus, bool)> {
+        if let Some(c) = self.zero_fb {
+            c.write32(first.0, first.1).ok_or((status::INVALID_ADDRESS, false))?;
+            return c.write32(second.0, second.1).ok_or((status::INVALID_ADDRESS, true));
+        }
         pramin_write_pair_checked_pci(self.pci, first, second)
     }
 
     fn pramin_zero_checked(&self, phys: u64, bytes: u64) -> Result<(), NvStatus> {
+        if let Some(c) = self.zero_fb {
+            return c.zero(phys, bytes).ok_or(status::INVALID_ADDRESS);
+        }
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
@@ -4797,6 +4986,10 @@ impl LiveEngine {
     }
 
     fn pramin_write32(&self, phys: u64, val: u32) {
+        if let Some(c) = self.zero_fb {
+            let _ = c.write32(phys, val);
+            return;
+        }
         let saved = self.rd32(PRAMIN_WIN_REG);
         self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
         self.wr32(PRAMIN_BASE + (phys & 0xffff), val);
@@ -4804,6 +4997,9 @@ impl LiveEngine {
     }
 
     fn pramin_write32_checked(&self, phys: u64, value: u32) -> Result<(), NvStatus> {
+        if let Some(c) = self.zero_fb {
+            return c.write32(phys, value).ok_or(status::INVALID_ADDRESS);
+        }
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
@@ -4815,6 +5011,9 @@ impl LiveEngine {
     }
 
     fn pramin_read32(&self, phys: u64) -> u32 {
+        if let Some(c) = self.zero_fb {
+            return c.read32(phys).unwrap_or(u32::MAX);
+        }
         let saved = self.rd32(PRAMIN_WIN_REG);
         self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
         let val = self.rd32(PRAMIN_BASE + (phys & 0xffff));
@@ -4823,6 +5022,10 @@ impl LiveEngine {
     }
 
     fn pramin_zero(&self, phys: u64, bytes: u64) {
+        if let Some(c) = self.zero_fb {
+            let _ = c.zero(phys, bytes);
+            return;
+        }
         let saved = self.rd32(PRAMIN_WIN_REG);
         let mut off = 0u64;
         let mut cur_win = u32::MAX;
@@ -4848,6 +5051,15 @@ impl LiveEngine {
     /// window in 256-byte chunks to minimize window switches while keeping stack tiny.
     #[inline(never)]
     fn pramin_copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), NvStatus> {
+        if let Some(c) = self.zero_fb {
+            let mut off = 0u64;
+            while off < bytes {
+                let v = c.read32(src + off).ok_or(status::INVALID_STATE)?;
+                c.write32(dst + off, v).ok_or(status::INVALID_STATE)?;
+                off += 4;
+            }
+            return Ok(());
+        }
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
@@ -4968,20 +5180,17 @@ impl LiveEngine {
             let pde0_entry_addr = pde0 + slot * 16 + 8;
             let existing = u64::from(self.pramin_read32(pde0_entry_addr))
                 | (u64::from(self.pramin_read32(pde0_entry_addr + 4)) << 32);
-            let pte4k = if (existing & 0x3) == 2 {
+            let pte4k = if self.is_local_pde(existing) {
                 (existing >> 8) << 12
             } else {
                 let page = self.alloc_vram(0x1000, 0x1000)?;
                 self.pramin_zero(page, 0x1000);
-                self.pramin_write64(pde0_entry_addr, ((page >> 12) << 8) | 2);
+                self.pramin_write64(pde0_entry_addr, self.local_pde(page));
                 page
             };
             for i in 0..chunk {
                 let phys = phys_base + (mapped + i) * 0x1000;
-                self.pramin_write64(
-                    pte4k + (pte_start + i) * 8,
-                    ((phys >> 12) << 8) | 1 | extra_flags,
-                );
+                self.pramin_write64(pte4k + (pte_start + i) * 8, self.local_pte(phys) | extra_flags);
             }
             mapped += chunk;
         }
@@ -5012,9 +5221,9 @@ impl LiveEngine {
         self.pramin_zero(pde1, 0x1000);
         self.pramin_zero(pde0, 0x2000);
         // VA 0x1_0000_0000: pde3_idx=0, pde2_idx=0, pde1_idx=8.
-        self.pramin_write64(pde3, ((pde2 >> 12) << 8) | 2);
-        self.pramin_write64(pde2, ((pde1 >> 12) << 8) | 2);
-        self.pramin_write64(pde1 + 8 * 8, ((pde0 >> 12) << 8) | 2);
+        self.pramin_write64(pde3, self.local_pde(pde2));
+        self.pramin_write64(pde2, self.local_pde(pde1));
+        self.pramin_write64(pde1 + 8 * 8, self.local_pde(pde0));
         self.flush_bus();
         Some((pde3, pde0))
     }
@@ -5066,7 +5275,7 @@ impl LiveEngine {
         let pde = self.uvm_read_pde_checked(pde_addr)?;
         match pde as u32 {
             0 => Ok(0),
-            lo if (lo & 0x7) == 2 && pde >> 8 != 0 => Ok((pde >> 8) << 12),
+            _ if self.is_local_pde(pde) && pde >> 8 != 0 => Ok((pde >> 8) << 12),
             _ => Err(status::INVALID_STATE),
         }
     }
@@ -5142,7 +5351,7 @@ impl LiveEngine {
             if pte4k == 0 {
                 pte4k = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
                 self.pramin_zero_checked(pte4k, 0x1000)?;
-                let pde = ((pte4k >> 12) << 8) | 2;
+                let pde = self.local_pde(pte4k);
                 self.pramin_write_pair_checked(
                     (pde0_entry_addr + 4, (pde >> 32) as u32),
                     (pde0_entry_addr, pde as u32),
@@ -6287,7 +6496,7 @@ impl LiveEngine {
                             continue;
                         }
                     };
-                    let expected = ((entry.child_phys >> 12) << 8) | 2;
+                    let expected = self.local_pde(entry.child_phys);
                     if existing == expected {
                         if !allow_sparse_teardown
                             && self.table_has_failed_pte_restore(
@@ -6438,8 +6647,10 @@ impl LiveEngine {
                 return Err(status::NOT_SUPPORTED);
             }
             // MMU v2 PDE bits 2:1 = aperture (0 invalid, 1 vidmem, 2/3 sysmem), bit 0 = IS_PTE.
+            // Only pointers into engine-owned tables are followed: VID_MEM, or SYS_MEM_COH on a
+            // zero-FB GPU (`local_pde`).
             match existing & 0x7 {
-                0x2 => Ok((((existing >> 8) << 12), None)),
+                e if self.is_local_pde(e) => Ok((((existing >> 8) << 12), None)),
                 0x0 if existing == 0 => {
                     if created_links.len() >= NO_CREATED_LINK as usize {
                         return Err(status::NO_MEMORY);
@@ -6489,7 +6700,7 @@ impl LiveEngine {
                     // unwind attempts retirement + invalidation (or quarantines the page)
                     // instead of rolling back `vram_cursor` or reusing `page` prematurely.
                     if let Err((st, may_have_stored)) =
-                        self.pramin_write64_checked(entry_addr, ((page >> 12) << 8) | 2)
+                        self.pramin_write64_checked(entry_addr, self.local_pde(page))
                     {
                         if may_have_stored {
                             let _ = created_links.push(CreatedPtLink {
@@ -7076,7 +7287,7 @@ impl LiveEngine {
                 return Err(status::INVALID_STATE);
             }
             match existing & 0x7 {
-                0x2 => Ok(Some((existing >> 8) << 12)),
+                e if self.is_local_pde(e) => Ok(Some((existing >> 8) << 12)),
                 0x0 if existing == 0 => Ok(None),
                 _ => Err(status::NOT_SUPPORTED),
             }
@@ -7533,7 +7744,7 @@ impl LiveEngine {
                     reclaim_failed = true;
                     for &(pde0_slot, pte4k, pde3_index) in &empty_tables.0.as_slice()[..detached] {
                         if self
-                            .pramin_write64_checked(pde0_slot, ((pte4k >> 12) << 8) | 2)
+                            .pramin_write64_checked(pde0_slot, self.local_pde(pte4k))
                             .is_err()
                         {
                             self.record_unresolved_pt_detach(
@@ -7640,7 +7851,7 @@ impl LiveEngine {
                 defer_parent(slice);
                 continue;
             }
-            let expected = ((link.child_phys >> 12) << 8) | 2;
+            let expected = self.local_pde(link.child_phys);
             let existing = match self.pramin_read64_checked(link.parent_entry_phys) {
                 Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
                 _ => {
@@ -8173,7 +8384,7 @@ impl LiveEngine {
         };
         self.pramin_zero_checked(inst, 0x1000)?;
 
-        let pdb_lo = ((pde3 as u32) & !0xfff) | 0xc00;
+        let pdb_lo = self.local_pdb_lo(pde3);
         let pdb_hi = (pde3 >> 32) as u32;
         self.pramin_write32_checked(inst + 0x200, pdb_lo)?;
         self.pramin_write32_checked(inst + 0x204, pdb_hi)?;
@@ -8241,7 +8452,7 @@ impl LiveEngine {
         }
         self.flush_bus_checked()?;
 
-        let bind_word = nv_rs_core::fifo::ccsr_binding(inst, Aperture::Video).map_err(|_| status::INVALID_STATE)?;
+        let bind_word = nv_rs_core::fifo::ccsr_binding(inst, self.local_aperture()).map_err(|_| status::INVALID_STATE)?;
         Ok((inst, bind_word))
     }
 
@@ -8353,7 +8564,7 @@ impl LiveEngine {
     }
 
     fn pdb_has_unresolved_migration(&self, pde3: u64) -> bool {
-        let root = UvmPageDirectoryRoot { phys: pde3, vidmem: true };
+        let root = UvmPageDirectoryRoot { phys: pde3, vidmem: self.zero_fb.is_none() };
         self.unresolved_pd_migrations.as_slice().iter().any(|m| m.references(root))
     }
 
@@ -8404,7 +8615,7 @@ impl LiveEngine {
                     .find(|r| r.state.eligible_for_quiesced_stop(previous_stop_unconfirmed))
                     .map(|r| self.tlb_root(r.pdb))
             })
-            .unwrap_or(UvmPageDirectoryRoot { phys: pending_pdb, vidmem: true });
+            .unwrap_or(UvmPageDirectoryRoot { phys: pending_pdb, vidmem: self.zero_fb.is_none() });
         for index in 0..self.unresolved_pd_migrations.len() {
             let migration = self.unresolved_pd_migrations.as_slice()[index];
             if !migration.abandoned && !(0..3).any(|_| self.restore_migration_destination(migration).is_ok()) {
@@ -8572,9 +8783,9 @@ impl LiveEngine {
                 retry_idx = Some(idx);
             } else if m.references(old)
                 || m.references(new)
-                || copy_pde3_src.is_some_and(|phys| m.references(UvmPageDirectoryRoot { phys, vidmem: true }))
+                || copy_pde3_src.is_some_and(|phys| m.references(UvmPageDirectoryRoot { phys, vidmem: self.zero_fb.is_none() }))
                 || (recovery_pde3 != 0
-                    && m.references(UvmPageDirectoryRoot { phys: recovery_pde3, vidmem: true }))
+                    && m.references(UvmPageDirectoryRoot { phys: recovery_pde3, vidmem: self.zero_fb.is_none() }))
                 || (va_space != 0 && m.va_space == va_space)
             {
                 return status::INVALID_STATE;
@@ -8850,6 +9061,8 @@ impl LiveEngine {
         scratch_inst: u64,
         ctx_vram: u64,
         ctx_size: u64,
+        attrib_cb_size: u32,
+        veid_header: bool,
     ) -> Option<nv_rs_core::gpu::gr_golden::GlobalCtxBuffers> {
         let pde3 = self.alloc_vram(0x1000, 0x1000)?;
         let pde2 = self.alloc_vram(0x1000, 0x1000)?;
@@ -8864,18 +9077,19 @@ impl LiveEngine {
         let pde2_idx = (GOLDEN_CTX_VA >> 38) & 0x1ff;
         let pde1_idx = (GOLDEN_CTX_VA >> 29) & 0x1ff;
 
-        // V2 PDE entry in VID_MEM: ((child_phys >> 12) << 8) | 2 (matches bar1_setup.rs).
-        self.pramin_write64(pde3 + pde3_idx * 8, ((pde2 >> 12) << 8) | 2);
-        self.pramin_write64(pde2 + pde2_idx * 8, ((pde1 >> 12) << 8) | 2);
-        self.pramin_write64(pde1 + pde1_idx * 8, ((pde0 >> 12) << 8) | 2);
+        // V2 PDE entry into engine memory (VID_MEM: `((child >> 12) << 8) | 2`, as bar1_setup.rs).
+        self.pramin_write64(pde3 + pde3_idx * 8, self.local_pde(pde2));
+        self.pramin_write64(pde2 + pde2_idx * 8, self.local_pde(pde1));
+        self.pramin_write64(pde1 + pde1_idx * 8, self.local_pde(pde0));
 
         // Allocate VRAM for BUNDLE_CB (12 KiB), PAGEPOOL (128 KiB), ATTRIBUTE_CB (~9.5 MiB).
         let bundle_phys = self.alloc_vram(u64::from(GOLDEN_BUNDLE_CB_SIZE), 0x1000)?;
         self.pramin_zero(bundle_phys, u64::from(GOLDEN_BUNDLE_CB_SIZE));
         let pagepool_phys = self.alloc_vram(GOLDEN_PAGEPOOL_SIZE, 0x1000)?;
         self.pramin_zero(pagepool_phys, GOLDEN_PAGEPOOL_SIZE);
-        let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
+        let attrib_bytes = u64::from(attrib_cb_size).div_ceil(0x1000) * 0x1000;
         let attrib_phys = self.alloc_vram(attrib_bytes, 0x1000)?;
+        self.attrib_cb_bytes = attrib_bytes;
         self.bundle_cb_phys = bundle_phys;
         self.pagepool_phys = pagepool_phys;
         self.attrib_cb_phys = attrib_phys;
@@ -8906,15 +9120,36 @@ impl LiveEngine {
         )?;
 
         // Instance block (`_nv040832rm` + `_nv019334rm` / `_nv027693rm`).
-        let pdb_lo = ((pde3 as u32) & !0xfff) | 0xc00;
+        let pdb_lo = self.local_pdb_lo(pde3);
         let pdb_hi = (pde3 >> 32) as u32;
         self.pramin_write32(scratch_inst + 0x200, pdb_lo);
         self.pramin_write32(scratch_inst + 0x204, pdb_hi);
         self.pramin_write32(scratch_inst + 0x208, 0xffff_ffff);
         self.pramin_write32(scratch_inst + 0x20c, 0x0001_ffff);
 
-        let wfi_lo = ((GOLDEN_CTX_VA as u32) & !0xfff) | 0x4;
-        let wfi_hi = ((GOLDEN_CTX_VA >> 32) as u32) & 0xff;
+        // `GV11B` with TSG subcontexts (`nvgpu_gr_obj_ctx_commit_inst` +
+        // `nvgpu_gr_subctx_load_ctx_header`): the GR pointer names a per-VEID FECS header
+        // (`ctxsw_prog_fecs_header_v` = 0x100 bytes, GPU-uncached sysmem) whose
+        // `context_buffer_ptr` names the main image.
+        let gr_ptr_va = if veid_header {
+            let header = self.alloc_vram(0x1000, 0x1000)?;
+            let patch = self.alloc_vram(GOLDEN_PATCH_BYTES, 0x1000)?;
+            self.pramin_zero(header, 0x1000);
+            self.pramin_zero(patch, GOLDEN_PATCH_BYTES);
+            self.map_v2_range_in_pde0(pde0, GOLDEN_PATCH_VA, patch, GOLDEN_PATCH_BYTES, 0)?;
+            self.map_v2_range_in_pde0(pde0, GOLDEN_VEID_HEADER_VA, header, 0x1000, 0)?;
+            // Not GPU-cacheable (`nvgpu_gmmu_map(.., 0, ..)`): PTE VOL (bit 3).
+            let slot = (GOLDEN_VEID_HEADER_VA >> 21) & 0xff;
+            let pte4k = (self.pramin_read32(pde0 + slot * 16 + 8) as u64 >> 8) << 12;
+            let pte = pte4k + ((GOLDEN_VEID_HEADER_VA >> 12) & 0x1ff) * 8;
+            self.pramin_write64(pte, self.local_pte(header) | 0x8);
+            self.write_veid_header(header, GOLDEN_CTX_VA, GOLDEN_PATCH_VA, 0);
+            GOLDEN_VEID_HEADER_VA
+        } else {
+            GOLDEN_CTX_VA
+        };
+        let wfi_lo = ((gr_ptr_va as u32) & !0xfff) | 0x4;
+        let wfi_hi = ((gr_ptr_va >> 32) as u32) & 0xff;
         self.pramin_write32(scratch_inst + 0x210, wfi_lo);
         self.pramin_write32(scratch_inst + 0x214, wfi_hi);
 
@@ -8935,11 +9170,14 @@ impl LiveEngine {
         }
         self.flush_bus();
 
-        if self.arch_mode.is_pre_volta() {
+        if self.zero_fb.is_some() {
+            // Activation owns the lease and scratch PDB before publishing the engine.
+            self.flush_volta_tlb_checked(self.tlb_root(pde3)).ok()?;
+        } else if self.arch_mode.is_pre_volta() {
             self.flush_tlb_checked(pde3).ok()?;
         } else {
             // Invalidate MMU TLB for this PDB (`bar1_setup.rs` INVALIDATE_ENTRIES = 0x8000_00c5).
-            self.wr32(MMU_INVALIDATE_PDB_REG, ((pde3 >> 12) as u32) << 4);
+            self.wr32(MMU_INVALIDATE_PDB_REG, self.local_invalidate_pdb(pde3));
             self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
             self.wr32(MMU_INVALIDATE_REG, 0x8000_00c5);
             for _ in 0..10_000 {
@@ -8955,7 +9193,7 @@ impl LiveEngine {
             bundle_cb_size: GOLDEN_BUNDLE_CB_SIZE,
             pagepool_va: GOLDEN_PAGEPOOL_VA,
             attrib_cb_va: GOLDEN_ATTRIB_CB_VA,
-            attrib_cb_size: GOLDEN_ATTRIB_CB_SIZE,
+            attrib_cb_size,
         })
     }
 
@@ -8977,6 +9215,18 @@ impl LiveEngine {
         let _ = self.flush_bus_checked();
     }
 
+    /// nvgpu `gv11b_mm_l2_flush` without a BAR1 (`bar1_bind` is NULL on GV11B): FB flush,
+    /// `flush_l2_flush_dirty` (0x70010), optionally `flush_l2_system_invalidate` (0x70004),
+    /// FB flush. Each polls pending (bit 0) and outstanding (bit 1).
+    fn l2_flush(&self, invalidate: bool) -> Result<(), NvStatus> {
+        uflush_checked_pci(self.pci, BUS_FLUSH_REG, 3)?;
+        uflush_checked_pci(self.pci, L2_FLUSH_DIRTY_REG, 3)?;
+        if invalidate {
+            uflush_checked_pci(self.pci, L2_SYSTEM_INVALIDATE_REG, 3)?;
+        }
+        uflush_checked_pci(self.pci, BUS_FLUSH_REG, 3)
+    }
+
     /// The runlist of `group` when it is one whose TSGs are not preempted through
     /// `TSG_PREEMPT` ([`Engine::preempt_group`] cycles its scheduling instead).
     fn tsg_preempt_skipped_runlist(&mut self, group: u32) -> Option<u8> {
@@ -8987,8 +9237,13 @@ impl LiveEngine {
     /// Whether the TSGs of `runlist` are not preempted through `TSG_PREEMPT`. GV100 preempts all of
     /// its runlists: its video falcons run firmware that keeps the context of a channel that is gone
     /// (`CURCTX` bit 30), and the next channel at the same instance address is then never loaded.
+    ///
+    /// GV11B (zero-FB) skips none: its copy engines sit on the runlists a GV100 gives to
+    /// video, and a TSG left loaded there keeps its stale instance on the engine when its id
+    /// is reused (nvgpu `gv11b_fifo_preempt_tsg` preempts every runlist).
+    /// stock divergence SD-1949c
     fn runlist_skips_tsg_preempt(&mut self, runlist: u8) -> bool {
-        if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+        if self.zero_fb.is_some() || matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
             return false;
         }
         let copy_runlist_mask =
@@ -9411,6 +9666,53 @@ impl LiveEngine {
         retired_pages: &[(u32, u64)],
         runlists: &dyn RunlistOwner,
     ) -> Result<(), i32> {
+        self.activate_with(
+            gpu_id,
+            pci,
+            main_ctx_size,
+            (bar1_base, bar1_bytes, use_dynamic_bar1),
+            vram_usable,
+            GoldenInput::Gv100(golden),
+            Some(bar2_plan),
+            None,
+            retired_pages,
+            runlists,
+        )
+    }
+
+    /// A failed activation leaves the engine inactive. The platform revokes the lease on error
+    /// but keeps the carveout until confirmed stop if FECS may still reference it.
+    fn abort_activation(&mut self, code: i32) -> Result<(), i32> {
+        self.active = false;
+        self.retirement_pending = false;
+        if self.zero_fb.is_some() {
+            self.pci = core::ptr::null_mut();
+            if !self.gv11b_scratch_pending {
+                self.zero_fb = None;
+                self.gv11b_cfg = None;
+            }
+        }
+        Err(code)
+    }
+
+    /// [`Self::activate`] body. A zero-FB GPU passes its carveout and no BAR2 plan: "VRAM" is the
+    /// carveout, and BAR1 (identity or dynamic) and the CE scrubber are not set up, since the
+    /// CPU reaches all of it through the kernel mapping.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn activate_with(
+        &mut self,
+        gpu_id: u32,
+        pci: *mut c_void,
+        main_ctx_size: u64,
+        (bar1_base, bar1_bytes, use_dynamic_bar1): (u64, u64, bool),
+        vram_usable: u64,
+        golden: GoldenInput<'_>,
+        bar2_plan: Option<&nv_rs_core::mmu::bar2_setup::Plan>,
+        zero_fb: Option<ZeroFbCarveout>,
+        retired_pages: &[(u32, u64)],
+        runlists: &dyn RunlistOwner,
+    ) -> Result<(), i32> {
         if self.pt_quiescence_unconfirmed {
             self.active = false;
         self.retirement_pending = false;
@@ -9435,8 +9737,9 @@ impl LiveEngine {
         } else {
             0
         };
-        self.bar2_plan = Some(*bar2_plan);
-        self.bar2_hidden_next = bar2_plan.inputs().hidden_base;
+        self.zero_fb = zero_fb;
+        self.bar2_plan = bar2_plan.copied();
+        self.bar2_hidden_next = bar2_plan.map_or(0, |plan| plan.inputs().hidden_base);
         self.method_buf_bytes = if computed_mb >= 0x1000 && (computed_mb & 0xfff) == 0 {
             computed_mb
         } else {
@@ -9463,7 +9766,13 @@ impl LiveEngine {
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
         self.bar1_identity_bytes = bar1_bytes;
-        let (vram_cursor, vram_floor, _) = gv100_vram_window_live(vram_usable);
+        let (vram_cursor, vram_floor) = match zero_fb {
+            Some(c) => (c.iova + c.bytes, c.iova),
+            None => {
+                let (cursor, floor, _) = gv100_vram_window_live(vram_usable);
+                (cursor, floor)
+            }
+        };
         self.vram_cursor = vram_cursor;
         self.vram_cursor_init = vram_cursor;
         self.vram_floor = vram_floor;
@@ -9524,7 +9833,7 @@ impl LiveEngine {
                     }
                     self.vram_cursor = runlist_saved_cursor;
                     self.pci = core::ptr::null_mut();
-                    return Err(-12);
+                    return self.abort_activation(-12);
                 };
                 self.runlist_bufs[rl][b] = addr;
             }
@@ -9547,6 +9856,21 @@ impl LiveEngine {
         self.shared_globals_retained_in_default = false;
         self.pending_runlist_reenable_mask = 0;
         let mut golden_ok = false;
+        self.golden_last_pri_error = (0, 0);
+        // `GV11B`: floorsweeping config and global buffer sizes as nvgpu computes them.
+        let gv11b_cfg = match golden {
+            GoldenInput::Gv11b(_) => {
+                match nv_rs_core::gpu::gv11b_golden::read_config(self) {
+                    Ok(cfg) => Some(cfg),
+                    Err(_) => return self.abort_activation(-5),
+                }
+            }
+            GoldenInput::Gv100(_) => None,
+        };
+        self.gv11b_cfg = gv11b_cfg;
+        let attrib_cb_size = gv11b_cfg.as_ref().map_or(GOLDEN_ATTRIB_CB_SIZE, |cfg| {
+            nv_rs_core::gpu::gv11b_golden::global_buffer_sizes(cfg).attrib_cb
+        });
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             // `_nv033210rm`: golden header word at +0x1c = 1 before FECS method 0x09.
@@ -9554,23 +9878,79 @@ impl LiveEngine {
             self.gr_ctx_vram = ctx_vram;
             if let Some(scratch_inst) = self.alloc_vram(0x1000, 0x1000) {
                 self.pramin_zero(scratch_inst, 0x1000);
-                if let Some(global_cbs) =
-                    self.setup_golden_instance_block(scratch_inst, ctx_vram, main_sz)
-                {
+                if let Some(global_cbs) = self.setup_golden_instance_block(
+                    scratch_inst,
+                    ctx_vram,
+                    main_sz,
+                    attrib_cb_size,
+                    gv11b_cfg.is_some(),
+                ) {
                     GOLDEN_SCRATCH_INST.store(scratch_inst, Ordering::Release);
-                    let out = nv_rs_core::gpu::gr_golden::create_golden_diag(
-                        self,
-                        scratch_inst,
-                        golden,
-                        &global_cbs,
-                    );
+                    let aperture = self.local_aperture();
+                    let out = match (golden, gv11b_cfg.as_ref()) {
+                        (GoldenInput::Gv11b(lists), Some(cfg)) => {
+                            let va = nv_rs_core::gpu::gv11b_golden::Gv11bGlobalCtxVa {
+                                bundle_cb_va: global_cbs.bundle_cb_va,
+                                pagepool_va: global_cbs.pagepool_va,
+                                attrib_cb_va: global_cbs.attrib_cb_va,
+                            };
+                            // `nvgpu_gr_ctx_init_zcull` before the save: zcull mode/pointer 0
+                            // (the image already holds 1 at +0x1c).
+                            nv_rs_core::gpu::gv11b_golden::create_golden(
+                                self,
+                                scratch_inst,
+                                aperture,
+                                lists,
+                                cfg,
+                                &va,
+                                |engine: &mut LiveEngine| {
+                                    engine.flush_bus();
+                                    engine.pramin_write32(ctx_vram + 0x1c, 1);
+                                    engine.pramin_write32(ctx_vram + 0x20, 0);
+                                    engine.pramin_write32(ctx_vram + 0x60, 0);
+                                    NvStatus::OK
+                                },
+                            )
+                        }
+                        (GoldenInput::Gv100(regions), _) => {
+                            nv_rs_core::gpu::gr_golden::create_golden_diag_with_aperture(
+                                self,
+                                scratch_inst,
+                                aperture,
+                                regions,
+                                &global_cbs,
+                            )
+                        }
+                        // `read_config` failed above and returned early.
+                        (GoldenInput::Gv11b(_), None) => nv_rs_core::gpu::gr_golden::GoldenOutcome {
+                            status: status::INVALID_STATE,
+                            step: 0,
+                            fecs_mailbox0: 0,
+                            gr_status: 0,
+                            unload_failed: false,
+                        },
+                    };
+                    // nvgpu `nvgpu_gr_obj_ctx_save_golden_ctx`: the image FECS saved through the
+                    // GPU L2 reaches memory before the CPU reads it; without that the golden
+                    // image is not usable and activation fails below.
+                    let golden_l2_ok = gv11b_cfg.is_none() || self.l2_flush(true).is_ok();
+                    if !golden_l2_ok {
+                        // SAFETY: activation holds the live register lease.
+                        unsafe { nv_rs_bringup_note(pci, NOTE_GOLDEN_L2_FLUSH, 1) };
+                    }
+                    // SAFETY: activation holds the live register lease.
                     unsafe {
                         nv_rs_bringup_note(pci, NOTE_GOLDEN, out.status.0);
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_STEP, out.step);
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT, out.gr_status);
+                        if self.golden_last_pri_error.0 != 0 {
+                            nv_rs_bringup_note(pci, NOTE_GOLDEN_PRI_REG, self.golden_last_pri_error.0);
+                            nv_rs_bringup_note(pci, NOTE_GOLDEN_PRI_VAL, self.golden_last_pri_error.1);
+                        }
                     }
-                    golden_ok = out.status == NvStatus::OK;
+                    self.gv11b_scratch_pending = gv11b_cfg.is_some() && out.unload_failed;
+                    golden_ok = out.status == NvStatus::OK && golden_l2_ok;
                 }
             }
             self.flush_bus();
@@ -9578,12 +9958,10 @@ impl LiveEngine {
         // Fail-closed: only expose live channel scheduling if golden context creation succeeded
         // and, when dynamic BAR1 mode was selected, dynamic BAR1 initialized cleanly.
         if !golden_ok {
-            self.active = false;
-        self.retirement_pending = false;
-            return Err(-5);
+            return self.abort_activation(-5);
         }
         self.gr_golden_ready = true;
-        if use_dynamic_bar1 {
+        if use_dynamic_bar1 && zero_fb.is_none() {
             let mut aperture = 0u64;
             if self.pci.is_null()
                 || unsafe { nv_rs_pci_bar1_bytes(self.pci, &mut aperture) } != 0
@@ -9600,9 +9978,11 @@ impl LiveEngine {
         let _ = self.arm_pgraph_irq();
         self.start_pex_util_counters();
         self.enable_replayable_fault_buffer();
-        self.init_scrub_ce(runlists);
-        if !use_dynamic_bar1 {
-            self.extend_bar1_identity_map(vram_usable);
+        if zero_fb.is_none() {
+            self.init_scrub_ce(runlists);
+            if !use_dynamic_bar1 {
+                self.extend_bar1_identity_map(vram_usable);
+            }
         }
         self.note_internal_window();
         Ok(())
@@ -10033,7 +10413,7 @@ impl LiveEngine {
     /// `NV_PBUS_FB_FLUSH` (GV100 HSHUB bug 1975028).
     #[inline(never)]
     fn invalidate_gv100_bar1(&self, pdb: u64) -> Result<(), NvStatus> {
-        invalidate_gv100_bar1_pci(self.pci, pdb)
+        invalidate_gv100_bar1_pci(self.pci, pdb, self.zero_fb.is_some())
     }
 
     #[inline(never)]
@@ -10160,8 +10540,8 @@ impl LiveEngine {
         }
 
         // Program GV100 privileged CE instance block (matching `uvm_bind_ce_channel`,
-        // with `Aperture::Video` (0) for USERD and VRAM PDB).
-        let pdb_lo = ((pde3 as u32) & !0xfff) | 0xc00;
+        // with USERD and PDB in engine memory).
+        let pdb_lo = self.local_pdb_lo(pde3);
         let pdb_hi = (pde3 >> 32) as u32;
         self.pramin_write32(inst_vram + 0x200, pdb_lo);
         self.pramin_write32(inst_vram + 0x204, pdb_hi);
@@ -10176,7 +10556,7 @@ impl LiveEngine {
             self.pramin_write32(inst_vram + off, 1);
             self.pramin_write32(inst_vram + off + 4, 1);
         }
-        let userd_lo = userd_vram as u32; // Aperture::Video = 0
+        let userd_lo = userd_vram as u32 | if self.zero_fb.is_some() { 2 } else { 0 };
         let userd_hi = ((userd_vram >> 32) as u32) & 0xff;
         self.pramin_write32(inst_vram + 0x08, userd_lo);
         self.pramin_write32(inst_vram + 0x0c, userd_hi);
@@ -10211,7 +10591,7 @@ impl LiveEngine {
             return;
         }
 
-        let Ok(bind_word) = nv_rs_core::fifo::ccsr_binding(inst_vram, Aperture::Video) else {
+        let Ok(bind_word) = nv_rs_core::fifo::ccsr_binding(inst_vram, self.local_aperture()) else {
             if !reused_backing {
                 self.vram_cursor = saved_cursor;
                 self.unmap_bar2_method_buffers(Some(METHOD_BUF_GROUP_INTERNAL));
@@ -10693,6 +11073,27 @@ impl LiveEngine {
         if self.arch_mode != EngineArchMode::VoltaGv100 {
             return false;
         }
+        // GV11B: its LCEs share runlists with GR (T194: LCE0/1 on runlist 0), which the GV100
+        // runlist -> LCE map below does not know. nvgpu resets each LCE still holding the TSG
+        // whose preempt is pending; if that clears the preempt, recovery is done.
+        if self.zero_fb.is_some() {
+            // Only a valid read (not a failed access, not a PRI error) counts: a failed read
+            // must not pass for "preempt no longer pending".
+            let read_preempt = |engine: &Self| engine.pci_read32_valid(TSG_PREEMPT_REG).ok();
+            if let Some(preempt) = read_preempt(self).filter(|v| v & (1 << 20) != 0) {
+                // stock divergence SD-1949d
+                let reset = nv_rs_core::gpu::gv11b_fifo::reset_lces_holding_tsg(
+                    self,
+                    runlist,
+                    preempt & 0xfff,
+                );
+                // SAFETY: preempt recovery runs with the engine lease held.
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_00ea, reset.unwrap_or(u32::MAX)) };
+                if read_preempt(self).is_some_and(|v| v & (1 << 20) == 0) {
+                    return true;
+                }
+            }
+        }
         let pmc_mask = if self.ce_topo_hw_dirty {
             // Never release a CE from reset while CE topology holds reset for an unconfirmed map.
             0
@@ -11098,8 +11499,9 @@ impl LiveEngine {
         if self.gr_ctx_vram == 0 || !self.gr_golden_ready || main_sz == 0 {
             return Ok((0, 0));
         }
+        let backing = self.gr_ctx_backing_bytes();
         if let Some(vram) = self.group_main_image(group_id)? {
-            return Ok((vram, main_sz));
+            return Ok((vram, backing));
         }
         if self.scrub_ce.retire_pending
             && !runlists.is_some_and(|rl| self.stop_scrub_ce(rl))
@@ -11112,10 +11514,16 @@ impl LiveEngine {
             .position(|s| !s.active && !s.retire_unconfirmed && s.vram != 0)
             .or_else(|| self.tsg_gr_ctxs.iter().position(|s| !s.active && !s.retire_unconfirmed))
         {
+            // nvgpu `nvgpu_gr_global_ctx_load_local_golden_image`: the gr_ctx is GPU
+            // cacheable, so flush and invalidate the L2 before the CPU writes it
+            // (before any backing is taken, so a failed flush consumes none).
+            if self.gv11b_cfg.is_some() {
+                self.l2_flush(true)?;
+            }
             let vram = if self.tsg_gr_ctxs.as_slice()[pos].vram != 0 {
                 self.tsg_gr_ctxs.as_slice()[pos].vram
             } else {
-                match self.alloc_vram(main_sz, 0x1000) {
+                match self.alloc_vram(backing, 0x1000) {
                     Some(v) => v,
                     None => return Err(status::NO_MEMORY),
                 }
@@ -11149,12 +11557,18 @@ impl LiveEngine {
                 group_id,
                 vram,
             };
-            return Ok((vram, main_sz));
+            return Ok((vram, backing));
         }
         if !self.tsg_gr_ctxs.reserve_one() {
             return Err(status::NO_MEMORY);
         }
-        let vram = match self.alloc_vram(main_sz, 0x1000) {
+        // nvgpu `nvgpu_gr_global_ctx_load_local_golden_image`: the gr_ctx is GPU
+        // cacheable, so flush and invalidate the L2 before the CPU writes it
+        // (before the arena advances, so a failed flush consumes no backing).
+        if self.gv11b_cfg.is_some() {
+            self.l2_flush(true)?;
+        }
+        let vram = match self.alloc_vram(backing, 0x1000) {
             Some(v) => v,
             None => return Err(status::NO_MEMORY),
         };
@@ -11203,7 +11617,19 @@ impl LiveEngine {
             group_id,
             vram,
         });
-        Ok((vram, main_sz))
+        Ok((vram, backing))
+    }
+
+    /// Bytes behind one group's MAIN context: the image, page-rounded, plus on `GV11B` the
+    /// per-VEID FECS header page right after it (`gv11b_promote_main`), so the mapping UVM
+    /// makes of the MAIN resource also gives the header a VA.
+    fn gr_ctx_backing_bytes(&self) -> u64 {
+        let main_sz = self.gr_ctx_sizes[0].size;
+        if self.gv11b_cfg.is_some() {
+            main_sz.div_ceil(0x1000) * 0x1000 + 0x1000
+        } else {
+            main_sz
+        }
     }
 
     #[inline(never)]
@@ -12266,7 +12692,7 @@ impl LiveEngine {
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
     pub fn global_ctx_buffers_phys(&self) -> [(u64, u64, u64); 3] {
-        let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
+        let attrib_bytes = self.attrib_cb_bytes;
         [
             (
                 GOLDEN_BUNDLE_CB_VA,
@@ -12534,6 +12960,34 @@ impl LiveEngine {
         status::OK
     }
 
+    /// The zero-FB GPU was confirmed stopped (held in reset or powered off) with retirement work
+    /// retained: nothing in hardware references that work any more, and the carveout holding
+    /// its page tables is about to be freed, so the work is dropped with the carveout.
+    fn forget_stopped_zero_fb(&mut self) {
+        // The stopped MMU writes no fault packet any more: a ring whose disable was never
+        // confirmed is released too, under the node lock the fault worker holds across a pass.
+        let was_serviced = self.fault_ring.enabled && !uvm_owns_fault_intr(self.gpu_id);
+        self.fault_ring.device_removed();
+        if was_serviced {
+            serviced_fault_ring(false);
+        }
+        self.free_fault_ring();
+        self.clear_and_free();
+        self.pt_quiescence_unconfirmed = false;
+        self.used_runlists = 0;
+        self.gv11b_bar2 = None;
+        self.gv11b_scratch_pending = false;
+        self.zero_fb = None;
+        self.gv11b_cfg = None;
+        // A failed quiesce leaves the engine active with retirement pending; the confirmed
+        // stop ends both, as the removed-PCI and deactivate teardowns do, so the slot is
+        // available again.
+        self.retirement_pending = false;
+        self.active = false;
+        self.gpu_id = 0;
+        self.uvm_lifetime = 0;
+    }
+
     /// Unbinds every tracked channel. On GP100 each one must also read back unbound: a write that
     /// went out does not show that the hardware let go of the channel. While this is false the
     /// runtime stays unconfirmed, and `deactivate` keeps its channels and their memory for a retry.
@@ -12574,6 +13028,8 @@ impl LiveEngine {
             || self.has_pascal_userd_bar1()
             || self.dyn_bar1_restore_pending()
             || self.has_bar1_pinned_vram()
+            || self.gv11b_scratch_pending
+            || self.gv11b_bar2.is_some()
             || self.fault_ring.off_unconfirmed()
             || self.maxwell_flush.is_some()
     }
@@ -12619,6 +13075,7 @@ impl LiveEngine {
             && !self.has_pascal_userd_bar1()
             && !self.dyn_bar1_restore_pending()
             && !self.has_bar1_pinned_vram()
+            && self.gv11b_bar2.is_none()
             && !self.fault_ring.off_unconfirmed()
         {
             self.pci = pci;
@@ -12642,6 +13099,10 @@ impl LiveEngine {
         stop_fault_poll: bool,
         enable_aer_flush: Option<&mut dyn FnMut() -> Result<(), i32>>,
     ) -> (bool, bool) {
+        // A retirement retry cannot establish that GR stopped using the scratch context.
+        if self.gv11b_scratch_pending {
+            return (false, false);
+        }
         if enable_aer_flush.is_none()
             && !self.active
             && !self.irq_retirement_pending()
@@ -12725,6 +13186,9 @@ impl LiveEngine {
         stop_fault_poll: bool,
         enable_aer_flush: Option<&mut dyn FnMut() -> Result<(), i32>>,
     ) -> (bool, bool) {
+        if self.gv11b_scratch_pending {
+            return (false, false);
+        }
         #[cfg(not(nv_rs_edu_guest))]
         if self.defer_frozen_retirement() {
             return (false, false);
@@ -12808,7 +13272,7 @@ impl LiveEngine {
                                 let buf = self.runlist_bufs[rl][idx];
                                 if self.flush_bus_checked().is_err()
                                     || self
-                                        .pci_write32_checked(RUNLIST_BASE_REG, (buf >> 12) as u32)
+                                        .pci_write32_checked(RUNLIST_BASE_REG, self.local_runlist_base(buf))
                                         .is_err()
                                     || self
                                         .pci_write32_checked(
@@ -13269,13 +13733,24 @@ impl LiveEngine {
         self.native_space_pdb_quarantine.clear_and_free();
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
+        // Before the identity check: a BAR2 binding not yet restored keeps the slot (and its
+        // GPU id) owned until a retry restores it through this GPU's lease.
+        let bar2_clean = self.gv11b_bar2_unbind().is_ok();
         if !self.runtime_bar1_reserved && !self.has_retirement_work() {
             self.gpu_id = 0;
         }
         self.pci = core::ptr::null_mut();
+        // The carveout is the caller's. A retry of retained work runs through it (it holds the
+        // page tables), and the caller keeps it until the GPU is confirmed stopped, then calls
+        // `forget_stopped_zero_fb` before freeing it.
+        if self.gpu_id == 0 {
+            self.zero_fb = None;
+            self.gv11b_cfg = None;
+        }
         let retired = pt_clean
             && hw_clean
             && bar1_clean
+            && bar2_clean
             && flush_page_clean
             && self.irq_handle.is_null()
             && !self.fault_ring.off_unconfirmed();
@@ -13385,6 +13860,20 @@ impl LiveEngine {
                 return self.flush_pascal_tlb_checked(pdb);
             }
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}
+        }
+        self.flush_volta_tlb_checked(pdb)
+    }
+
+    /// The caller owns a live lease and a nonzero root, including during golden setup.
+    fn flush_volta_tlb_checked(&mut self, pdb: UvmPageDirectoryRoot) -> Result<(), NvStatus> {
+        let pdb_phys = pdb.phys;
+        let pdb_is_sysmem = !pdb.vidmem;
+        // GV11B caches system memory in its write-back L2. nvgpu `nvgpu_gmmu_cache_maint_unmap`
+        // (common/mm/gmmu/page_table.c) flushes dirty lines and invalidates the L2 before the TLB
+        // invalidate on every unmap; without it, dirty lines of pages the caller frees next are
+        // written back later into whatever the kernel reused those pages for.
+        if self.gv11b_cfg.is_some() {
+            self.l2_flush(true)?;
         }
         self.wait_gv100_mmu(0x00ff_0000)?;
         // GV100 _nv040941rm: PDB aperture is bit 1 (0 = vidmem, 1 = sysmem).
@@ -13701,6 +14190,9 @@ impl LiveEngine {
 
     #[inline(never)]
     fn pramin_read32_checked(&self, phys: u64) -> Option<u32> {
+        if let Some(c) = self.zero_fb {
+            return c.read32(phys);
+        }
         let saved = self.read_pri_register(PRAMIN_WIN_REG as u32)?;
         let window = (phys >> 16) as u32;
         let word = self.write_pascal_register(PRAMIN_WIN_REG, window).ok()
@@ -13712,6 +14204,9 @@ impl LiveEngine {
 
     #[inline(never)]
     fn pramin_zero_pascal_checked(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+        if let Some(c) = self.zero_fb {
+            return c.zero(phys, bytes).ok_or(-22);
+        }
         let saved = self.read_pri_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
         let result = (|| {
             let mut selected = None;
@@ -14136,6 +14631,9 @@ impl LiveEngine {
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
+        // A slot last used by a zero-FB GPU keeps neither its carveout nor its GR config.
+        self.zero_fb = None;
+        self.gv11b_cfg = None;
         self.retirement_pending = false;
         self.ptop_copy = None;
         #[cfg(not(nv_rs_edu_guest))]
@@ -14865,6 +15363,132 @@ impl LiveEngine {
         }
     }
 
+    /// Zero-FB (`GV11B`) BAR2 VM for the TSG method buffers. The platform probe binds BAR2 to a
+    /// zeroed instance block (no page directory), but host saves a context-switched copy
+    /// engine's pending methods through the BAR2 VM (`gv11b_tsg_init_eng_method_buffers` maps
+    /// them in `g->mm.bar2.vm`): without it, a CE switched out mid-copy takes a BAR2
+    /// `UNBOUND_INST_BLOCK` fault, raises `ce_intr_status` `mthd_buffer_fault`, never acks the
+    /// switch, and every TSG on its runlist hangs. Builds an instance block in the carveout
+    /// whose VM maps the whole carveout at VA == IOVA with 4 KiB pages, so every raw method
+    /// buffer address `method_buffers_alloc` hands out is already a BAR2 VA, and binds it as
+    /// `nv_rs_platform_bind_bar2` does.
+    #[inline(never)]
+    fn gv11b_bar2_bind(&mut self) -> Result<(), NvStatus> {
+        const BAR2_BLOCK_REG: u64 = nv_rs_core::mmu::bar2_setup::BAR2_BLOCK as u64;
+        // A VM left from an earlier activation lived in the arena `activate_with` just reset.
+        self.gv11b_bar2_unbind()?;
+        let Some(carveout) = self.zero_fb else {
+            return Ok(());
+        };
+        let pde3 = self.gv11b_bar2_table()?;
+        let inst = self.gv11b_bar2_table()?;
+        let mut va = carveout.iova;
+        while va < carveout.iova + carveout.bytes {
+            let (i3, i2, i1, i0, ipt) = nv_rs_core::uvm::mmu_v2::va_indices_4k(va);
+            let pd2 = self.gv11b_bar2_child(pde3 + u64::from(i3) * 8)?;
+            let pd1 = self.gv11b_bar2_child(pd2 + u64::from(i2) * 8)?;
+            let pd0 = self.gv11b_bar2_child(pd1 + u64::from(i1) * 8)?;
+            // Dual PDE0: the small-page table pointer is the upper half.
+            let pt = self.gv11b_bar2_child(pd0 + u64::from(i0) * 16 + 8)?;
+            self.pramin_write64_checked(pt + u64::from(ipt) * 8, self.local_pte(va))
+                .map_err(|(st, _)| st)?;
+            va += 0x1000;
+        }
+        // `nvgpu_init_inst_block`: page directory base, then the 49-bit address limit.
+        self.pramin_write32_checked(inst + 0x200, self.local_pdb_lo(pde3))?;
+        self.pramin_write32_checked(inst + 0x204, (pde3 >> 32) as u32)?;
+        self.pramin_write32_checked(inst + 0x208, 0xffff_ffff)?;
+        self.pramin_write32_checked(inst + 0x20c, 0x0001_ffff)?;
+        self.flush_bus_checked()?;
+        let block = nv_rs_core::mmu::bar2::encode_gv11b_sysmem_bind(inst)
+            .map_err(|_| status::INVALID_STATE)?;
+        let prev_block = self.pci_read32_valid(BAR2_BLOCK_REG)?;
+        // Recorded before the write, so every later failure (and teardown) can restore it.
+        self.gv11b_bar2 = Some(Gv11bBar2 { prev_block });
+        let bound = self
+            .pci_write32_checked(BAR2_BLOCK_REG, block)
+            .and_then(|()| self.gv11b_bar2_wait_bind());
+        if let Err(st) = bound {
+            // Leave the probe's binding in place rather than a half-bound VM. If that write
+            // fails too, the record stays for `deactivate` to retry and report.
+            let _ = self.gv11b_bar2_unbind();
+            return Err(st);
+        }
+        Ok(())
+    }
+
+    /// Polls `BIND_STATUS` until the BAR2 bind is no longer busy (10 ms).
+    fn gv11b_bar2_wait_bind(&mut self) -> Result<(), NvStatus> {
+        use nv_rs_core::mmu::bar2_setup::{BAR2_BIND_BUSY, BIND_STATUS};
+        for _ in 0..1000 {
+            if self.pci_read32_valid(u64::from(BIND_STATUS))? & BAR2_BIND_BUSY == 0 {
+                return Ok(());
+            }
+            // SAFETY: busy-wait helper with no preconditions beyond a valid duration.
+            unsafe { nv_rs_os_busy_us(10) };
+        }
+        Err(status::TIMEOUT)
+    }
+
+    /// A zeroed 4 KiB carveout page for the `GV11B` BAR2 VM (every MMU v2 level of a 4 KiB
+    /// walk, PDE0's 256 dual entries included, is one page).
+    fn gv11b_bar2_table(&mut self) -> Result<u64, NvStatus> {
+        let table = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        self.pramin_zero_checked(table, 0x1000)?;
+        Ok(table)
+    }
+
+    /// The table the directory entry at `slot` points to, created on first use. The BAR2 VM is
+    /// built once, outside the engine's page-table bookkeeping (it is never unmapped, only
+    /// unbound), so it does not go through `walk_or_alloc_v2_pte4k_*`.
+    fn gv11b_bar2_child(&mut self, slot: u64) -> Result<u64, NvStatus> {
+        let entry = self.pramin_read64_checked(slot)?;
+        if entry != 0 {
+            return Ok((entry >> 8) << 12);
+        }
+        let table = self.gv11b_bar2_table()?;
+        self.pramin_write64_checked(slot, self.local_pde(table))
+            .map_err(|(st, _)| st)?;
+        Ok(table)
+    }
+
+    /// Hands BAR2 back to the platform probe's binding before the carveout is released. The
+    /// saved binding is dropped only after confirmed completion, so a failure can be
+    /// retried and is reported to the caller.
+    fn gv11b_bar2_unbind(&mut self) -> Result<(), NvStatus> {
+        if let Some(bar2) = self.gv11b_bar2 {
+            self.pci_write32_checked(
+                u64::from(nv_rs_core::mmu::bar2_setup::BAR2_BLOCK),
+                bar2.prev_block,
+            )?;
+            self.gv11b_bar2_wait_bind()?;
+            self.gv11b_bar2 = None;
+        }
+        Ok(())
+    }
+
+    /// `gv11b_fifo_handle_ctxsw_timeout` without the TSG recovery: snap and clear the pending
+    /// engines and note each one (`0x4c4700eb`: engine << 28 | pending mask, then the info
+    /// word as `0x4c4700ec`).
+    #[inline(never)]
+    /// stock divergence SD-1949h
+    fn service_gv11b_ctxsw_timeout(&mut self) {
+        let Ok(t) = nv_rs_core::gpu::gv11b_fifo::service_ctxsw_timeout(self) else {
+            return;
+        };
+        for (engine, &info) in t.info.iter().enumerate() {
+            if t.engines & (1 << engine) != 0 {
+                // An unreadable info word is noted as `u32::MAX` (TSG id 0x3fff, never allocated).
+                let info = if t.unreadable & (1 << engine) != 0 { u32::MAX } else { info };
+                // SAFETY: `self.pci` is the live lease checked non-null by `service_interrupts`.
+                unsafe {
+                    nv_rs_bringup_note(self.pci, 0x4c47_00eb, (engine as u32) << 28 | t.engines);
+                    nv_rs_bringup_note(self.pci, 0x4c47_00ec, info);
+                }
+            }
+        }
+    }
+
     /// Maxwell and Pascal MMU faults: `NV_PFIFO_INTR_0` bit 28 with the faulting units in `0x259c` and
     /// each unit's record at `0x2800 + unit * 0x10` (INST: pointer `27:0` in 4 KiB units, VA_LO, VA_HI,
     /// INFO). Stock 580.178.04 `_nv027958rm` [A] reads `0x2100`, tests bit 28, then walks the 32 unit
@@ -15481,6 +16105,14 @@ impl LiveEngine {
                         }
                     }
                 }
+                // GV11B enables the Volta per-engine ctxsw timeout (`gv11b_fifo::enable_interrupts`);
+                // its `fifo_intr_0` bit is a level that only `fifo_intr_ctxsw_timeout_r` clears, so
+                // without this the PMC FIFO source stays masked after the first timeout.
+                if (fifo & nv_rs_core::gpu::gv11b_fifo::FIFO_INTR_0_CTXSW_TIMEOUT) != 0
+                    && self.zero_fb.is_some()
+                {
+                    self.service_gv11b_ctxsw_timeout();
+                }
                 if (fifo & !0x4000_0000) != 0 {
                     outcome = outcome.combine(self.clear_pfifo_pbdma_intrs_outcome(Some(faults)));
                     serviced_pfifo_hub = true;
@@ -15665,16 +16297,165 @@ impl LiveEngine {
     }
 }
 
+/// `nvgpu_gr_ctx_patch_write(.., patch = true)`: appends `(addr, data)` pairs to a channel's
+/// patch buffer (`PATCH_CTX_SLOTS_REQUIRED_PER_ENTRY` = 2 words per entry). Entries past the
+/// buffer are dropped, as nvgpu does after logging.
+struct PatchSink<'a> {
+    engine: &'a LiveEngine,
+    base: u64,
+    capacity: u32,
+    count: u32,
+}
+
+impl nv_rs_core::gpu::gr_golden::Io for PatchSink<'_> {
+    fn read32(&mut self, _offset: u32) -> u32 {
+        0
+    }
+    fn write32(&mut self, offset: u32, value: u32) {
+        if self.count < self.capacity {
+            let slot = self.base + u64::from(self.count) * 8;
+            self.engine.pramin_write32(slot, offset);
+            self.engine.pramin_write32(slot + 4, value);
+            self.count += 1;
+        }
+    }
+    fn delay_us(&mut self, _microseconds: u32) {}
+}
+
+impl LiveEngine {
+    /// `nvgpu_gr_subctx_load_ctx_header` (`hw_ctxsw_prog_gv11b.h`): priv access map
+    /// (0xa4/0xa8), patch address (0x14/0x18), context buffer pointer (0x78 hi, 0x7c lo) and
+    /// `set_type_per_veid_header` (ctl 0x0c = 0x21). PM and zcull pointers stay 0.
+    fn write_veid_header(&self, header: u64, main_va: u64, patch_va: u64, priv_map_va: u64) {
+        self.pramin_write32(header + 0xa4, priv_map_va as u32);
+        self.pramin_write32(header + 0xa8, (priv_map_va >> 32) as u32);
+        self.pramin_write32(header + 0x14, patch_va as u32);
+        self.pramin_write32(header + 0x18, (patch_va >> 32) as u32);
+        self.pramin_write32(header + 0x78, (main_va >> 32) as u32);
+        self.pramin_write32(header + 0x7c, main_va as u32);
+        self.pramin_write32(header + 0x0c, 0x21);
+    }
+
+    /// `GV11B` MAIN promote, the per-channel half of nvgpu `nvgpu_gr_obj_ctx_alloc` (the
+    /// nvgpu FECS ucode does not initialise an empty context from the golden save):
+    /// 1. `nvgpu_gr_obj_ctx_commit_global_ctx_buffers(.., patch = true)` into PATCH at the
+    ///    channel's global buffer VAs;
+    /// 2. `nvgpu_gr_ctx_load_golden_ctx_image` + `set_preemption_modes` (compute CTA): the
+    ///    golden copy itself was made when the group's MAIN buffer was handed out
+    ///    (`gr_context_buffer_for_group`), whose physical address UVM's promote omits;
+    /// 3. `nvgpu_gr_obj_ctx_commit_inst`: per-VEID header, engine WFI pointer at it.
+    fn gv11b_promote_main(
+        &mut self,
+        group: u32,
+        instance: Instance,
+        entries: &[PromoteEntry],
+    ) -> NvStatus {
+        let find = |id: u16| entries.iter().find(|e| e.buffer_id == id).copied();
+        let (Some(main), Some(carveout)) = (find(0), self.zero_fb) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let main_sz = self.gr_ctx_sizes[0].size;
+        let main_phys = if main.gpu_phys_addr != 0 {
+            main.gpu_phys_addr
+        } else {
+            match self.tsg_gr_ctxs.iter().find(|s| s.active && s.group_id == group) {
+                Some(slot) => slot.vram,
+                None => return status::INVALID_STATE,
+            }
+        };
+        let patch = find(2);
+        // The addresses come from a privileged RM control: reject unaligned buffers before
+        // touching either one (MAIN and PATCH are written as 32-bit words).
+        if main_phys & 3 != 0 || patch.is_some_and(|p| p.gpu_phys_addr & 3 != 0) {
+            return status::INVALID_ARGUMENT;
+        }
+        let va_of = |id| find(id).map_or(0, |e| e.gpu_virt_addr);
+        let priv_map_va = va_of(10);
+        if carveout.at(main_phys, main_sz).is_none()
+            || patch.is_some_and(|p| carveout.at(p.gpu_phys_addr, p.size).is_none())
+            || self.gr_ctx_vram == 0
+        {
+            return status::NOT_SUPPORTED;
+        }
+        let patch_count = match (patch, self.gv11b_cfg.as_ref()) {
+            (Some(p), Some(cfg)) => {
+                let mut sink = PatchSink {
+                    engine: self,
+                    base: p.gpu_phys_addr,
+                    capacity: (p.size / 8).min(u64::from(u32::MAX)) as u32,
+                    count: 0,
+                };
+                let va = nv_rs_core::gpu::gv11b_golden::Gv11bGlobalCtxVa {
+                    bundle_cb_va: va_of(3),
+                    pagepool_va: va_of(4),
+                    attrib_cb_va: va_of(5),
+                };
+                nv_rs_core::gpu::gv11b_golden::commit_global_ctx_buffers(&mut sink, cfg, &va);
+                sink.count
+            }
+            _ => 0,
+        };
+        let m = main_phys;
+        // `gp10b_ctxsw_prog_init_ctxsw_hdr_data`: wfi/cta/gfxp/cilp and save/restore op counts.
+        for off in [0xd0, 0xd4, 0xd8, 0xdc, 0xf4, 0xf8] {
+            self.pramin_write32(m + off, 0);
+        }
+        // `set_priv_access_map_config_mode`: use_map (0x2) with a map, else allow_all (0x0);
+        // UVM's promote carries no PRIV_ACCESS_MAP entry for these channels.
+        self.pramin_write32(m + 0xa0, if priv_map_va != 0 { 0x2 } else { 0x0 });
+        self.pramin_write32(m + 0xa4, priv_map_va as u32);
+        self.pramin_write32(m + 0xa8, (priv_map_va >> 32) as u32);
+        // `gm20b_ctxsw_prog_disable_verif_features`: misc_options bit 3 clear.
+        let misc = self.pramin_read32(m + 0x3c);
+        self.pramin_write32(m + 0x3c, misc & !0x8);
+        let patch_va = patch.map_or(0, |p| p.gpu_virt_addr);
+        self.pramin_write32(m + 0x10, patch_count);
+        self.pramin_write32(m + 0x14, patch_va as u32);
+        self.pramin_write32(m + 0x18, (patch_va >> 32) as u32);
+        // PM: mode no_ctxsw (0x28 bits 2:0), `gv11b_ctxsw_prog_set_pm_ptr(0)` (0x2c, 0x94).
+        let pm = self.pramin_read32(m + 0x28);
+        self.pramin_write32(m + 0x28, pm & !0x7);
+        self.pramin_write32(m + 0x2c, 0);
+        self.pramin_write32(m + 0x94, 0);
+        // `gp10b_ctxsw_prog_set_compute_preemption_mode_cta`.
+        self.pramin_write32(m + 0x84, 0x1);
+
+        // The header page follows the image in the group's backing (`gr_ctx_backing_bytes`).
+        let image_bytes = main_sz.div_ceil(0x1000) * 0x1000;
+        let header = main_phys + image_bytes;
+        let va = main.gpu_virt_addr + image_bytes;
+        if carveout.at(header, 0x1000).is_none() {
+            return status::NOT_SUPPORTED;
+        }
+        self.pramin_zero(header, 0x1000);
+        self.write_veid_header(header, main.gpu_virt_addr, patch_va, priv_map_va);
+        self.flush_bus();
+        // `gv11b_ramin_set_gr_ptr`: virtual mode (bit 2), pointer to the header.
+        self.pramin_write32(instance.address + 0x210, ((va as u32) & !0xfff) | 0x4);
+        self.pramin_write32(instance.address + 0x214, ((va >> 32) as u32) & 0xff);
+        let ramfc_ac = self.pramin_read32(instance.address + 0xac);
+        self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
+        self.flush_bus();
+        status::OK
+    }
+}
+
 impl nv_rs_core::gpu::gr_golden::Io for LiveEngine {
     fn read32(&mut self, offset: u32) -> u32 {
-        self.pci_read32_checked(u64::from(offset))
-            .unwrap_or(u32::MAX)
+        let v = self.pci_read32_checked(u64::from(offset)).unwrap_or(u32::MAX);
+        if v == u32::MAX || v >> 20 == 0xbad {
+            self.golden_last_pri_error = (offset, v);
+        }
+        v
     }
     fn write32(&mut self, offset: u32, value: u32) {
         self.wr32(u64::from(offset), value);
     }
     fn delay_us(&mut self, microseconds: u32) {
         unsafe { nv_rs_os_busy_us(microseconds) };
+    }
+    fn write32_checked(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.pci_write32_checked(u64::from(offset), value)
     }
 }
 
@@ -16168,6 +16949,18 @@ impl Engine for LiveEngine {
         // - Runlist 4: NVENC1 (0x1c)
         // - Runlist 5: NVENC2 (0x1d)
         // - Runlists 6..=12: CE2..CE8 (0x0b..=0x11)
+        if self.zero_fb.is_some() {
+            // `GV11B`: GR on runlist 0, LCEs where `top_device_info` puts them (nvgpu
+            // `nvgpu_device_init`); T194 has LCE0/1 on runlist 0 and LCE2 on runlist 1.
+            return match engine {
+                1 => Some(0),
+                9..=12 => nv_rs_core::gpu::gv11b_fifo::lce_devices(self).ok()?
+                    [(engine - 9) as usize]
+                    .runlist
+                    .map(u32::from),
+                _ => None,
+            };
+        }
         match engine {
             // GP100 starts no video falcon (only the GV100 path loads NVDEC and NVENC firmware),
             // so a channel bound to one of these runlists would never run. Refuse the bind.
@@ -16261,6 +17054,10 @@ impl Engine for LiveEngine {
 
     fn default_page_dir(&mut self, _gpu: u32) -> Option<u64> {
         self.ensure_rm_default_pdb()
+    }
+
+    fn local_memory_is_sysmem(&self, _gpu: u32) -> bool {
+        self.zero_fb.is_some()
     }
 
     fn native_space_pdb(&mut self, _gpu: u32, space_id: u64) -> Result<Option<u64>, NvStatus> {
@@ -16611,7 +17408,7 @@ impl Engine for LiveEngine {
         self.flush_bus();
         Ok(Instance {
             address: addr,
-            aperture: Aperture::Video,
+            aperture: self.local_aperture(),
         })
     }
 
@@ -16632,7 +17429,7 @@ impl Engine for LiveEngine {
         if let Some(irq) = self.live_irq_ctx() {
             irq.sm_errors.forget(instance.address);
         }
-        if instance.aperture == Aperture::Video {
+        if instance.aperture == self.local_aperture() {
             // Invalidate any queued or in-flight deferred PGRAPH fault referencing this
             // instance address before returning the block to the free pool so a late
             // worker can never attribute an old fault to a recycled channel.
@@ -16964,9 +17761,9 @@ impl Engine for LiveEngine {
                 channel: SCRUB_CHID,
                 runqueue: 0,
                 instance_address: self.scrub_ce.inst_vram,
-                instance_aperture: Aperture::Video,
+                instance_aperture: self.local_aperture(),
                 userd_address: self.scrub_ce.userd_vram,
-                userd_aperture: Aperture::Video,
+                userd_aperture: self.local_aperture(),
                 timeslice_scale: 3,
                 timeslice_timeout: 0x80,
             });
@@ -16981,7 +17778,7 @@ impl Engine for LiveEngine {
                 channel: ch,
                 runqueue: 0,
                 instance_address: inst,
-                instance_aperture: Aperture::Video,
+                instance_aperture: self.local_aperture(),
                 userd_address: userd,
                 userd_aperture: Aperture::SystemCoherent,
                 timeslice_scale: 3,
@@ -17058,7 +17855,7 @@ impl Engine for LiveEngine {
         let buf = self.runlist_bufs[rl][idx];
         self.runlist_pending[rl][idx] = true;
         if let Err(st) = self
-            .pci_write32_checked(RUNLIST_BASE_REG, (buf >> 12) as u32)
+            .pci_write32_checked(RUNLIST_BASE_REG, self.local_runlist_base(buf))
             .and_then(|()| self.pci_write32_checked(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries))
         {
             return st;
@@ -17073,7 +17870,7 @@ impl Engine for LiveEngine {
             let mut io = self.scrub_ce_io(None);
             let _ = nv_rs_core::gpu::gv100_ce_scrub::retry_pending_sched_restore(&mut io, runlist);
         }
-        if st == status::TIMEOUT && self.arch_mode.is_pascal() {
+        if st == status::TIMEOUT && (self.arch_mode.is_pascal() || self.zero_fb.is_some()) {
             let pending = self.rd32(0x2284u64 + 8 * u64::from(runlist));
             unsafe {
                 nv_rs_bringup_note(self.pci, 0x4c47_00de, runlist);
@@ -17180,6 +17977,15 @@ impl Engine for LiveEngine {
                 || self.pci_read32_checked(TSG_PREEMPT_REG).unwrap_or(u32::MAX),
                 || unsafe { nv_rs_os_busy_us(1) },
             );
+            if st != status::OK && self.zero_fb.is_some() {
+                // SAFETY: the engine holds its register lease throughout preemption.
+                unsafe {
+                    nv_rs_bringup_note(self.pci, 0x4c47_00e0, group);
+                    nv_rs_bringup_note(self.pci, 0x4c47_00e1, self.rd32(0x4_0108));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00e2, self.rd32(0x2640));
+                    nv_rs_bringup_note(self.pci, 0x4c47_00e3, self.rd32(0x2100));
+                }
+            }
             if st != status::OK {
                 return st;
             }
@@ -17371,12 +18177,12 @@ impl Engine for LiveEngine {
         let pdb_lo = self.pramin_read32(instance.address + 0x200);
         let pdb_hi = self.pramin_read32(instance.address + 0x204);
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
-        let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 {
+        let (wfi_lo, wfi_hi) = if pde3 != 0 && pdb_lo & 0x3 == self.local_pdb_lo(0) & 0x3 {
             let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
             let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
             if let Ok(pte4k) = self.walk_or_alloc_v2_pte4k_checked(pde3, va, &mut created_links.0) {
                 let pte_idx = (va >> 12) & 0x1ff;
-                self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
+                self.pramin_write64(pte4k + pte_idx * 8, self.local_pte(ctx_phys));
                 self.flush_bus();
                 if self.flush_tlb(pde3) {
                     (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
@@ -17738,11 +18544,14 @@ impl Engine for LiveEngine {
     fn promote_ctx(
         &mut self,
         _gpu: u32,
-        _group: u32,
+        group: u32,
         _channel: u32,
         instance: Instance,
         entries: &[PromoteEntry],
     ) -> NvStatus {
+        if self.gv11b_cfg.is_some() && entries.iter().any(|e| e.buffer_id == 0) {
+            return self.gv11b_promote_main(group, instance, entries);
+        }
         for entry in entries {
             if entry.buffer_id == 0 && entry.gpu_virt_addr != 0 {
                 // Commit NV_RAMIN_ENGINE_WFI_PTR_LO/HI (0x210/0x214): `_nv027693rm`
@@ -17802,6 +18611,13 @@ impl Engine for LiveEngine {
     ) -> NvStatus {
         if !self.active || bytes == 0 || !matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
             return status::OK;
+        }
+        if self.zero_fb.is_some() {
+            // The carveout is coherent and CPU-mapped; there is no CE scrubber on this path.
+            return match self.pramin_zero_checked(offset, bytes) {
+                Ok(()) => status::OK,
+                Err(st) => st,
+            };
         }
         match self.scrub_ce_memset_zero(offset, bytes, runlists) {
             ScrubCeOutcome::Done => status::OK,
@@ -18256,6 +19072,51 @@ impl LiveEnginePool {
         )
     }
 
+    /// Activates the runtime engine of a zero-FB GPU whose "VRAM" is `carveout`.
+    #[inline(never)]
+    pub fn activate_zero_fb(
+        &mut self,
+        gpu_id: u32,
+        pci: *mut c_void,
+        main_ctx_size: u64,
+        carveout: ZeroFbCarveout,
+        golden: &nv_rs_core::gpu::gv11b_golden::Gv11bNetlistLists<'_>,
+        runlists: &dyn RunlistOwner,
+    ) -> Result<(), i32> {
+        if self.has_retained_recovery(gpu_id) {
+            return Err(-16);
+        }
+        let slot = self
+            .engines
+            .iter()
+            .position(|e| e.active && e.gpu_id == gpu_id)
+            .or_else(|| self.engines.iter().position(LiveEngine::available))
+            .ok_or(-28)?;
+        let engine = &mut self.engines[slot];
+        engine.activate_with(
+            gpu_id,
+            pci,
+            main_ctx_size,
+            (0, 0, false),
+            carveout.bytes,
+            GoldenInput::Gv11b(golden),
+            None,
+            Some(carveout),
+            // No page retirement on the SoC's DRAM: nothing is excluded from the carveout.
+            &[],
+            runlists,
+        )?;
+        // Method buffers are BAR2 VAs: a CE switched out mid-copy faults without this VM and
+        // hangs its runlist, so the runtime is not exposed without it.
+        if let Err(st) = engine.gv11b_bar2_bind() {
+            // SAFETY: `pci` is the live lease `activate_with` just accepted.
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_00ed, st.0) };
+            engine.deactivate();
+            return Err(-5);
+        }
+        Ok(())
+    }
+
     /// Activates a Maxwell or Pascal live engine in the pool.
     ///
     /// # Pascal BAR1 Quarantine & Separate Recovery Requirement
@@ -18612,6 +19473,16 @@ impl LiveEnginePool {
 
     pub(crate) fn has_retained_recovery(&self, gpu_id: u32) -> bool {
         self.engines.iter().any(|engine| Self::retains_recovery(engine, gpu_id))
+    }
+
+    /// See [`LiveEngine::forget_stopped_zero_fb`]: the platform confirmed `gpu_id` stopped and
+    /// is about to free its carveout.
+    pub(crate) fn forget_stopped_zero_fb(&mut self, gpu_id: u32) {
+        for engine in &mut self.engines {
+            if engine.zero_fb.is_some() && Self::retains_recovery(engine, gpu_id) {
+                engine.forget_stopped_zero_fb();
+            }
+        }
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -21328,6 +22199,14 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu).and_then(|e| e.default_page_dir(gpu))
     }
 
+    fn local_memory_is_sysmem(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu).is_some_and(|e| e.local_memory_is_sysmem(gpu))
+    }
+
+    fn sysmem_cache_coherent(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu).is_none_or(|e| e.sysmem_cache_coherent(gpu))
+    }
+
     fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Result<Option<u64>, NvStatus> {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.ensure_native_space_pdb(space_id),
@@ -22133,6 +23012,7 @@ mod tests {
         bar2_block: u32,
         bar2_unbind_stalled: bool,
         bar2_bind_status: u32,
+        fail_bar2_block_write: bool,
         reject_sysmem_flush_restore: bool,
         fail_bar1_read: bool,
         fail_bar1_write: bool,
@@ -22168,6 +23048,7 @@ mod tests {
         fail_window_restore_after_zeroing: Option<u64>,
         ce_sem: Option<u64>,
         fail_window_restore_armed: bool,
+        gv11b_topology: bool,
         fecs_golden_ok: bool,
         fecs_last_method: u32,
         sched_disabled: u32,
@@ -22234,6 +23115,7 @@ mod tests {
                 bar2_block: 0,
                 bar2_unbind_stalled: false,
                 bar2_bind_status: 0,
+                fail_bar2_block_write: false,
                 reject_sysmem_flush_restore: false,
                 fail_bar1_read: false,
                 fail_bar1_write: false,
@@ -22269,6 +23151,7 @@ mod tests {
                 fail_window_restore_after_zeroing: None,
                 ce_sem: None,
                 fail_window_restore_armed: false,
+                gv11b_topology: false,
                 fecs_golden_ok: false,
                 fecs_last_method: 0,
                 sched_disabled: 0,
@@ -22500,6 +23383,17 @@ mod tests {
                 }
                 return Ok(*self.vram.get(&phys).unwrap_or(&0));
             }
+            if self.gv11b_topology {
+                match offset {
+                    0x2_2430 | 0x12_0078 => return Ok(1),
+                    0x2_2434 => return Ok(4),
+                    0x50_2608 => return Ok(4 | (4 << 16)),
+                    0x50_0c30 => return Ok(3),
+                    0x50_0c34 => return Ok(12),
+                    0x12_006c => return Ok(2),
+                    _ => {}
+                }
+            }
             if self.fecs_golden_ok {
                 use nv_rs_core::gpu::gr_golden as gg;
                 match offset as u32 {
@@ -22649,6 +23543,9 @@ mod tests {
                 }
                 self.bar1_writes += 1;
                 self.bar1_block = val;
+            }
+            if offset == 0x1714 && self.fail_bar2_block_write {
+                return Err(status::INVALID_STATE);
             }
             if offset == 0x1714 && !self.bar2_unbind_stalled {
                 self.bar2_block = val;
@@ -24826,6 +25723,288 @@ mod tests {
         assert_eq!(clear(&mut eng), status::OK);
         assert!(eng.scrub_ce.active);
         eng.clear_and_free();
+    }
+
+    #[test]
+    fn gv11b_activation_invalidates_the_scratch_root_before_fecs_bind() {
+        let mock = MockPraminGuard::install();
+        const BYTES: u64 = 0x200_0000;
+        let mut memory = std::vec![0u64; (BYTES / 8) as usize];
+        let carveout = ZeroFbCarveout {
+            kva: memory.as_mut_ptr().cast(),
+            iova: 0x1_c000_0000,
+            bytes: BYTES,
+        };
+        let mut pool = LiveEnginePool::new();
+        let runlists = nv_rs_core::rmapi::channel::Table::new();
+        let lists = nv_rs_core::gpu::gv11b_golden::Gv11bNetlistLists::default();
+        mock.with(|m| {
+            m.gv11b_topology = true;
+            m.fecs_golden_ok = true;
+            m.fail_reg_writes.push(L2_FLUSH_DIRTY_REG);
+        });
+        assert_eq!(pool.activate_zero_fb(7, mock.pci(), 0x1000, carveout, &lists, &runlists), Err(-5));
+        assert!(!pool.engines[0].active);
+        mock.with(|m| {
+            m.fail_reg_writes.clear();
+            m.reg_writes.clear();
+        });
+        assert_eq!(pool.activate_zero_fb(7, mock.pci(), 0x1000, carveout, &lists, &runlists), Ok(()));
+        assert!(pool.engines[0].active && pool.engines[0].gr_golden_ready);
+        mock.with(|m| {
+            let writes = &m.reg_writes;
+            let index = |reg| writes.iter().position(|&(offset, _)| offset == reg).unwrap();
+            let pdb = index(MMU_INVALIDATE_PDB_REG);
+            assert_eq!(writes[pdb].1 & 2, 2);
+            assert!(index(L2_SYSTEM_INVALIDATE_REG) < pdb);
+            assert!(pdb < index(MMU_INVALIDATE_REG));
+            assert!(index(MMU_INVALIDATE_REG) < index(0x40_9504));
+        });
+        pool.engines[0].forget_stopped_zero_fb();
+
+        // Reject a context load after FECS accepted the scratch bind.
+        let lists = nv_rs_core::gpu::gv11b_golden::Gv11bNetlistLists {
+            sw_ctx_load: &[0, 0, 0x41, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+            ..lists
+        };
+        mock.with(|m| {
+            m.reg_writes.clear();
+            m.fail_reg_writes.push(0x41_0000);
+        });
+        assert_eq!(pool.activate_zero_fb(7, mock.pci(), 0x1000, carveout, &lists, &runlists), Err(-5));
+        assert!(mock.with(|m| m.reg_writes.contains(&(0x40_9504, 3))));
+        let eng = &mut pool.engines[0];
+        assert!(!eng.active && eng.pci.is_null() && !eng.available());
+        assert_eq!(eng.zero_fb.unwrap().kva, carveout.kva);
+        assert!(!eng.deactivate());
+        assert_eq!(pool.activate_zero_fb(7, mock.pci(), 0x1000, carveout, &lists, &runlists), Err(-16));
+        pool.forget_stopped_zero_fb(8);
+        assert!(pool.has_retained_recovery(7));
+        pool.forget_stopped_zero_fb(7);
+        assert!(pool.engines[0].available() && pool.engines[0].zero_fb.is_none());
+        pool.clear_and_free();
+    }
+
+    #[test]
+    fn gv11b_bar2_maps_the_carveout_at_its_iova_and_restores_the_probe_binding() {
+        let mock = MockPraminGuard::install();
+        const BYTES: u64 = 0x40_0000;
+        let mut carveout = std::vec![0u64; (BYTES / 8) as usize];
+        // Straddles a 2 MiB PDE0 boundary.
+        let iova = 0x1_c010_0000;
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.zero_fb = Some(ZeroFbCarveout {
+            kva: carveout.as_mut_ptr().cast(),
+            iova,
+            bytes: BYTES,
+        });
+        eng.vram_floor = iova;
+        eng.vram_cursor = iova + BYTES;
+        mock.with(|m| m.bar2_block = 0xe087_9c24);
+        assert_eq!(eng.gv11b_bar2_bind(), Ok(()));
+
+        let block = mock.with(|m| m.bar2_block);
+        assert_eq!(block >> 28, 0xe, "virtual mode, coherent sysmem instance block");
+        let inst = u64::from(block & 0x0fff_ffff) << 12;
+        let pdb_lo = eng.pramin_read64_checked(inst + 0x200).unwrap() as u32;
+        assert_eq!(pdb_lo & 0xfff, 0xc02);
+        let next = |table: u64| {
+            assert_eq!(table & 0x7, 0x4, "SYS_MEM_COH directory pointer");
+            (table >> 8) << 12
+        };
+        for va in [iova, iova + 0x10_0000 - 0x1000, iova + 0x10_0000, iova + BYTES - 0x1000] {
+            let (i3, i2, i1, i0, ipt) = nv_rs_core::uvm::mmu_v2::va_indices_4k(va);
+            let pd3 = u64::from(pdb_lo & !0xfff) | (eng.pramin_read64_checked(inst + 0x204).unwrap() << 32);
+            let pd2 = next(eng.pramin_read64_checked(pd3 + u64::from(i3) * 8).unwrap());
+            let pd1 = next(eng.pramin_read64_checked(pd2 + u64::from(i2) * 8).unwrap());
+            let pd0 = next(eng.pramin_read64_checked(pd1 + u64::from(i1) * 8).unwrap());
+            assert_eq!(eng.pramin_read64_checked(pd0 + u64::from(i0) * 16).unwrap(), 0);
+            let pt = next(eng.pramin_read64_checked(pd0 + u64::from(i0) * 16 + 8).unwrap());
+            assert_eq!(eng.pramin_read64_checked(pt + u64::from(ipt) * 8).unwrap(), ((va >> 12) << 8) | 5);
+        }
+
+        // Reactivation rebuilds from the probe's binding; deactivate hands it back.
+        eng.vram_cursor = iova + BYTES;
+        assert_eq!(eng.gv11b_bar2_bind(), Ok(()));
+        assert_eq!(eng.gv11b_bar2_unbind(), Ok(()));
+        assert_eq!(mock.with(|m| m.bar2_block), 0xe087_9c24);
+        assert!(eng.gv11b_bar2.is_none());
+
+        // A bind that never leaves BUSY restores the probe's binding but cannot confirm restoration.
+        eng.vram_cursor = iova + BYTES;
+        mock.with(|m| m.bar2_bind_status = 0xc);
+        assert_eq!(eng.gv11b_bar2_bind(), Err(status::TIMEOUT));
+        assert_eq!(mock.with(|m| m.bar2_block), 0xe087_9c24);
+        assert!(eng.gv11b_bar2.is_some());
+
+        mock.with(|m| m.bar2_bind_status = 0);
+        assert_eq!(eng.gv11b_bar2_unbind(), Ok(()));
+
+        // A PRI error word is no completion: BUSY bits clear, still a failed bind.
+        eng.vram_cursor = iova + BYTES;
+        mock.with(|m| m.bar2_bind_status = 0xbad0_0000);
+        assert_eq!(eng.gv11b_bar2_bind(), Err(status::INVALID_STATE));
+        assert_eq!(mock.with(|m| m.bar2_block), 0xe087_9c24);
+        assert!(eng.gv11b_bar2.is_some());
+        mock.with(|m| m.bar2_bind_status = 0);
+        assert_eq!(eng.gv11b_bar2_unbind(), Ok(()));
+
+        // A PRI error word as the probe's binding is never saved for restoration.
+        eng.vram_cursor = iova + BYTES;
+        mock.with(|m| m.bar2_block = 0xbad0_0100);
+        assert_eq!(eng.gv11b_bar2_bind(), Err(status::INVALID_STATE));
+        assert!(eng.gv11b_bar2.is_none());
+        assert_eq!(mock.with(|m| m.bar2_block), 0xbad0_0100);
+        mock.with(|m| m.bar2_block = 0xe087_9c24);
+        eng.zero_fb = None;
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn gv11b_walkers_follow_the_sysmem_directory_pointers_they_create() {
+        let mock = MockPraminGuard::install();
+        // Above the 16 MiB page-table headroom `pt_floor` keeps for instance blocks.
+        const BYTES: u64 = 0x200_0000;
+        let mut carveout = std::vec![0u64; (BYTES / 8) as usize];
+        let iova = 0x1_c000_0000;
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.zero_fb = Some(ZeroFbCarveout {
+            kva: carveout.as_mut_ptr().cast(),
+            iova,
+            bytes: BYTES,
+        });
+        eng.vram_floor = iova;
+        eng.vram_cursor = iova + BYTES;
+        let pde3 = eng.gv11b_bar2_table().unwrap();
+
+        let mut created = AutoKernelVec::<CreatedPtLink>::new();
+        let first = eng.walk_or_alloc_v2_pte4k_checked(pde3, 0x1000, &mut created.0).unwrap();
+        let built = created.0.len();
+        assert!(built > 0);
+        // Every directory pointer written is SYS_MEM_COH | VOL (0xc).
+        let top = eng.pramin_read64_checked(pde3).unwrap();
+        assert_eq!(top & 0xf, 0xc);
+        // A second page under the same directories reuses them instead of failing.
+        let second = eng.walk_or_alloc_v2_pte4k_checked(pde3, 0x2000, &mut created.0).unwrap();
+        assert_eq!(second, first);
+        assert_eq!(created.0.len(), built);
+        // The lookup walker finds the same leaf table.
+        let (_, leaf) = eng.walk_v2_pte4k_with_slot_checked(pde3, 0x2000).unwrap().unwrap();
+        assert_eq!(leaf, first);
+        created.0.clear();
+        eng.zero_fb = None;
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn gv11b_unrestored_bar2_binding_keeps_the_slot_owned() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.pci = mock.pci();
+        eng.gpu_id = 7;
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.gv11b_bar2 = Some(Gv11bBar2 { prev_block: 0xe087_9c24 });
+        mock.with(|m| m.fail_bar2_block_write = true);
+        assert!(!eng.deactivate());
+        assert!(eng.has_retirement_work());
+        assert_eq!(eng.gpu_id, 7);
+        assert!(!eng.available());
+
+        // The retry restores the binding through the GPU's lease and frees the slot.
+        mock.with(|m| m.fail_bar2_block_write = false);
+        assert!(eng.retry_retirement(mock.pci()));
+        assert_eq!(mock.with(|m| m.bar2_block), 0xe087_9c24);
+        assert!(eng.gv11b_bar2.is_none());
+        assert_eq!(eng.gpu_id, 0);
+        assert!(eng.available());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn gv11b_retained_work_keeps_the_carveout_until_the_stop_is_confirmed() {
+        let mock = MockPraminGuard::install();
+        let mut carveout = vec![0u8; 0x1000];
+        let zero_fb = ZeroFbCarveout { kva: carveout.as_mut_ptr(), iova: 0x1_c000_0000, bytes: 0x1000 };
+        let mut pool = LiveEnginePool::new();
+        let eng = &mut pool.engines[0];
+        eng.pci = mock.pci();
+        eng.gpu_id = 7;
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.zero_fb = Some(zero_fb);
+        eng.gv11b_bar2 = Some(Gv11bBar2 { prev_block: 0xe087_9c24 });
+        // A fault ring whose disable fails stays owned with the rest of the retained work.
+        RINGS_HELD.set(0);
+        RING_ALLOC_ERROR.set(0);
+        let (mut phys, mut cpu, mut dev) = (0u64, core::ptr::null_mut(), core::ptr::null_mut());
+        assert_eq!(nv_rs_uvm_alloc_fault_ring(7, 1, &mut phys, &mut cpu, &mut dev), 0);
+        (eng.fault_ring_phys, eng.fault_ring_cpu, eng.fault_ring_dev, eng.fault_ring_entries) = (phys, cpu, dev, 1);
+        eng.fault_ring.enabled = true;
+        mock.with(|m| {
+            m.fail_bar2_block_write = true;
+            m.fail_reg_writes.push(0x0010_0e48);
+        });
+        assert!(!eng.deactivate());
+        assert!(eng.fault_ring.off_unconfirmed());
+        // A retry runs through the carveout, so a failed stop keeps it.
+        assert!(eng.zero_fb.is_some());
+        assert!(pool.has_retained_recovery(7));
+
+        // Another GPU's confirmed stop leaves it alone; this GPU's drops the work.
+        pool.forget_stopped_zero_fb(8);
+        assert!(pool.has_retained_recovery(7));
+        pool.forget_stopped_zero_fb(7);
+        assert!(!pool.has_retained_recovery(7));
+        let eng = &pool.engines[0];
+        assert!(eng.zero_fb.is_none() && eng.gv11b_bar2.is_none());
+        assert!(!eng.fault_ring.off_unconfirmed() && eng.fault_ring_cpu.is_null());
+        assert_eq!(RINGS_HELD.get(), 0);
+        assert_eq!(eng.gpu_id, 0);
+        assert!(eng.available());
+        mock.with(|m| m.fail_reg_writes.clear());
+
+        // A clean stop drops the carveout at once.
+        let eng = &mut pool.engines[0];
+        eng.pci = mock.pci();
+        eng.gpu_id = 7;
+        eng.zero_fb = Some(zero_fb);
+        mock.with(|m| m.fail_bar2_block_write = false);
+        assert!(eng.deactivate());
+        assert!(eng.zero_fb.is_none());
+        pool.clear_and_free();
+    }
+
+    #[test]
+    fn gv11b_forget_after_failed_quiesce_frees_the_slot() {
+        let mock = MockPraminGuard::install();
+        let mut carveout = vec![0u8; 0x1000];
+        let zero_fb = ZeroFbCarveout { kva: carveout.as_mut_ptr(), iova: 0x1_c000_0000, bytes: 0x1000 };
+        let mut pool = LiveEnginePool::new();
+        let eng = &mut pool.engines[0];
+        eng.pci = mock.pci();
+        eng.gpu_id = 7;
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.zero_fb = Some(zero_fb);
+        eng.active = true;
+        // `deactivate_runtime` after a failed quiesce: the engine stays active.
+        pool.mark_retirement_pending(7);
+        assert!(pool.engines[0].retirement_pending);
+        assert!(pool.has_retained_recovery(7));
+        assert!(!pool.engines[0].available());
+
+        pool.forget_stopped_zero_fb(7);
+        let eng = &pool.engines[0];
+        assert!(!eng.active && !eng.retirement_pending);
+        assert!(eng.zero_fb.is_none());
+        assert_eq!(eng.gpu_id, 0);
+        assert!(eng.available());
+        assert!(!pool.has_retained_recovery(7));
+        pool.clear_and_free();
     }
 
     #[test]
@@ -27042,6 +28221,39 @@ mod tests {
             m.reg_writes.clear();
         });
         NOTES.take();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv11b_poll_queues_each_fault_without_fifo_activity() {
+        for hub in [false, true] {
+            let mock = MockPraminGuard::install();
+            graphics_error_and_hub_fault(&mock, &[]);
+            mock.with(|m| {
+                m.plain_regs.insert(0x2100, 0);
+                m.read_seq.remove(&(if hub { 0x40_0100 } else { 0x10_0e60 }));
+            });
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 0x100;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            let mut memory = [0u64; 1];
+            eng.zero_fb = Some(ZeroFbCarveout {
+                kva: memory.as_mut_ptr().cast(),
+                iova: 0x1000,
+                bytes: 8,
+            });
+            SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+            eng.service_interrupts();
+            eng.service_interrupts();
+            let requests = SCHEDULED_RC.with(|v| {
+                v.borrow().iter().map(|f| (f.0 >> 12, f.1)).collect::<Vec<_>>()
+            });
+            assert_eq!(requests, [if hub { (0x300, 31) } else { (0x200, 13) }]);
+            assert_eq!(mock_writes_to(if hub { 0x10_0e60 } else { 0x40_0100 }).len(), 1);
+            eng.clear_and_free();
+        }
     }
 
     /// The HUB fault of #2209 comes after PGRAPH in an attempt. While the context of a graphics error
@@ -40976,7 +42188,7 @@ mod tests {
             m.fail_tlb_flush = true;
         });
         assert!(
-            eng.setup_golden_instance_block(scratch, ctx_vram, 0x1000)
+            eng.setup_golden_instance_block(scratch, ctx_vram, 0x1000, GOLDEN_ATTRIB_CB_SIZE, false)
                 .is_none(),
             "Pascal golden setup must fail closed when checked TLB invalidation fails"
         );
@@ -40986,7 +42198,7 @@ mod tests {
             m.mmu_ctrl_val = 0x0001_8000;
         });
         assert!(
-            eng.setup_golden_instance_block(scratch, ctx_vram, 0x1000)
+            eng.setup_golden_instance_block(scratch, ctx_vram, 0x1000, GOLDEN_ATTRIB_CB_SIZE, false)
                 .is_some(),
             "Pascal golden setup must succeed once checked TLB invalidation passes"
         );
@@ -41027,7 +42239,7 @@ mod tests {
         let v_ctx = gv100.alloc_vram(0x1000, 0x1000).expect("gv100 ctx vram");
         assert!(
             gv100
-                .setup_golden_instance_block(v_scratch, v_ctx, 0x1000)
+                .setup_golden_instance_block(v_scratch, v_ctx, 0x1000, GOLDEN_ATTRIB_CB_SIZE, false)
                 .is_some()
         );
         for va in [

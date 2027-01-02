@@ -5,6 +5,7 @@
 #else
 #include <linux/pci.h>
 #include <linux/device/bus.h>
+#include "nv_rs_compat.h"
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/version.h>
@@ -337,6 +338,9 @@ struct nv_rs_ro_pending;
 struct nv_rs_pci {
     struct pci_dev *pdev;
     struct nv_rs_pci_claim *claim;
+    /* Platform GPU (Tegra iGPU): no pci_dev; the platform driver owns the BAR mappings. */
+    struct device *dev;
+    u32 platform_gpu_id;
     void __iomem *bar0;
     resource_size_t length;
     resource_size_t bar0_physical;
@@ -805,6 +809,13 @@ static void nv_rs_pci_release(struct kref *ref)
         spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
     }
 #endif
+    if (!p->pdev) {
+        put_device(p->dev);
+        kfree(p);
+        if (pinned)
+            module_put(THIS_MODULE);
+        return;
+    }
     claim->bar0 = p->bar0;
     claim->bar1 = p->bar1;
     claim->bar1_wc = p->bar1_wc;
@@ -844,7 +855,9 @@ void nv_rs_pci_put(struct nv_rs_pci *p)
 }
 struct device *nv_rs_pci_device(struct nv_rs_pci *p)
 {
-    return p ? &p->pdev->dev : NULL;
+    if (!p)
+        return NULL;
+    return p->pdev ? &p->pdev->dev : p->dev;
 }
 void *nv_rs_pci_pdev(struct nv_rs_pci *p)
 {
@@ -852,12 +865,12 @@ void *nv_rs_pci_pdev(struct nv_rs_pci *p)
 }
 bool nv_rs_pci_is_removed(struct nv_rs_pci *p)
 {
-    return !p || READ_ONCE(p->removed) || pci_dev_is_disconnected(p->pdev);
+    return !p || READ_ONCE(p->removed) || (p->pdev && pci_dev_is_disconnected(p->pdev));
 }
 /* The GPU itself is gone. After an unbind nv_rs_pci_is_removed() is true too, with the GPU still in its slot. */
 bool nv_rs_pci_is_disconnected(struct nv_rs_pci *p)
 {
-    return !p || pci_dev_is_disconnected(p->pdev);
+    return !p || (p->pdev && pci_dev_is_disconnected(p->pdev));
 }
 
 /* A frozen channel blocks device I/O without providing removal or DMA drain
@@ -1497,6 +1510,58 @@ void nv_rs_pci_retained_dma_unregister(void)
 #endif
 }
 #endif
+/* Register lease for a platform GPU (Tegra194 GV11B): BAR0 is mapped by the platform driver,
+ * which keeps the mapping for the life of its device binding and drops the lease before it
+ * unmaps. There is no BAR1/BAR2 CPU aperture and no bus-master bit. */
+int nv_rs_pci_open_platform(struct device *dev, void __iomem *bar0, u64 bar0_len, u64 bar0_phys,
+                            unsigned int dma_bits, u32 gpu_id, struct nv_rs_pci **out)
+{
+    struct nv_rs_pci *p;
+    if (!out) return -EINVAL;
+    *out = NULL;
+    if (!dev || !bar0 || bar0_len < 0xa04) return -EINVAL;
+    p = kzalloc(sizeof(*p), GFP_KERNEL);
+    if (!p) return -ENOMEM;
+    p->dev = get_device(dev);
+    p->platform_gpu_id = gpu_id;
+    p->bar0 = bar0;
+    p->length = bar0_len;
+    p->bar0_physical = bar0_phys;
+    p->dma_bits = dma_bits;
+    /* Every lock and list a PCI lease initialises: shared paths (release, PM hold retirement,
+     * TLB invalidation) take them on a platform lease too. */
+    mutex_init(&p->access);
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
+    INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
+    mutex_init(&p->pm_runtime_err_lock);
+#endif
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    INIT_LIST_HEAD(&p->live_node);
+    INIT_LIST_HEAD(&p->pm_holds);
+#endif
+    raw_spin_lock_init(&p->timer_irq);
+    raw_spin_lock_init(&p->fifo_irq);
+    raw_spin_lock_init(&p->disp_irq);
+    raw_spin_lock_init(&p->fifo_context_irq);
+    raw_spin_lock_init(&p->pmu_mutex_irq);
+    raw_spin_lock_init(&p->pmu_dmem_irq);
+    mutex_init(&p->mmu_invalidate_lock);
+    kref_init(&p->refs);
+    *out = p;
+    return 0;
+}
+/* Mark a platform lease removed before the platform driver unmaps BAR0. */
+void nv_rs_pci_platform_revoke(struct nv_rs_pci *p)
+{
+    if (!p) return;
+    mutex_lock(&p->access);
+    WRITE_ONCE(p->removed, true);
+    mutex_unlock(&p->access);
+}
+u32 nv_rs_pci_platform_gpu_id(struct nv_rs_pci *p)
+{
+    return (p && !p->pdev) ? p->platform_gpu_id : U32_MAX;
+}
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 {
     struct nv_rs_pci *p;
@@ -2350,6 +2415,8 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
 
     if (!p)
         return -EINVAL;
+    if (!p->pdev)
+        return 0; /* a platform GPU has no bus-master bit */
     mutex_lock(&p->access);
     error = nv_rs_pci_bus_master_locked(p, enable, NV_RS_BUS_MASTER_NORMAL);
     mutex_unlock(&p->access);
@@ -2719,7 +2786,10 @@ int nv_rs_pci_bar2_map(struct nv_rs_pci *p, u64 bytes)
     return -ENODEV;
 #else
     int error = 0;
-    int bar3 = nv_rs_pci_bar_index(p->pdev, 2);
+    int bar3;
+
+    if (!p->pdev) return -ENXIO;
+    bar3 = nv_rs_pci_bar_index(p->pdev, 2);
     if (!nv_rs_pci_lock_mmio(p)) return -ENODEV;
     if (p->bar2) error = -EBUSY;
     else if (!(pci_resource_flags(p->pdev, bar3) & IORESOURCE_MEM) ||
@@ -2774,6 +2844,7 @@ int nv_rs_pci_bar1_bytes(struct nv_rs_pci *p, u64 *bytes)
     return -ENODEV;
 #else
     if (nv_rs_pci_mmio_unavailable(p)) return -ENODEV;
+    if (!p->pdev) return -ENXIO;
     if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) & IORESOURCE_MEM) || !pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)))
         return -ENXIO;
     *bytes = pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1));
@@ -2787,6 +2858,8 @@ int nv_rs_pci_bar1_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
     return -ENODEV;
 #else
     int error = 0;
+
+    if (!p->pdev) return -ENXIO;
     if (!nv_rs_pci_lock_mmio(p)) return -ENODEV;
     if (p->bar1) error = -EBUSY;
     else if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) & IORESOURCE_MEM) ||
