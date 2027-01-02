@@ -412,6 +412,22 @@ class HwmonTests(unittest.TestCase):
                 snap = gate._read_hwmon_snapshot("0000:0A:00.0", "auto")
             self.assertEqual(snap, {"temp1_input": 41000})
 
+    def test_auto_hwmon_does_not_substitute_another_gpu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hw = root / "hwmon0"
+            hw.mkdir()
+            other = root / "0000:02:00.0"
+            other.mkdir()
+            (hw / "device").symlink_to(other, target_is_directory=True)
+            (hw / "name").write_text("nvdriver\n", encoding="ascii")
+            (hw / "temp1_input").write_text("37000\n", encoding="ascii")
+            with mock.patch.object(Path, "glob", return_value=[hw]):
+                reading = {"temp1_input": 37000}
+                self.assertEqual(gate._read_hwmon_snapshot(other.name, "auto"), reading)
+                self.assertEqual(gate._read_hwmon_snapshot("0000:01:00.0", "auto"), {})
+                self.assertEqual(gate._read_hwmon_snapshot(None, "auto"), reading)
+
     def test_ambiguous_name_only_hwmon_does_not_mix_gpus(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

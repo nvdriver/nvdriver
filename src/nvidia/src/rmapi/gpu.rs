@@ -3155,6 +3155,9 @@ pub struct GpuFacts {
     /// GPU core temperature in whole degrees Celsius, 0 when unknown
     /// (`thermal_power::die_temperature_celsius`).
     pub temp_celsius: i32,
+    /// True once [`Self::set_temp_celsius`] recorded a valid reading (disambiguates live 0 °C
+    /// from unknown 0).
+    pub temp_celsius_known: bool,
     /// Temperature of the hottest HBM2 stack of a GV100, `None` when unknown (`hbm_temperature`).
     pub hbm_celsius: Option<u8>,
     pub gv100_hotspot: Option<crate::gpu::thermal_power::NvTemp>,
@@ -3231,6 +3234,10 @@ pub struct GpuFacts {
     /// `None` keeps `NOT_SUPPORTED`.
     pub vbios_volt_policies:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltPolicies>>,
+    /// Decoded VBIOS Voltage Rail Table 1.0 (`BIT 'P'` v2 slot `0x68`) for `0x2080b201`;
+    /// `None` keeps `NOT_SUPPORTED`.
+    pub vbios_volt_rails:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltRails>>,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
@@ -3289,6 +3296,8 @@ pub struct GpuFacts {
     /// since the current worker started (`stock divergence SD-3278`).
     pub live_energy_mj: u64,
     pub live_power_mw: u32,
+    /// The sensor inputs that `live_power_mw` was made from, when the CPU read them.
+    pub live_power_inputs: Option<crate::rmapi::nvml_ctrl::PowerInputs>,
     pub power_limit_mw: u32,
     /// Accepted operator power-limit request in mW; 0 means no override (including RMAPI
     /// reset-to-default). Kept separate from `power_limit_mw` (effective, envelope-clamped)
@@ -3685,6 +3694,7 @@ impl GpuFacts {
             // 0 = unknown until a valid live hardware thermal reading arrives (#141 fail-safe:
             // never report a synthetic healthy temperature to chassis fan daemons).
             temp_celsius: 0,
+            temp_celsius_known: false,
             hbm_celsius: None,
             gv100_hotspot: None,
             gpu_initialized: false,
@@ -3710,6 +3720,7 @@ impl GpuFacts {
             vbios_pwr_topology: None,
             vbios_pwr_policy: None,
             vbios_volt_policies: None,
+            vbios_volt_rails: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             vbios_boost_caps: None,
@@ -3736,6 +3747,7 @@ impl GpuFacts {
             power_cap_time_ns: 0,
             live_energy_mj: 0,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
+            live_power_inputs: None,
             power_limit_mw: default_pwr_mw,
             power_limit_request_mw: 0,
             locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED,
@@ -4365,6 +4377,22 @@ impl GpuFacts {
     fn counts_dram_ecc_only(&self) -> bool {
         self.is_pascal() && self.ecc_enabled
     }
+    /// Records a live temperature reading (`None` clears back to unknown).
+    pub fn set_temp_celsius(&mut self, reading: Option<i32>) {
+        self.temp_celsius = reading.unwrap_or(0);
+        self.temp_celsius_known = reading.is_some();
+    }
+
+    /// Returns the last valid temperature recorded via [`Self::set_temp_celsius`], preserving
+    /// `Some(0)` and negative readings while failing closed (`None`) when unknown or cleared.
+    pub const fn known_temp_celsius(&self) -> Option<i32> {
+        if self.temp_celsius_known {
+            Some(self.temp_celsius)
+        } else {
+            None
+        }
+    }
+
     /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -4971,7 +4999,60 @@ impl GpuFacts {
     }
     /// Current performance state index (`0` for `P0`, `8` for `P8`) for this GPU.
     pub fn current_pstate_index(&self) -> u32 {
-        Self::pstate_index_for(self.live_pstate_low_power, self.live_gpc_khz, self.boot0)
+        self.pstate_index_at(self.live_pstate_low_power, self.live_gpc_khz)
+    }
+
+    /// [`Self::pstate_index_for`] for this board at the live GPC clock `live_gpc_khz`. On a Tesla
+    /// P4 whose VBIOS P-state table was read ([`Self::tesla_clocks`]) the clocks are compared with
+    /// that table's P8 level instead ([`Self::tesla_p4_pstate_index`]).
+    pub fn pstate_index_at(&self, low_power: bool, live_gpc_khz: u32) -> u32 {
+        if low_power {
+            return Self::pstate_index_for(true, live_gpc_khz, self.boot0);
+        }
+        self.tesla_p4_pstate_index(live_gpc_khz)
+            .unwrap_or_else(|| Self::pstate_index_for(false, live_gpc_khz, self.boot0))
+    }
+
+    /// Tesla P4: P8 while the live clocks are those of the VBIOS P8 level, else P0 (stock divergence
+    /// SD-5487). `None` without the P-state table or a GPC reading.
+    ///
+    /// The P4's P0 level starts at the P8 graphics clock (P-state table 5.0: GPC2CLK 911 MHz in P8,
+    /// 911..3062 MHz in P0 [D], equal to stock's `0x2080a0a7` [O]), so the GPC clock alone cannot
+    /// tell the two apart, and the NDIV-74 cutoff of [`Self::p8_ceiling_khz`] (936 MHz) called a P0
+    /// at the 885 MHz base clock P8. The memory clock is the one that differs: 405 MHz in P8,
+    /// 3003 MHz in P0 [D][O]. So the board is in P8 only when its graphics clock is at most the P8
+    /// maximum and its memory clock, when one was read, is nearer the P8 than the P0 memory clock.
+    /// The graphics clock is the NAFLL request word, which can read one NDIV step above the clock
+    /// stock shows ([`crate::gpu::nafll_clock`]); two steps of margin allow for that.
+    fn tesla_p4_pstate_index(&self, live_gpc_khz: u32) -> Option<u32> {
+        /// Two NDIV steps of the GP10x NAFLL (`405 MHz / 32` each), in kHz.
+        const GPC_MARGIN_KHZ: u32 = 2 * 405_000 / 32;
+        const GPC2CLK: usize = 0;
+        const MCLK: usize = 2;
+        if !self.is_tesla_p4() || live_gpc_khz == 0 {
+            return None;
+        }
+        let [p8, p0] = &self.tesla_clocks()?.pstates;
+        // GPC2CLK MHz is twice the GPC clock: MHz * 1000 / 2 kHz.
+        let p8_gpc_max_khz = u32::from(p8[GPC2CLK][1]) * 500;
+        let (p8_mclk_max, p0_mclk_min) = (u32::from(p8[MCLK][1]), u32::from(p0[MCLK][0]));
+        if p8_gpc_max_khz == 0 || p8_mclk_max == 0 || p0_mclk_min <= p8_mclk_max {
+            return None;
+        }
+        let mclk_split_khz = (p8_mclk_max + p0_mclk_min) * 500;
+        let gpc_is_p8 = live_gpc_khz <= p8_gpc_max_khz + GPC_MARGIN_KHZ;
+        let mclk_is_p8 = self
+            .live_mclk_sample_khz()
+            .is_none_or(|khz| khz <= mclk_split_khz);
+        Some(if gpc_is_p8 && mclk_is_p8 { 8 } else { 0 })
+    }
+
+    /// The memory clock of the last successful live reading (kHz); `None` before one, or when the
+    /// last reading failed. The architecture seed is never one.
+    pub fn live_mclk_sample_khz(&self) -> Option<u32> {
+        (self.live_mclk_observed && self.mclk_state == crate::gpu::telemetry_validity::State::Valid)
+            .then_some(self.live_mclk_khz)
+            .filter(|&khz| khz != 0)
     }
 }
 
@@ -4995,6 +5076,9 @@ pub struct SystemProps {
     pub cpu_info: crate::rmapi::client::HostCpuInfo,
     /// Enable the GV100-only 0x20801210 compute-mode context-image write.
     pub v100_cilp: bool,
+    /// Opt-in `v100_bar1_p2p`: PCIe peer video memory of a GV100 pair maps through the owner's BAR1
+    /// identity window instead of the P2P mailbox (stock divergence SD-5488).
+    pub v100_bar1_p2p: bool,
     /// `OBJSYS::rmInstanceId`: the wall-clock time of the module load in microseconds, reported by 0x139.
     pub rm_instance_id: u64,
 }
@@ -5010,6 +5094,7 @@ impl SystemProps {
             cpu_info_valid: false,
             cpu_info: crate::rmapi::client::HostCpuInfo::new(),
             v100_cilp: false,
+            v100_bar1_p2p: false,
             rm_instance_id: 0,
         }
     }
@@ -20404,7 +20489,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_channel_info_for_gpu(gpu, params)
             }
             CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::thermal_channel_status_gp100(gpu.temp_celsius, params)
+                crate::rmapi::nvml_ctrl::thermal_channel_status_gp100_opt(
+                    gpu.known_temp_celsius(),
+                    params,
+                )
             }
             CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gv100() => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_gv100(gpu, params)
@@ -20698,18 +20786,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PMGR_PWR_MONITOR_GET_INFO => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_for_gpu(gpu, params)
             }
-            // Integrated energy from runtime worker power readings (stock divergence SD-3278).
-            CMD_PMGR_PWR_MONITOR_GET_STATUS
-                if gpu.is_gv100() || (gpu.is_physical() && gpu.maxwell_pascal_chip().is_some()) =>
-            {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_energy(
-                    gpu.live_power_mw,
-                    gpu.live_energy_mj,
-                    params,
-                )
-            }
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
+                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_for_gpu(gpu, params)
             }
             CMD_PMGR_PWR_POLICY_GET_INFO
             | CMD_PMGR_PWR_POLICY_GET_CONTROL
@@ -21736,7 +21814,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // 0x20800513 `_nv058657rm` [A]: NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 (1432 bytes).
             CMD_THERMAL_SYSTEM_EXECUTE_V2 => {
-                crate::rmapi::nvml_ctrl::thermal_system_execute_v2(gpu.temp_celsius, params)
+                crate::rmapi::nvml_ctrl::thermal_system_execute_v2_opt(
+                    gpu.known_temp_celsius(),
+                    params,
+                )
             }
             // 0x2080852e `_nv057638rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_INFO (528 B R580 / 1432 B R620).
             ctrl_ext4::CMD_THERM_852E => crate::rmapi::nvml_ctrl::fan_cooler_get_info_with_pmu(
@@ -23020,6 +23101,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 gpu.vbios_volt3x_built,
                 gpu.volt_legacy_block.as_ref(),
             ),
+            // `_nv058692rm` (`0x2080b201`, 2188 B): VOLT 3.x Voltage Rail Table 1.0 info.
+            ctrl_ext2::CMD_VOLT_B2_B201 => {
+                crate::rmapi::nvml_ctrl::volt_rails_get_info_for_gpu(gpu, params)
+            }
             // `_nv058682rm` (`0x2080b205`, 1800 B): VOLT 3.x Voltage Device Table 1.0 info.
             ctrl_ext2::CMD_VOLT_B2_B205 => match gpu.vbios_volt_devices {
                 Some(h) => {

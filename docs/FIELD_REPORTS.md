@@ -118,6 +118,18 @@ NVIDIA Container Toolkit 1.20.1 on `nvidia_rs`: Docker with `--gpus`, the `nvidi
 rootless Podman, each with CUDA in the container. In a VFIO guest both drivers pass the CUDA smoke suite and
 `ga10x_core_parity.py`; the report lists the `nvidia-smi` differences and an idle, load and fan time series.
 
+## 2× GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB, ReBAR), VFIO guest, Linux `7.3.8` (`620.85.02` Stage 2) — [full report](FIELD-REPORT-2x-rtx-5070-ti-gb203-vfio-620.md)
+
+Bare `v0.5.0` (`be3dcf1c`) single- and dual-GPU Stage 2 (`nvidia_rs.ko` + `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko`,
+zero stock modules) on `620.85.02` GSP-RM and userspace. Passes `0xca7d`/`0xca7e` display init, Vulkan 1.4 3D depth
+drawing (`fnv1a=0x49850bc5`, bit-identical to stock), GLES 3.2 FBOs + `eglDupNativeFenceFDANDROID`, bidirectional
+cross-GPU `dma-buf` (`card0 ↔ card1`, passing where stock `620.85.02` fails `0x3003`), single-GPU headless `Hyprland`
++ `mpv` (Vulkan & GL) + Xwayland GL 4.6, dual-GPU headless `Hyprland`, NVENC/NVDEC, single-GPU `fbdev=1`, 10/10
+single-GPU `nvidia_rs_modeset`/`nvidia_rs_drm` reload endurance cycles (zero VRAM leak; `nvidia_rs.ko` stayed loaded
+between cycles), and paired dual-GPU `llama.cpp` CUDA P2P (`smollm2-135m` and `qwen2.5-7b` bit-exact greedy SHA-256 at
+parity with stock `620.85.02`, with direct PCIe P2P allreduce/store unlocked). Physical-monitor scanout and hotplug
+remain untested in VFIO.
+
 ## GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB), Nobara — [full report](FIELD-REPORT-gb203-5070ti.md)
 
 GSP-RM booted on December 10. A later clean-state run completed NVML queries
@@ -255,6 +267,13 @@ Stock driver only, for comparison with nvdriver. At idle with GPC 1290 MHz, stoc
 four clocks together. Stock also preempts a compute kernel in the middle: 59 of 59 small kernels of a second process ran
 while all 640 blocks of a 3 s kernel were paused, with a median latency of 0.62 ms. The rail is the commanded value, not a
 sensor reading. One card, one session.
+
+## GeForce GTX 1080 Ti (GP102, `10de:1b06`), bare-metal openSUSE Tumbleweed, kernel 7.3.6-2-default ([full report](FIELD-REPORT-gtx-1080-ti-gp102-qwen4.md))
+
+One headless 11 GiB card ran Qwen4-35B-A3B with partial CPU offload on the
+`gp102-1080ti` development branch (`c2054d72`) and stock `580.178.04`.
+The report separates prompt processing from generation at two context settings
+and records the different memory clocks. It covers neither display nor current `master`.
 
 ## GeForce GTX 1050 Mobile (GP107M, `10de:1c8d`) — [#1960](https://github.com/nvdriver/nvdriver/issues/1960)
 

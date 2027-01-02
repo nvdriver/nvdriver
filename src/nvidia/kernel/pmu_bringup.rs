@@ -2612,7 +2612,10 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
     );
     let _ = RegisterIo::write32(io.registers, base + 0x114, 0);
     let _ = RegisterIo::write32(io.registers, base + 0x11c, 0);
-    let _ = nv_rs_core::gpu::falcon_cpu::start(io.registers, base);
+    if let Err(err) = nv_rs_core::gpu::falcon_cpu::start(io.registers, base) {
+        notes.note(0x5649_0002, 0x8000_0000 | err.0);
+        return;
+    }
     if let Ok(itfen) = RegisterIo::read32(io.registers, base + flcn::ITFEN) {
         let _ = RegisterIo::write32(io.registers, base + flcn::ITFEN, itfen | 3);
     }
@@ -2705,7 +2708,9 @@ fn runtime_nvenc_boot_one(
     let _ = RegisterIo::write32(regs, base + ls::IRQMSET, 0xfff2);
     let _ = RegisterIo::write32(regs, base + ls::IRQDEST, 0xfff2);
     let _ = RegisterIo::write32(regs, base + 0x104, 0); // BOOTVEC = 0
-    let _ = nv_rs_core::gpu::falcon_cpu::start(regs, base);
+    if let Err(err) = nv_rs_core::gpu::falcon_cpu::start(regs, base) {
+        return 0x8000_0000 | err.0;
+    }
     if let Ok(itfen) = RegisterIo::read32(regs, base + flcn::ITFEN) {
         let _ = RegisterIo::write32(regs, base + flcn::ITFEN, itfen | 3);
     }
@@ -3232,7 +3237,11 @@ fn run_runtime_engines(
                                         nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice::new(),
                                     card: None,
                                     start_ndiv: req_gpc,
-                                    no_curve_said: false,
+                                    no_curve_said: 0,
+                                    gpc_limit: nv_rs_core::gpu::gv100_p0_boost::no_curve_gpc_limit(
+                                        override_uv != 0,
+                                        vbios_vf.map(|vf| vf.boost_gpc_mhz),
+                                    ),
                                 };
                                 let (mut volt_raised, live_volt_uv) =
                                     runtime_startup_pmu_volt_and_pmgr(
@@ -3258,6 +3267,7 @@ fn run_runtime_engines(
                                     start_gpc,
                                     p0_state.pmu_volt_loaded,
                                     live_volt_uv,
+                                    p0_state.gpc_limit,
                                 );
                                 let startup_volt_supports_req =
                                     rail_supports_ndiv(volt_raised, live_volt_uv, start_gpc);
@@ -3384,19 +3394,30 @@ fn run_runtime_engines(
                                         // `1290,1530`) preserve the automatic open-loop ceiling.
                                         // All targets remain bounded below by live V/F rail
                                         // voltage, thermal tier, and `-pl`.
-                                        let raw_new_req_gpc = gpc_lock.live_request(
+                                        let asked_new_req_gpc = gpc_lock.live_request(
                                             effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf),
                                             p0_state.restore.is_some(),
                                         );
+                                        // Stock divergence SD-5479: without the curve of the die, not above the
+                                        // VBIOS boost clock of the card.
+                                        let raw_new_req_gpc = asked_new_req_gpc.min(p0_state.gpc_limit);
                                         #[cfg(not(nv_rs_edu_guest))]
                                         if p0_state.card.is_none()
                                             && override_uv == 0
-                                            && raw_new_req_gpc > nv_rs_core::gpu::gv100_p0_boost::AUTO_OPEN_LOOP_MAX_GPC_NDIV
-                                            && !p0_state.no_curve_said
+                                            && asked_new_req_gpc > nv_rs_core::gpu::gv100_p0_boost::AUTO_OPEN_LOOP_MAX_GPC_NDIV
+                                            && p0_state.no_curve_said != asked_new_req_gpc
                                         {
-                                            p0_state.no_curve_said = true;
+                                            p0_state.no_curve_said = asked_new_req_gpc;
                                             // SAFETY: the logger consumes only scalar values.
-                                            unsafe { nv_rs_pmu_power_log(this_gpu_id, 28, 0, 0, 0) };
+                                            unsafe {
+                                                nv_rs_pmu_power_log(
+                                                    this_gpu_id,
+                                                    28,
+                                                    u32::from(asked_new_req_gpc),
+                                                    u32::from(raw_new_req_gpc),
+                                                    vbios_vf.map_or(0, |vf| vf.boost_gpc_mhz),
+                                                )
+                                            };
                                         }
                                         #[cfg(not(nv_rs_edu_guest))]
                                         if is_1hz_tick
@@ -3595,6 +3616,7 @@ fn run_runtime_engines(
                                                     ndiv,
                                                     p0_state.pmu_volt_loaded,
                                                     tick_aux.live_volt_uv,
+                                                    p0_state.gpc_limit,
                                                 );
                                                 let was_p0_touched = p0_state.touched;
                                                 p0_state.touched = true;
@@ -4581,6 +4603,7 @@ fn run_runtime_engines(
                                                             wake_ndiv,
                                                             p0_state.pmu_volt_loaded,
                                                             tick_aux.live_volt_uv,
+                                                            p0_state.gpc_limit,
                                                         );
                                                         if !wake_volt_ok {
                                                             tick_aux.wake_pending = true;
@@ -4656,7 +4679,8 @@ fn run_runtime_engines(
                                                             )
                                                             .0
                                                         };
-                                                        st.max_gpc_ndiv = safe_max;
+                                                        // SD-5479: the thermal ticks write up to this ceiling.
+                                                        st.max_gpc_ndiv = safe_max.min(p0_state.gpc_limit);
                                                         tick_aux.last_target_gpc = full_target;
                                                     }
                                                 }
@@ -4746,6 +4770,8 @@ fn run_runtime_engines(
                                             if pending_descent {
                                                 eff_max = eff_max.min(new_gpc);
                                             }
+                                            // SD-5479: this tick writes without `cap_on_rail`.
+                                            eff_max = eff_max.min(p0_state.gpc_limit);
                                             // A failed power read while idle lowered only this cap.
                                             eff_max = eff_max.min(
                                                 tick_aux.power_cap_gov.ceiling(effective_pl_mw),
@@ -4771,11 +4797,14 @@ fn run_runtime_engines(
                                         }
                                     }
                                     } // end 1 Hz slow-path tick
+                                    // SD-5479: the governor's target, its voltage request and its comparison with
+                                    // the live clock all stay at the limit that `cap_on_rail` writes.
                                     let new_gpc_raw = if gpc_lock.is_active() {
                                         gpc_lock.clamp_active_ndiv(tick_aux.last_target_gpc)
                                     } else {
                                         tick_aux.last_target_gpc
-                                    };
+                                    }
+                                    .min(p0_state.gpc_limit);
                                     let new_gpc = if volt_raised && p0_state.pmu_volt_loaded {
                                         new_gpc_raw.min(tick_aux.wake_fallback_cap)
                                     } else {
@@ -5079,6 +5108,7 @@ fn run_runtime_engines(
                                                     boost_target,
                                                     p0_state.pmu_volt_loaded,
                                                     tick_aux.live_volt_uv,
+                                                    p0_state.gpc_limit,
                                                 );
                                                 if (!volt_up_ok || eff_pl_gpc < pl_gpc)
                                                     && hw_power_mw.is_some()
@@ -5214,7 +5244,7 @@ fn run_runtime_engines(
                                             regs.pci_token(),
                                             tick_aux.live_mclk_khz,
                                             hw_util,
-                                            hw_power_mw,
+                                            hw_power_mw.map(Into::into),
                                             tick_aux.live_volt_uv,
                                             false,
                                         );
@@ -5572,7 +5602,7 @@ fn runtime_init_tick_aux(
             io.registers.pci_token(),
             hbm_session.current_khz,
             None,
-            init_power_mw,
+            init_power_mw.map(Into::into),
             live_volt_uv,
             true,
         );
@@ -5646,8 +5676,11 @@ struct RuntimeP0State {
     card: Option<CardRail>,
     /// The clock that the start asks for.
     start_ndiv: u16,
-    /// The log said that the curve is not used.
-    no_curve_said: bool,
+    /// The request that the log named when it said that the curve is not used; 0: none.
+    no_curve_said: u16,
+    /// The highest GPC NDIV that this start writes: the VBIOS boost clock while neither the curve of the die nor
+    /// `v100_p0_volt_uv` gives the rail, else `u16::MAX` (`no_curve_gpc_limit`, stock divergence SD-5479).
+    gpc_limit: u16,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5705,7 +5738,7 @@ fn runtime_startup_card_rail(
         nv_rs_core::gpu::gv100_p0_boost::BOOT_VOLT_MAX_GPC_NDIV,
         st.card.as_ref(),
     );
-    if cap_on_rail(io.registers, st.card.as_ref(), ndiv, st.pmu_volt_loaded, *live_volt_uv) == ndiv {
+    if cap_on_rail(io.registers, st.card.as_ref(), ndiv, st.pmu_volt_loaded, *live_volt_uv, st.gpc_limit) == ndiv {
         return;
     }
     let parts_ptr: *mut Parts<'_> = io.parts;
@@ -5782,6 +5815,10 @@ fn runtime_startup_pmu_volt_and_pmgr(
     // SAFETY: the getter takes no arguments and only reads a load-time module parameter.
     if unsafe { nv_rs_v100_p0_volt_uv() } != 0 {
         st.card = None;
+    }
+    // Stock divergence SD-5479: with the curve of the die, no limit at the VBIOS boost clock.
+    if st.card.is_some() {
+        st.gpc_limit = u16::MAX;
     }
     if raised && fan_ok && runtime_result.is_ok() && pmu_fan_startup_pmu_alive(io) {
         runtime_startup_card_rail(io, st, &mut live_volt_uv);
@@ -6164,7 +6201,13 @@ fn runtime_hbm_startup(
     let gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
     let retained = registers.retained_gv100_hbm();
     let may_change_clock = goes_on && precharged;
-    let requested = if may_change_clock { init_hbm_snap.ndiv } else { 0 };
+    // Stock divergence SD-5492: no raise without DRAM ECC. Read once per bring-up; the ECC
+    // mode only changes with a reset.
+    let ecc_guards_raise = nv_rs_core::gpu::hbm_clock::dram_ecc_guards_raise(
+        RegisterIo::read32(registers, nv_rs_core::gpu::hbm_clock::FBPA_ECC_CONTROL)
+            .unwrap_or(u32::MAX),
+    );
+    let requested = if may_change_clock && ecc_guards_raise { init_hbm_snap.ndiv } else { 0 };
     let needs_slot = requested != 0 || (may_change_clock && retained.is_some());
     let have_slot = !needs_slot || crate::rmapi_node::reserve_hbm_instability_slot(gpu_id);
     let target = if have_slot { requested } else { 0 };
@@ -6192,7 +6235,15 @@ fn runtime_hbm_startup(
             init_hbm_st = HbmUnlockStatus::FailedUnverified { from: base };
         }
     }
-    hbm_session.set_backoff_device_id(device_id);
+    let capped_stranded_raise = hbm_session.set_backoff_device_id(device_id);
+    // Stock divergence SD-5492: the teardown restores a capped stranded raise only through a slot,
+    // so reserve one when no request already did. Nothing is written here.
+    if may_change_clock && capped_stranded_raise && !needs_slot {
+        crate::rmapi_node::reserve_hbm_instability_slot(gpu_id);
+    }
+    if !ecc_guards_raise {
+        hbm_session.refuse_raises_without_ecc();
+    }
     if !may_change_clock {
         // Stock divergence SD-193. A refused start must not leave a baseline for
         // teardown to write through a slot already held by an earlier session.
@@ -6217,7 +6268,7 @@ fn runtime_hbm_startup(
         // Every other start outcome used to be silent (#399).
         log_hbm_outcome(
             &hbm_session,
-            hbm_session.outcome(init_hbm_st),
+            hbm_session.start_outcome(init_hbm_st),
             init_hbm_snap.ndiv,
         );
     }
@@ -6456,7 +6507,11 @@ fn compute_startup_gpc_and_volt(
     boot_volt_cap: u16,
     volt_bounds: Option<(u32, u32)>,
 ) -> (u16, u32) {
-    let raw_req_gpc = effective_v100_p0_gpc_ndiv(pci, vbios_vf);
+    // Stock divergence SD-5479: the curve of the die is read later in the start, so until the
+    // runtime tick has it, a clock above 1290 MHz is not above the VBIOS boost clock of the card.
+    let raw_req_gpc = effective_v100_p0_gpc_ndiv(pci, vbios_vf).min(
+        nv_rs_core::gpu::gv100_p0_boost::no_curve_gpc_limit(override_uv != 0, vbios_vf.map(|vf| vf.boost_gpc_mhz)),
+    );
     let Some((vbios_vmin, vbios_vmax)) = volt_bounds else { return (raw_req_gpc.min(boot_volt_cap), 0); };
     // Reduce target NDIV when a validated card-specific VBIOS voltage ceiling is below its
     // calibrated voltage requirement rather than undervolting; without a validated V/F profile,
@@ -7309,6 +7364,8 @@ fn rail_supports_ndiv(volt_raised: bool, live_volt_uv: Option<u32>, ndiv: u16) -
 /// The highest clock up to `ndiv` that the rail, as it is now, carries by the curve of the card (SD-5031): the
 /// rail that the PMU reported, else what the PWM shows. With the PMU's voltage control in use, a voltage
 /// command without an answer may still lower the rail by one step. An unreadable PWM counts as no rail.
+/// Never above `limit`, the VBIOS boost clock while the curve is not in use (`RuntimeP0State::gpc_limit`,
+/// stock divergence SD-5479), also for a clock that a lock floor or a wake raised after the request.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn cap_on_rail(
@@ -7317,7 +7374,9 @@ fn cap_on_rail(
     ndiv: u16,
     pmu_volt_loaded: bool,
     live_volt_uv: Option<u32>,
+    limit: u16,
 ) -> u16 {
+    let ndiv = ndiv.min(limit);
     if CardRail::floor_uv(card, ndiv) == 0 {
         return ndiv;
     }
