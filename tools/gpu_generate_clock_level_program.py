@@ -80,7 +80,8 @@ def op(*v):ops.append(v);return len(ops)-1
 def statement(n):
  if isinstance(n,c_ast.Compound):
   for v in n.block_items or []:statement(v)
- elif isinstance(n,c_ast.Decl):pass
+ elif isinstance(n,c_ast.Decl):
+  if n.init is not None:raise TypeError(f'unsupported declaration initializer: {n.name}')
  elif isinstance(n,c_ast.If):
   branch=op('Branch',expr(n.cond),None,None);then=len(ops);statement(n.iftrue);end=op('Goto',None);otherwise=len(ops)
   if n.iffalse:statement(n.iffalse)
@@ -99,8 +100,14 @@ def statement(n):
  elif isinstance(n,c_ast.FuncCall):op('Eval',expr(n))
  elif isinstance(n,c_ast.Return):assert n.expr is None;op('Return')
  else:raise TypeError(('statement',type(n)))
+def resolve_gotos(ops, labels, fixups):
+ for index, label in fixups:
+  if label not in labels:
+   raise SystemExit(f"clock level program: operation {index} targets missing label {label}")
+  ops[index] = ('Goto', labels[label])
+
 statement(ast.body)
-for index,label in fixups:ops[index]=('Goto',labels[label])
+resolve_gotos(ops, labels, fixups)
 d={'source_sha256':hashlib.sha256(source.encode()).hexdigest(),'variables':vars,'exprs':exprs,'ops':ops,'calls':calls}
 
 print(len(vars),'variables',len(exprs),'exprs',len(ops),'ops','calls',calls)

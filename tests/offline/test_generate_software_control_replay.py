@@ -9,6 +9,13 @@ from unittest.mock import patch
 
 
 class SoftwareControlReplayTests(unittest.TestCase):
+    def test_rust_label_escapes_quotes_backslashes_and_controls(self):
+        source = Path(__file__).resolve().parents[2] / "tools/generate_software_control_replay.py"
+        rust_label = runpy.run_path(str(source))["_rust_label"]
+        self.assertEqual(rust_label('plain'), '"plain"')
+        self.assertEqual(rust_label('a"b\\c'), '"a\\"b\\\\c"')
+        self.assertEqual(rust_label('x\n\t\x00\x7f'), '"x\\u{a}\\u{9}\\u{0}\\u{7f}"')
+
     def test_partial_hex_byte_cannot_replace_generated_outputs(self):
         source = Path(__file__).resolve().parents[2] / "tools/generate_software_control_replay.py"
         main = runpy.run_path(str(source))["main"]
@@ -41,3 +48,19 @@ class SoftwareControlReplayTests(unittest.TestCase):
                 main([])
             self.assertEqual(replay_path.read_text(encoding="utf-8"), replay)
             self.assertEqual(fixture_path.read_text(encoding="utf-8"), fixture)
+
+    def test_unencodable_label_cannot_partly_replace_generated_outputs(self):
+        source = Path(__file__).resolve().parents[2] / "tools/generate_software_control_replay.py"
+        main = runpy.run_path(str(source))["main"]
+        row = dict(label="bad\ud800", request="0x1", input_top="aa", input_payload=None, response="01")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(main.__globals__, R=Path(tmp)):
+            evidence_path = Path(tmp) / "reports/software-controls-replay-original-rea.json"
+            evidence_path.parent.mkdir()
+            evidence = {"evidence_id": "synthetic", "normalized_result": {
+                "frames": [{"data": json.dumps({"records": [row]})}],
+            }}
+            evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "invalid replay label"):
+                main([])
+            self.assertFalse(evidence_path.with_name("software-controls-replay-original.json").exists())
+            self.assertFalse((Path(tmp) / "src/nvidia/tests/fixtures/software_controls.rs").exists())

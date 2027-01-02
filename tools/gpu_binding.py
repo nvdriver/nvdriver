@@ -425,12 +425,13 @@ def parse_smi_row(out, bdf):
     if want is None:
         return None
     for line in out.splitlines():
-        if "," not in line:
-            continue
         fields = [field.strip() for field in line.split(",", 2)]
         if len(fields) != 3:
             continue
         bus, used, name = fields
+        # nvidia-smi quotes names that contain commas; keep the commas, drop only the outer quotes.
+        if len(name) > 1 and name[0] == name[-1] == '"':
+            name = name[1:-1]
         if normalize_bdf(bus) == want:
             try:
                 used_mib = int(used)

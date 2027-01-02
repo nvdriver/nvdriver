@@ -1500,6 +1500,18 @@ class GpuBindingTests(unittest.TestCase):
         self.assertIsNone(row_na["memory_used_mib"])
         self.assertEqual(row_na["memory_used_raw"], "[N/A]")
 
+    def test_parse_smi_row_quoted_name_and_stray_quote_stay_per_line(self) -> None:
+        quoted = '00000000:1A:00.0, 3, "Tesla V100, SXM2"'
+        self.assertEqual(gpu_binding.parse_smi_row(quoted, "0000:1a:00.0")["name"], "Tesla V100, SXM2")
+        stray = '00000000:1A:00.0, 0, "Tesla V100\n00000000:B3:00.0, 7, Tesla V100-SXM2-32GB'
+        row_b3 = gpu_binding.parse_smi_row(stray, "0000:b3:00.0")
+        self.assertEqual(row_b3["memory_used_mib"], 7)
+        self.assertEqual(row_b3["name"], "Tesla V100-SXM2-32GB")
+
+    def test_parse_smi_row_unquoted_name_with_comma_is_kept(self) -> None:
+        row = gpu_binding.parse_smi_row('00000000:1A:00.0, 3, Tesla V100, SXM2', "0000:1a:00.0")
+        self.assertEqual(row["name"], "Tesla V100, SXM2")
+
 
 @contextlib.contextmanager
 def kmsg(log: str):

@@ -111,6 +111,15 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "review-only"):
             db.rows(dict(data, review_only=True), "AD102")
 
+    def test_reserved_chip_name_rejected(self):
+        with self.assertRaisesRegex(ValueError, "CHIPS is reserved"):
+            db.chip_ids({"chips": {"CHIPS": []}, "chip_ids": {"CHIPS": 0x192}})
+
+    def test_unknown_engine_kind_rejected_when_rendering(self):
+        data = {"chips": {"AD102": [["CLASS", 1, "ENG_UNKNOWN", None]]}, "engine_types": {}}
+        with self.assertRaisesRegex(ValueError, "unknown engine kind 'ENG_UNKNOWN'"):
+            db.rows(data, "AD102")
+
 
 if __name__ == "__main__":
     unittest.main()
