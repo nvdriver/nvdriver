@@ -17165,9 +17165,7 @@ pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
     };
     // SAFETY: no engine is borrowed any more, and the lock is still held.
     unsafe { crate::rmapi_engine::schedule_pgraph_rc_batch(gpu_id, runtime_gen, &mut faults) };
-    if let Some(delay_ms) = poll_schedule {
-        crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, delay_ms);
-    }
+    crate::rmapi_engine::apply_poll_schedule(gpu_id, poll_schedule);
 }
 
 /// Services pending PFIFO/PGRAPH interrupts on `gpu_id` (used by the deferred PGRAPH RC
@@ -17220,7 +17218,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             false
         };
         let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
-        let (eng_runtime_gen, pci_for_note, refresh_ok, poll_schedule) = {
+        let (eng_runtime_gen, pci_for_note, refresh_ok, poll_outcome) = {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             let deferred_rearm = crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
             let mut refresh_ok = true;
@@ -17245,15 +17243,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
                 // Linux IRQ owner never races with polled PFIFO/PGRAPH servicing.
                 refresh_ok = eng.arm_pgraph_irq_capturing(Some(&mut follow_up_faults));
             }
-            let poll_schedule = if refresh_ok {
-                engines.plan_poll_for_gpu(gpu_id, poll_outcome)
-            } else {
-                None
-            };
             let (gen_val, pci_val) = engines
                 .by_gpu_mut(gpu_id)
                 .map_or((0, core::ptr::null_mut()), |e| (e.runtime_gen, e.pci));
-            (gen_val, pci_val, refresh_ok, poll_schedule)
+            (gen_val, pci_val, refresh_ok, poll_outcome)
         };
         crate::rmapi_engine::schedule_pgraph_rc_batch(
             gpu_id,
@@ -17262,9 +17255,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         );
         // When IRQ refresh or quiesced rearm fails, `defer_irq_refresh_retry` owns the single
         // bounded delayed retry schedule (`10 ms` -> `1000 ms`, pausing during GR reset and
-        // stopping on PCI removal). Skip `request_pgraph_rc_poll` in that case so an earlier
-        // immediate/`1 ms`/`5 ms` RC poll cannot override `defer_irq_refresh_retry`'s deadline
-        // via `time_before` in `nv_rs_rmapi_pgraph_rc_request_poll_delayed`.
+        // stopping on PCI removal). Only plan and apply `poll_outcome` when both succeed so no
+        // competing immediate/`1 ms`/`5 ms` RC poll can override `defer_irq_refresh_retry`'s
+        // deadline via `time_before`, and unissued plans never advance `io_error_poll_retries`.
         let rearm_ok = if !refresh_ok {
             if irq_quiesced {
                 // `live_irq_mask` only masks managed PFIFO/PGRAPH bits; when refresh fails
@@ -17282,10 +17275,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         } else {
             true
         };
-        if rearm_ok
-            && let Some(delay_ms) = poll_schedule
-        {
-            crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, delay_ms);
+        if rearm_ok {
+            let schedule = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                .plan_poll_for_gpu(gpu_id, poll_outcome);
+            crate::rmapi_engine::apply_poll_schedule(gpu_id, schedule);
         }
     }
 }

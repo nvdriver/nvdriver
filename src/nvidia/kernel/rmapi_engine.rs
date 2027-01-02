@@ -3266,23 +3266,41 @@ pub(crate) fn request_pgraph_rc_poll(gpu_id: u32, delay_ms: Option<u32>) {
     }
 }
 
+/// Follow-up RC worker poll schedule returned by [`LiveEngine::plan_poll_for_outcome`].
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PollSchedule {
+    None,
+    Immediate,
+    Delayed(u32),
+}
+
+/// Applies a [`PollSchedule`] to the per-GPU RC poll workqueue.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn apply_poll_schedule(gpu_id: u32, schedule: PollSchedule) {
+    match schedule {
+        PollSchedule::None => {}
+        PollSchedule::Immediate => request_pgraph_rc_poll(gpu_id, None),
+        PollSchedule::Delayed(delay_ms) => request_pgraph_rc_poll(gpu_id, Some(delay_ms)),
+    }
+}
+
 impl LiveEngine {
-    /// Plans the RC worker follow-up poll (`Some(delay_ms)` where `None` is immediate and
-    /// `Some(ms)` is delayed) for `outcome`, bounding consecutive
+    /// Plans the RC worker follow-up poll for `outcome`, bounding consecutive
     /// [`PfifoPollOutcome::RetryableIoError`] polls to `5 ms` for the first
     /// `MAX_IO_ERROR_POLL_FAST_RETRIES` attempts and `1000 ms` thereafter so a persistent
     /// PRI fault (e.g. unstarted Pascal GR0/FECS returning `0xbadf1201`) cannot spin the RC
     /// worker at 200 Hz. Only a clean [`PfifoPollOutcome::Complete`] drain resets the streak.
     #[cfg(not(nv_rs_edu_guest))]
-    pub(crate) fn plan_poll_for_outcome(&mut self, outcome: PfifoPollOutcome) -> Option<Option<u32>> {
+    pub(crate) fn plan_poll_for_outcome(&mut self, outcome: PfifoPollOutcome) -> PollSchedule {
         match outcome {
             // Yield via a 1 ms delayed poll so a continuously reasserting PGRAPH source
             // with `live_pci_irq=0` cannot spin the RC worker unboundedly.
-            PfifoPollOutcome::BudgetExhausted => Some(Some(1)),
+            PfifoPollOutcome::BudgetExhausted => PollSchedule::Delayed(1),
             // Capacity-aware follow-up: `nv_rs_pgraph_rc_work_fn` only polls when
             // `(count + reserved) < RING_CAP`, so a full RC ring waits until capacity
             // frees while a full local 8-entry batch resumes cleanly after flushing.
-            PfifoPollOutcome::Deferred => Some(None),
+            PfifoPollOutcome::Deferred => PollSchedule::Immediate,
             PfifoPollOutcome::RetryableIoError => {
                 let next = self
                     .io_error_poll_retries
@@ -3294,11 +3312,11 @@ impl LiveEngine {
                 } else {
                     IO_ERROR_POLL_SLOW_RETRY_DELAY_MS
                 };
-                Some(Some(delay_ms))
+                PollSchedule::Delayed(delay_ms)
             }
             PfifoPollOutcome::Complete => {
                 self.io_error_poll_retries = 0;
-                None
+                PollSchedule::None
             }
         }
     }
@@ -3311,9 +3329,11 @@ impl LiveEnginePool {
         &mut self,
         gpu_id: u32,
         outcome: PfifoPollOutcome,
-    ) -> Option<Option<u32>> {
-        self.by_gpu_mut(gpu_id)
-            .and_then(|eng| eng.plan_poll_for_outcome(outcome))
+    ) -> PollSchedule {
+        match self.by_gpu_mut(gpu_id) {
+            Some(eng) => eng.plan_poll_for_outcome(outcome),
+            None => PollSchedule::None,
+        }
     }
 }
 
@@ -4146,9 +4166,8 @@ impl LiveEngine {
         if let Some(faults) = faults {
             faults.set_gpu_id(self.gpu_id);
             let outcome = self.service_interrupts_outcome(faults);
-            if let Some(delay_ms) = self.plan_poll_for_outcome(outcome) {
-                request_pgraph_rc_poll(self.gpu_id, delay_ms);
-            }
+            let schedule = self.plan_poll_for_outcome(outcome);
+            apply_poll_schedule(self.gpu_id, schedule);
         }
     }
 
@@ -48103,7 +48122,11 @@ mod tests {
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn plan_poll_for_outcome_backs_off_repeated_io_errors_and_resets_on_complete() {
-        let mut eng = LiveEngine::new();
+        let mut pool = LiveEnginePool::new();
+        let gpu_id = 0x7791u32;
+        pool.engines[0].gpu_id = gpu_id;
+        pool.engines[0].active = true;
+
         for attempt in 1..=(MAX_IO_ERROR_POLL_FAST_RETRIES + 2) {
             let expected = if attempt <= MAX_IO_ERROR_POLL_FAST_RETRIES {
                 IO_ERROR_POLL_RETRY_DELAY_MS
@@ -48111,30 +48134,40 @@ mod tests {
                 IO_ERROR_POLL_SLOW_RETRY_DELAY_MS
             };
             assert_eq!(
-                eng.plan_poll_for_outcome(PfifoPollOutcome::RetryableIoError),
-                Some(Some(expected))
+                pool.plan_poll_for_gpu(gpu_id, PfifoPollOutcome::RetryableIoError),
+                PollSchedule::Delayed(expected)
             );
         }
 
-        // Interleaved BudgetExhausted / Deferred ticks must NOT wipe the slow backoff streak.
+        // Interleaved BudgetExhausted / Deferred ticks must preserve their schedules (including
+        // Immediate for Deferred through LiveEnginePool::plan_poll_for_gpu) and must NOT wipe
+        // the slow backoff streak.
         assert_eq!(
-            eng.plan_poll_for_outcome(PfifoPollOutcome::BudgetExhausted),
-            Some(Some(1))
+            pool.plan_poll_for_gpu(gpu_id, PfifoPollOutcome::BudgetExhausted),
+            PollSchedule::Delayed(1)
         );
         assert_eq!(
-            eng.plan_poll_for_outcome(PfifoPollOutcome::Deferred),
-            Some(None)
+            pool.plan_poll_for_gpu(gpu_id, PfifoPollOutcome::Deferred),
+            PollSchedule::Immediate
         );
         assert_eq!(
-            eng.plan_poll_for_outcome(PfifoPollOutcome::RetryableIoError),
-            Some(Some(IO_ERROR_POLL_SLOW_RETRY_DELAY_MS))
+            pool.plan_poll_for_gpu(gpu_id, PfifoPollOutcome::RetryableIoError),
+            PollSchedule::Delayed(IO_ERROR_POLL_SLOW_RETRY_DELAY_MS)
         );
 
         // Only a clean Complete drain resets backoff back to fast 5 ms retries.
-        assert_eq!(eng.plan_poll_for_outcome(PfifoPollOutcome::Complete), None);
         assert_eq!(
-            eng.plan_poll_for_outcome(PfifoPollOutcome::RetryableIoError),
-            Some(Some(IO_ERROR_POLL_RETRY_DELAY_MS))
+            pool.plan_poll_for_gpu(gpu_id, PfifoPollOutcome::Complete),
+            PollSchedule::None
+        );
+        assert_eq!(
+            pool.plan_poll_for_gpu(gpu_id, PfifoPollOutcome::RetryableIoError),
+            PollSchedule::Delayed(IO_ERROR_POLL_RETRY_DELAY_MS)
+        );
+        // Unknown/unregistered GPU returns PollSchedule::None.
+        assert_eq!(
+            pool.plan_poll_for_gpu(0xdead, PfifoPollOutcome::Deferred),
+            PollSchedule::None
         );
     }
 
@@ -48292,6 +48325,8 @@ mod tests {
             });
         }
         assert!(take_irq_rearm_after_gr_reset(gpu_id));
+        // Failed rearms must not have advanced `io_error_poll_retries` without issuing a poll.
+        assert_eq!(pool.engines[0].io_error_poll_retries, 0);
 
         // Cleanup shared static test state.
         register_live_irq_handle(gpu_id, core::ptr::null_mut());
