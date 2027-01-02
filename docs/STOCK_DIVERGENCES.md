@@ -7754,6 +7754,24 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/vfe_eval.rs` (`evaluate`, `boot_uv`; comment `Stock divergence SD-5563`).
 - **Status:** open.
 
+### SD-5581: one number of the added notebook equation is 0, and a listed board without the equations is refused
+
+- **Stock:** `_nv051029rm` of 580.178.04 adds equation `0x94` on six notebook boards (GTX 1070 and 1080 class). It makes the
+  equation in memory on the stack and writes its limits, `c0` and `c1`, but never `c2`. The PMU gets what that memory held
+  before. `_nv051029rm` and `_nv051030rm` stop at an equation that is missing and leave the changes that they made before it.
+- **nvdriver:** `c2` is 0. This is our choice, not a number of stock. The voltage is then 377.5 mV less 0.18125 mV for each
+  unit of the speed fuse. A board of the lists that lacks one of the equations has no V/F tables (`NOT_SUPPORTED`).
+  A listed notebook board whose VBIOS table ends before row `0x94` is refused too; stock can add the equation after the
+  end of the table.
+- **Why:** there is no number of stock to copy, and with 0 the other two numbers give a line that stays useful between its
+  limits (12.5 and 68.75 mV). Half of the changes would give wrong voltages. All 29 known VBIOS images of these boards have
+  all the equations.
+- **Stock's likely reason:** Guess: the memory is usually 0, so nobody saw it.
+- **Suspect it when:** the voltage of a notebook GTX 1070 or 1080 is different from the one with stock at the same clock.
+- **Code:** `src/nvidia/src/gpu/gp107_vfe_boards.rs` (`BoardEquations::of`, `BoardEquations::apply`; comments
+  `Stock divergence SD-5581`).
+- **Status:** open.
+
 ### SD-5281: `gp10x_fan` refuses unexercised VBIOS Fan Cooler v1.0 / Fan Policy v1.0 flags and fan-stop fields
 - **Stock (with source):** In 580.178.04 RM (`OBJFAN` / `FAN_COOLER_ACTIVE_PWM_TACH_CORR` / `FAN_POLICY_IIR_TJ_FIXED_DUAL_SLOPE_PWM`, corroborated against `NVIDIA/open-gpu-doc` `BIOS-Information-Table.html`, Nouveau `nvkm/subdev/bios/fan.c`, and the GP102 GTX 1080 Ti original-driver mmiotrace `reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt` L779229-L779518 and L780056-L780353), stock parses general Fan Cooler v1.0 flags, non-unity scaling (`!= 0x1000`), sub-100% `max_fan_pwm_pct` (`maxFanPwm`), and semi-passive fan-stop policy fields (`+0x21..+0x30`, `fanStopPowerTopologyIdx`, `+0x32..+0x34`) and builds the corresponding PMU `UNIT_FAN` (`0x12`) class `0x16`/`0x17` payloads.
 - **nvdriver:** `gp10x_fan::FanTables::from_rom` fails closed with `Err(FanRefusal::CoolerEntry)` when cooler `flags0 != 0`, `max_fan_pwm_pct != 100`, `scaling != 0x1000`, or `pwm_min_pct > pwm_max_pct`, and fails closed with `Err(FanRefusal::FanStopUnsupported)` when any semi-passive fan-stop byte (`+0x21..+0x30`, `+0x32..+0x34`) is non-zero or `fan_stop_power_topology_idx != 0xff`.
@@ -7762,3 +7780,4 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a GP10x board with a valid VBIOS Fan Cooler v1.0 / Fan Policy v1.0 table (such as a 0-dB semi-passive AIB card or a board with non-unity PWM scaling or `max_fan_pwm_pct < 100`) returns `Err(FanRefusal::CoolerEntry)` or `Err(FanRefusal::FanStopUnsupported)` from `gp10x_fan::FanTables::from_rom`.
 - **Code:** `src/nvidia/src/gpu/gp10x_fan.rs` (`parse_cooler` ~L253 and `parse_policy` ~L386, comments `stock divergence SD-5281`).
 - **Status:** open (standalone `no_std` library module; not yet wired into live PMU upload or run on hardware).
+||||||| 4351ca48f

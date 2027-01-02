@@ -3083,14 +3083,12 @@ static inline void nv_rs_pool_claim_release_locked(enum nv_rs_pool_kind kind, u6
     }
 }
 
+/* The Dual MIT/GPL EDU guest checks WC in the linear map, vmap and user mappings (SD-5243). */
 static inline bool nv_rs_pat_wc_supported(void)
 {
-#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL)
-#ifdef KBUILD_MODNAME
-    return false; /* pat_enabled() is EXPORT_SYMBOL_GPL */
-#else
+#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL) && \
+    (!defined(KBUILD_MODNAME) || defined(NV_RS_PCI_TEST_EDU))
     return pat_enabled();
-#endif
 #else
     return false;
 #endif
@@ -4386,8 +4384,8 @@ bool nv_rs_rmapi_os_pages_uc(struct page **pages, u64 count)
 }
 bool nv_rs_rmapi_os_pages_wc(struct page **pages, u64 count)
 {
-#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL)
-    return false; /* pat_enabled() is EXPORT_SYMBOL_GPL */
+#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL) && defined(NV_RS_PCI_TEST_EDU)
+    return nv_rs_pat_wc_supported() && count <= INT_MAX && set_pages_array_wc(pages, (int)count) == 0;
 #else
     (void)pages;
     (void)count;
@@ -6544,10 +6542,19 @@ EXPORT_SYMBOL(nv_rs_rmapi_register_external_sgt);
  * so `vm_insert_pages` avoids per-page compound folio refcount RMWs. */
 static struct page *nv_rs_alloc_zeroed_order(unsigned int order, gfp_t base_gfp)
 {
+#ifdef NV_RS_PCI_TEST_EDU
+    /* The guest exercises multi-page contiguous DMA and frees the pages individually. */
+    struct page *head = alloc_pages(base_gfp | __GFP_ZERO, order);
+
+    if (head && order > 0)
+        split_page(head, order);
+    return head;
+#else
     /* Non-GPL: split_page() is EXPORT_SYMBOL_GPL; only allocate order-0 pages. */
     if (order > 0)
         return NULL;
     return alloc_page(base_gfp | __GFP_ZERO);
+#endif
 }
 
 static void nv_rs_rmapi_unreserve_alloc_parts(u64 page_res, u64 map_pages,
@@ -7569,12 +7576,12 @@ void nv_rs_rmapi_os_release_retained(u64 token)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
 }
 
-/* Write-combined protection for `prot`. x86 uses pgprot_noncached() because pgprot_writecombine() is
+/* Write-combined protection for `prot`. Production x86 uses pgprot_noncached() because pgprot_writecombine() is
  * EXPORT_SYMBOL_GPL there; other architectures keep true write-combining (on arm64 pgprot_noncached()
  * selects Device-nGnRnE, which disables write merging and requires strict alignment). */
 static pgprot_t nv_rs_rmapi_wc_prot(pgprot_t prot)
 {
-#ifdef CONFIG_X86
+#if defined(CONFIG_X86) && !defined(NV_RS_PCI_TEST_EDU)
     return pgprot_noncached(prot);
 #else
     return pgprot_writecombine(prot);

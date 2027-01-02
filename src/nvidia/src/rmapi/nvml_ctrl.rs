@@ -9948,7 +9948,8 @@ fn prom_board_listed_image<R: FnMut(u32) -> Option<u32>>(
     }))
 }
 
-fn board_listed_fields(
+/// The rule of [`prom_board_listed`] for a BIT `'i'` token at `info`. A `?` in a name is any character.
+pub(crate) fn board_listed_fields(
     info: u32,
     build: u32,
     boards: &[(&[u8], u32)],
@@ -9960,6 +9961,9 @@ fn board_listed_fields(
         }
         let mut same = true;
         for (index, expected) in name.iter().enumerate() {
+            if *expected == b'?' {
+                continue;
+            }
             let at = info
                 + if index < 8 {
                     0x34 + index as u32
