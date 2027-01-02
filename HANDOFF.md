@@ -4,6 +4,26 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-AA. RTX 4090: native GSP-RM 620.73.04 and 580 mode on hardware (2026-12-27 UTC, branch `feat/gsp620-rtx4090`)
+
+- **Machine:** single-GPU desktop, AD102 `10de:2684`, kernel 7.3.0-23-generic, stock open module 620.73.04. BAR1 was
+  256 MiB, which the trial refuses; Resizable BAR in the firmware setup made it 32 GiB (`enable_resizable_bar=0` kept).
+- **Build:** git `50418539`-dirty (uncommitted build, test and doc changes, no driver code), module sha256 `fee57e34`,
+  the same file in both runs. No new taint bit and no stuck task in either; stock came up normally after each restart.
+- **620.73.04 `[O]`, replacement driver (`GSP_RM=620.73.04`, run-20261227-195933), against stock 620.73.04:**
+  - GSP-RM booted (`GSP_INIT` status 0), kernel-side RM up, GPU published. `nvidia-smi` / `-L` / `-q`, the `cuda_basic`
+    round trip, the CUDA parity suite and three benchmark runs passed.
+  - Parity suite: all 81 fields equal, `total_mem` included, except `pageable_memory_access` (0, stock 1; `nvidia-smi -q`
+    shows the same gap as Addressing Mode `None`, stock `HMM`).
+  - GPU_UPTIME (`0x20800102` index `0x1c`): `nvidia-smi -q` printed `GPU Uptime : 23 seconds` 24 s after the first open
+    began. 620.73.04 only; 621.73.03 stays offline only.
+  - Benchmark medians against stock (which ran under the desktop): -3.7 % PCIe D2H, -2.2 % H2D, 4.6 % slower eager
+    launch, the rest equal or up to 1.9 % better. The three deficits lie outside stock's three-run range.
+  - The trial printed `result=fail` only for `fb_stats rc=2`: `FB_STATS_GET` (`0x2080132f`) returns `0xffff`, the known gap
+    of `docs/FIELD-REPORT-rtx-4090-ad102-615-2.md`. The probe's other two queries answered.
+- **580.178.04 `[O]` (run-20261227-194818):** every step passed. Its reference was stock 620.73.04, so it is no
+  same-release comparison. It ran by accident: sudo-rs 0.2.1 ignores `sudo GSP_RM=...` with a warning.
+
 ## 0-Z. Incident on `dellgpu`: 4th & 5th `GHES: Fatal hardware error` (`0000:00:02.0` Completion Timeout `0x4000`) during GV100 PMU `VOLT_SET_VOLTAGE` (2026-12-09 UTC)
 
 - **Forensic evidence (`/var/lib/systemd/pstore/7717404619948687363/dmesg.txt`, `/var/lib/systemd/pstore/7717418011656716291/dmesg.txt`, live-fsynced `reports/vfio-guest-0000_08_00_0-rust.log`, GV100 PMU ucode `gv100.fw` rec 66, stock `580.196.07` `0x2080b205`/`0x2080b202`):**

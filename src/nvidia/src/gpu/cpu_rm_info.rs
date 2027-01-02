@@ -25,7 +25,8 @@
 //!
 //! `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (subdevice_ctrl_gpu_kernel.c `getGpuInfos`): `DMABUF_CAPABILITY` (0x3d) is YES
 //! when `osDmabufIsSupported()` (`CONFIG_DMA_SHARED_BUFFER`; nvidia_rs always builds its dma-buf exporter, so the
-//! kernel has it) and the CPU is not ppc64le; `GPU_CXL_DEVICE` (0x48, added in 620) is NO (0) on PCIe GPUs.
+//! kernel has it) and the CPU is not ppc64le; `GPU_CXL_DEVICE` (0x48, added in 620) is NO (0) on PCIe GPUs;
+//! `GPU_UPTIME` (0x1c, not in 580) is the whole seconds since the GPU's init (`gpuInitUptimeValueUs`).
 //! `COMPR_BIT_BACKING_COPY_TYPE` (0x45) is PHYSICAL (0) unless the GPU is virtual or the kernel-side memory manager
 //! has `bUseVirtualCopyOnSuspend`, which its HAL init (`g_mem_mgr_nvoc.c`, PF_KERNEL_ONLY branch, the same in 580.178.04
 //! and 620.85.02) clears for TU10x, GA100, GA10x and AD10x. GSP-RM's own answer is VIRTUAL (1) on GA102 (stock
@@ -34,6 +35,7 @@
 
 use super::bar0_poll::is_pri_fault_word;
 use super::chip_arch::{ArchFamily, MmuFormat};
+use crate::rmapi::r620_translate::GPU_INFO_INDEX_GPU_UPTIME;
 
 /// The registers the CPU-RM reads from PCI config space for the link-capability and
 /// link-control/status indices (`kbifControlGetPCIEInfo`, `kernel_bif.c:1256-1312, 1583-1675`).
@@ -285,8 +287,23 @@ pub const fn gpu_info_base_index(raw: u32) -> u32 {
     raw & GPU_INFO_INDEX_MASK
 }
 
-/// As [`patch_bus_info_list`] for `NV2080_CTRL_CMD_GPU_GET_INFO_V2`.
-pub fn patch_gpu_info_list(list: &mut [u8], at: usize, count: usize, family: Option<ArchFamily>) {
+/// The CPU-RM's answer for `GPU_UPTIME` (`index` is the base index), `None` for any other index. Not part of
+/// [`gpu_info`], which also answers lists that never reach GSP-RM: a GSP-RM without the index has to go on refusing it.
+pub const fn gpu_uptime_info(index: u32, uptime_s: u32) -> Option<u32> {
+    match index {
+        GPU_INFO_INDEX_GPU_UPTIME => Some(uptime_s),
+        _ => None,
+    }
+}
+
+/// As [`patch_bus_info_list`] for `NV2080_CTRL_CMD_GPU_GET_INFO_V2`, with `GPU_UPTIME` from [`gpu_uptime_info`].
+pub fn patch_gpu_info_list(
+    list: &mut [u8],
+    at: usize,
+    count: usize,
+    family: Option<ArchFamily>,
+    uptime_s: u32,
+) {
     for i in 0..count {
         let Some(off) = i.checked_mul(8).and_then(|o| o.checked_add(at)) else {
             return;
@@ -298,7 +315,8 @@ pub fn patch_gpu_info_list(list: &mut [u8], at: usize, count: usize, family: Opt
             return;
         }
         let index = gpu_info_base_index(crate::le::idx::u32(entry, 0));
-        if let Some(v) = gpu_info(index, family) {
+        let uptime = gpu_uptime_info(index, uptime_s);
+        if let Some(v) = uptime.or_else(|| gpu_info(index, family)) {
             put(entry, v);
         }
     }

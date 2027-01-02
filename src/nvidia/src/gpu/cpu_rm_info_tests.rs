@@ -84,11 +84,25 @@ fn indices_left_to_gsp_rm_and_config_space_not_read_without_need() {
 fn gpu_info_dmabuf_capability() {
     let entries = [(0x37, 1), (0x3d, 0), (0x3a, 0), (0x48, 0xdead)];
     let mut b = list(&entries);
-    patch_gpu_info_list(&mut b, 4, entries.len(), None);
+    patch_gpu_info_list(&mut b, 4, entries.len(), None, 42);
     assert_eq!(
         (data(&b, 0), data(&b, 1), data(&b, 2), data(&b, 3)),
         (1, 1, 0, 0)
     );
+}
+
+#[test]
+fn gpu_info_uptime_is_the_cpu_rms_and_never_answered_without_gsp_rm() {
+    let entries = [(0x1c, 0), (0x48, 7), (0x8000_001c, 99)];
+    let mut b = list(&entries);
+    patch_gpu_info_list(&mut b, 4, entries.len(), None, 42);
+    assert_eq!((data(&b, 0), data(&b, 1), data(&b, 2)), (42, 0, 42));
+    // 580 GSP-RM refuses the index: neither the host resolver nor the info cache may answer it
+    assert_eq!(gpu_info(0x1c, None), None);
+    assert!(!crate::gpu::rm_ctrl_cache::is_cacheable_info_index(
+        0x2080_0102,
+        0x1c
+    ));
 }
 
 #[test]
@@ -106,7 +120,7 @@ fn gpu_info_compr_bit_backing_copy_type_is_physical_on_turing_to_ada() {
     ] {
         let entries = [(0x3b, 0), (0x45, 1), (0x0100_0045, 1), (0x8000_0045, 1)];
         let mut b = list(&entries);
-        patch_gpu_info_list(&mut b, 4, entries.len(), family);
+        patch_gpu_info_list(&mut b, 4, entries.len(), family, 42);
         assert_eq!(
             (data(&b, 0), data(&b, 1), data(&b, 2), data(&b, 3)),
             (0, want, want, want),

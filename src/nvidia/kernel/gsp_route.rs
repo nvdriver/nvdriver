@@ -3349,6 +3349,20 @@ fn class_list_v2(g: &mut Ga10xGpu, client: u32, object: u32, v2: &mut [u8]) -> R
     r
 }
 
+/// Complete the CPU-RM entries only after GSP-RM accepts the control and copies its parameters back.
+fn route_control_copyback(
+    g: &Ga10xGpu,
+    cmd: u32,
+    params: &mut [u8],
+    reply: Result<(u32, bool), (i32, bool)>,
+) -> Option<Result<bool, u32>> {
+    let result = fw::route_control_copyback(reply, params.len());
+    if result == Some(Ok(true)) {
+        answer_cpu_rm_entries(g, cmd, params);
+    }
+    result
+}
+
 #[inline(never)]
 fn project_580_classes(g: &Ga10xGpu, node: &Node, file_owner: u64, owner: u64, top: &[u8]) -> bool {
     !g.gmc()
@@ -3394,7 +3408,9 @@ fn answer_cpu_rm_entries(g: &Ga10xGpu, cmd: u32, v2: &mut [u8]) {
         0x2080_1823 => {
             cpu_rm_info::patch_bus_info_list(v2, 4, n, g.boot_id().arch_family(), || g.link_caps())
         }
-        0x2080_0102 => cpu_rm_info::patch_gpu_info_list(v2, 4, n, g.boot_id().arch_family()),
+        0x2080_0102 => {
+            cpu_rm_info::patch_gpu_info_list(v2, 4, n, g.boot_id().arch_family(), g.uptime_s())
+        }
         _ => {}
     }
 }
@@ -6352,7 +6368,7 @@ pub(crate) fn pre_for_file(
     if cmd == 0x0080_1812 && control_reply_may_mutate(r) {
         mark_default_vaspace_set(m_slot);
     }
-    let copied_back = match fw::route_control_copyback(r, params.len()) {
+    let copied_back = match route_control_copyback(g, cmd, params, r) {
         Some(Ok(copied)) => copied,
         Some(Err(st)) => {
             if control_reply_may_mutate(r) {
@@ -6493,7 +6509,6 @@ pub(crate) fn pre_for_file(
         if cmd == nv_rs_core::rmapi::ctrl_ext5::CMD_MC_0808 && m.class == 0x2080 && !g.gmc() {
             bios_sku_info_r620_on_580(|| node.negotiated_major(file_owner), params);
         }
-        answer_cpu_rm_entries(g, cmd, params);
         answer_cpu_rm_device_dma(node, m_slot, cmd, params);
         g.rm_ctrl_cache
             .note_answer(m.class, cmd, cache_key_before, 0, Some(params));
@@ -18543,6 +18558,73 @@ mod tests {
         assert_eq!(channel_host_page(0x11e00, 0x10000), Some((1, 0x1e00)));
         assert_eq!(channel_host_page(0, 0), None);
         assert_eq!(channel_host_page(0, 0x1800), None);
+    }
+
+    #[test]
+    fn gmc_gpu_info_uptime_requires_accepted_copyback() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::profile;
+
+        const CMD: u32 = 0x2080_0102;
+        fn reply(function: u32, request: &mut [u8]) -> usize {
+            assert_eq!(function, fw::function::GSP_RM_CONTROL);
+            assert_eq!(rd(request, 8), CMD);
+            assert_eq!(rd(request, H + 4), 0x1c);
+            let (status, size) = match rd(request, H + 8) {
+                99 => (0, 588),
+                98 => (0, 12),
+                97 => (ST_NOT_SUPPORTED, 588),
+                _ => panic!("unexpected request"),
+            };
+            let mut data = [0u8; 588];
+            wr(&mut data, 0, 1);
+            wr(&mut data, 4, 0x1c);
+            wr(&mut data, 8, 55);
+            let response = control_reply(CMD, status, &data[..size]);
+            request[..response.len()].copy_from_slice(&response);
+            response.len()
+        }
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                profile::select(None);
+            }
+        }
+        let _reset = Reset;
+        let (gpu, owner, client, subdev) = (0x0007_0a07, 0x7797, 0xc1e0_0f08, 0x2080_0f08);
+        for release in ["620.73.04", "621.73.03"] {
+            let index = profile::PROFILES.iter().position(|p| p.version == release);
+            assert!(index.is_some(), "{release}");
+            profile::select(index);
+            crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+                gsp.gmc = true;
+                gsp.test_gmc_reply = Some(reply);
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let _clock = crate::ga10x_gsp::TestClockGuard::set(37_500_000_000);
+                    for (object, parent, class) in [(client, 0, CLASS_ROOT), (subdev, client, 0x2080)] {
+                        assert!(add(Mirror { gpu, owner, client, object, parent, class, ..EMPTY }));
+                    }
+                    let mut node = Node::new();
+                    for (input, handled, status, value) in [
+                        (99, Some(0), 0, 37),
+                        (98, Some(0), ST_INVALID_STATE, 98),
+                        (97, None, 0, 97),
+                    ] {
+                        let mut params = [0u8; 588];
+                        wr(&mut params, 0, 1);
+                        wr(&mut params, 4, 0x1c);
+                        wr(&mut params, 8, input);
+                        assert_eq!(
+                            control_through_pre(&mut node, (client, owner), subdev, CMD, &mut params, &mut []),
+                            (handled, status)
+                        );
+                        assert_eq!(rd(&params, 8), value);
+                    }
+                    drop_client(gpu, client);
+                });
+            });
+        }
     }
 
     #[test]

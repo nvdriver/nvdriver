@@ -2134,12 +2134,8 @@ pub fn gpu_info_v2_fill_r620_only(plan: &GpuInfoV2Plan, r620_out: &mut [u8], upt
                 4 + i * 8,
                 raw_idx & !GPU_INFO_INDEX_FORWARD_TO_PHYSICAL,
             );
-            let data = if base_idx == GPU_INFO_INDEX_GPU_UPTIME {
-                uptime_s
-            } else {
-                0
-            };
-            wr32(r620_out, 4 + i * 8 + 4, data);
+            let uptime = crate::gpu::cpu_rm_info::gpu_uptime_info(base_idx, uptime_s);
+            wr32(r620_out, 4 + i * 8 + 4, uptime.unwrap_or(0));
         }
         i += 1;
     }
