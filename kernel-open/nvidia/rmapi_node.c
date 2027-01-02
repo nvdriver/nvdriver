@@ -12245,6 +12245,7 @@ struct nv_rs_aer_peer_recovery_slot {
      * sleep. `stop_seq` tells a later stop from the one that a restart belongs to. */
     bool restart_owed;
     u16 stop_seq;
+    unsigned int stops_in_progress;
     u32 gpu_id;
     unsigned int generation;
     unsigned int retries;
@@ -12280,6 +12281,12 @@ static void nv_rs_aer_queue_quiesce_rollback(u32 peer_gpu_id, u64 quiesce_seq)
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
+static void nv_rs_aer_advance_stop_seq(struct nv_rs_aer_peer_recovery_slot *rec)
+{
+    if (++rec->stop_seq == 0)
+        rec->stop_seq = 1;
+}
+
 /* Returns the stop's sequence when the restart was not owed before, otherwise 0. The caller holds the node's
  * runtime_start_users reference. */
 static u16 nv_rs_aer_note_restart_owed(int slot, u32 peer_gpu_id)
@@ -12296,8 +12303,8 @@ static u16 nv_rs_aer_note_restart_owed(int slot, u32 peer_gpu_id)
         rec->gpu_id = peer_gpu_id;
         rec->generation = node->generation;
         rec->restart_owed = true;
-        if (++rec->stop_seq == 0)
-            rec->stop_seq = 1;
+        rec->stops_in_progress++;
+        nv_rs_aer_advance_stop_seq(rec);
         if (!owed)
             seq = rec->stop_seq;
     }
@@ -12307,14 +12314,38 @@ static u16 nv_rs_aer_note_restart_owed(int slot, u32 peer_gpu_id)
     return seq;
 }
 
-static void nv_rs_aer_clear_restart_owed(int slot, u16 seq)
+/* Keep restart ownership across the entire bounded stop, including the
+ * interval before runtime_lock is acquired. Invalidate snapshots taken
+ * during preparation once the stop has actually been posted. */
+static void nv_rs_aer_finish_peer_stop(int slot, u16 seq, bool posted)
 {
+    struct nv_rs_aer_peer_recovery_slot *rec = &nv_rs_aer_peer_recovery[slot];
     unsigned long flags;
 
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
-    if (nv_rs_aer_peer_recovery[slot].stop_seq == seq &&
-        !nv_rs_aer_peer_recovery[slot].pending_restart)
-        nv_rs_aer_peer_recovery[slot].restart_owed = false;
+    if (!rec->stops_in_progress) {
+        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+        return;
+    }
+    rec->stops_in_progress--;
+    if (posted) {
+        rec->restart_owed = true;
+        nv_rs_aer_advance_stop_seq(rec);
+    } else if (seq && rec->stop_seq == seq && !rec->pending_restart) {
+        rec->restart_owed = false;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+}
+
+static void nv_rs_aer_clear_restart_owed(int slot, u16 seq, struct nv_rs_gpu_owner *owner)
+{
+    struct nv_rs_aer_peer_recovery_slot *rec = &nv_rs_aer_peer_recovery[slot];
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (rec->stop_seq == seq && !rec->stops_in_progress && !rec->pending_restart &&
+        nv_rs_gpu_owner_runtime_started(owner))
+        rec->restart_owed = false;
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
@@ -12368,6 +12399,8 @@ static void nv_rs_aer_peer_restart_work_fn(struct work_struct *work)
             if (!peer_owner)
                 continue;
             rc = nv_rs_gpu_owner_runtime_start(peer_owner);
+            if (!rc)
+                nv_rs_aer_clear_restart_owed(slot, todo[slot].stop_seq, peer_owner);
             if (rc == -EAGAIN && !READ_ONCE(nv_rs_aer_peer_recovery_stopping)) {
                 bool armed = false;
 
@@ -12407,23 +12440,28 @@ static void nv_rs_aer_peer_restart_work_fn(struct work_struct *work)
                 }
                 nv_rs_rmapi_start_done(peer_node);
             } else {
-                nv_rs_rmapi_start_done(peer_node);
-                if (rc == -EBUSY && todo[slot].retries < 200 &&
+                /* A posted stop can outlast the normal retry budget. Keep
+                 * polling until the worker finishes or the node goes away. */
+                bool stopping = rc == -EBUSY && nv_rs_gpu_owner_runtime_active(peer_owner) &&
+                                !nv_rs_gpu_owner_runtime_started(peer_owner);
+
+                if (rc == -EBUSY && (stopping || todo[slot].retries < 200) &&
                     !READ_ONCE(nv_rs_aer_peer_recovery_stopping)) {
                     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
                     if (!READ_ONCE(nv_rs_aer_peer_recovery_stopping) &&
+                        peer_node->live && peer_node->generation == gen &&
                         !nv_rs_aer_peer_recovery[slot].pending_restart) {
                         nv_rs_aer_peer_recovery[slot].pending_restart = true;
                         nv_rs_aer_peer_recovery[slot].gpu_id = peer_gpu_id;
                         nv_rs_aer_peer_recovery[slot].generation = gen;
-                        nv_rs_aer_peer_recovery[slot].retries = todo[slot].retries + 1;
+                        nv_rs_aer_peer_recovery[slot].retries = todo[slot].retries + !stopping;
                         requeue = true;
                     }
                     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
                 }
+                nv_rs_rmapi_start_done(peer_node);
             }
-            /* Stays owed while another try is pending. */
-            nv_rs_aer_clear_restart_owed(slot, todo[slot].stop_seq);
+
         }
     }
     if (requeue && !READ_ONCE(nv_rs_aer_peer_recovery_stopping))
@@ -12512,8 +12550,7 @@ bool nv_rs_rmapi_aer_quiesce_direct_bar1_peers(u32 gpu_id, unsigned long deadlin
                         true, deadline, &quiesce_seq);
                     retired = nv_rs_gpu_owner_runtime_stop_bounded_status(
                         peer_owner, nv_rs_aer_remaining_ms(deadline), &stop_posted);
-                    if (!stop_posted && owed_seq)
-                        nv_rs_aer_clear_restart_owed(slot, owed_seq);
+                    nv_rs_aer_finish_peer_stop(slot, owed_seq, stop_posted);
                     if (stop_posted) {
                         nv_rs_aer_record_stopped_peer(stopped_peers, stopped_count,
                                                       max_peers, peer_gpu_id);

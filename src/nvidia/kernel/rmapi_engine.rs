@@ -20615,7 +20615,10 @@ impl LiveEnginePool {
             }
         }
 
-        let slot_gen = NEXT_P2P_SLOT_GEN.fetch_add(1, Ordering::Relaxed);
+        let mut slot_gen = NEXT_P2P_SLOT_GEN.fetch_add(1, Ordering::Relaxed);
+        if slot_gen == 0 {
+            slot_gen = NEXT_P2P_SLOT_GEN.fetch_add(1, Ordering::Relaxed);
+        }
         self.engines[idx_a].p2p_peers[peer_a as usize] = P2pPeerSlot {
             remote_gpu_id: gpu_b,
             remote_peer_id: peer_b,
@@ -21948,19 +21951,13 @@ impl Engine for LiveEnginePool {
         bar0_b: u64,
         bar1_b: u64,
     ) -> Result<nv_rs_core::rmapi::channel::P2pSetupOutcome, NvStatus> {
-        if !unsafe { crate::rmapi_node::p2p_transport_allowed(gpu_a, gpu_b) } {
-            return Err(status::NOT_SUPPORTED);
-        }
+        let (force_direct, allow_mailbox_fallback) =
+            crate::rmapi_node::p2p_setup_policy(gpu_a, gpu_b).ok_or(status::NOT_SUPPORTED)?;
         let both_active = self.engines.iter().any(|e| e.active && e.gpu_id == gpu_a)
             && self.engines.iter().any(|e| e.active && e.gpu_id == gpu_b);
         if !both_active {
             return Ok(nv_rs_core::rmapi::channel::P2pSetupOutcome::Offline);
         }
-        let has_nvlink = self.nvlink_mask_between(gpu_a, gpu_b) != 0
-            && self.nvlink_mask_between(gpu_b, gpu_a) != 0;
-        let force_direct =
-            !has_nvlink && unsafe { crate::rmapi_node::pcie_direct_bar1_allowed(gpu_a, gpu_b) };
-        let allow_mailbox_fallback = unsafe { crate::rmapi_node::pcie_p2p_allowed(gpu_a, gpu_b) };
         match self.setup_p2p_mailbox(
             gpu_a,
             bar0_a,
@@ -21977,7 +21974,10 @@ impl Engine for LiveEnginePool {
                         slot_gen,
                     ))
                 } else {
-                    let slot_gen = self.active_p2p_slot_gen(gpu_a, gpu_b).unwrap_or(0);
+                    let Some(slot_gen) = self.active_p2p_slot_gen(gpu_a, gpu_b) else {
+                        self.teardown_p2p_mailbox(gpu_a, gpu_b);
+                        return Err(status::NOT_SUPPORTED);
+                    };
                     Ok(nv_rs_core::rmapi::channel::P2pSetupOutcome::Hardware(
                         peer_a, peer_b, slot_gen,
                     ))
@@ -24282,6 +24282,54 @@ mod tests {
         assert_eq!(ids(&pool), [None; 4]);
     }
 
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    #[test]
+    fn mailboxless_pair_setup_accepts_direct_opt_in() {
+        use nv_rs_abi::{CardInfo, Wire};
+        use nv_rs_core::rmapi::{
+            channel::{Engine, P2pSetupOutcome},
+            gpu::GpuFacts,
+            system::Gpu,
+        };
+
+        const A: u32 = 0x1700;
+        const B: u32 = 0x6500;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let rm = crate::rmapi_node::test_rmapi_node();
+        // SAFETY: The fixture owns the node and the pool lock excludes other users.
+        let gpus = unsafe { &mut (*rm.node).gpus };
+        let mut pool = LiveEnginePool::new();
+        for (idx, id) in [A, B].into_iter().enumerate() {
+            let mut card = CardInfo::decode(&[0; CardInfo::SIZE]).unwrap();
+            card.gpu_id = id;
+            let facts = Some(GpuFacts::new(0x1170_00a2, 0x13ba_10de, 0, 0xa2));
+            gpus.add(Gpu {
+                card,
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts,
+                opens: 0,
+            })
+            .unwrap();
+            let eng = &mut pool.engines[idx];
+            eng.active = true;
+            eng.gpu_id = id;
+            eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+            eng.bar1_identity_base = 0x40_0000;
+            eng.bar1_identity_bytes = 0x100_0000;
+        }
+        let setup = |pool: &mut LiveEnginePool| {
+            Engine::p2p_mailbox_setup(pool, A, 0xb400_0000, 0xe000_0000, B, 0xd700_0000, 0xc000_0000)
+        };
+        assert_eq!(setup(&mut pool), Err(status::NOT_SUPPORTED));
+        // SAFETY: The fixture still owns the locked node and setup's borrow has ended.
+        unsafe { (*rm.node).gpus.force_p2p = nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK };
+        assert!(matches!(setup(&mut pool), Ok(P2pSetupOutcome::DirectBar1(gen)) if gen != 0));
+        assert_eq!(pool.peer_id_for(A, B), None);
+        pool.teardown_p2p_mailbox(A, B);
+    }
+
     #[test]
     fn maxwell_direct_bar1_p2p_skips_mailbox_and_enforces_40bit_limit() {
         const A: u32 = 0x1700;
@@ -24366,6 +24414,10 @@ mod tests {
         assert!(!pool.engines[1].p2p_peers[pb as usize].is_direct_bar1);
         assert_eq!(pool.engines[0].p2p_peers[pa as usize].peer_bar1_dma, 0);
         assert_eq!(pool.engines[1].p2p_peers[pb as usize].peer_bar1_dma, 0);
+        let gen = pool.active_p2p_slot_gen(A, B).expect("mailbox generation");
+        pool.teardown_p2p_mailbox_gen(A, B, gen);
+        assert_eq!(pool.peer_id_for(A, B), None);
+        assert_eq!(pool.peer_id_for(B, A), None);
     }
 
     #[test]

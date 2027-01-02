@@ -169,7 +169,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_note_kernel_status(escape: u32, id: u32, status: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_is_live(gpu_id: u32) -> bool;
-    #[cfg(not(nv_rs_edu_guest))]
+    #[cfg(not(any(nv_rs_edu_guest, test)))]
     fn nv_rs_rmapi_gpu_is_runtime_suspended(gpu_id: u32) -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_drop_revoked_dmabuf_pins(gpu_id: u32);
@@ -3136,6 +3136,45 @@ pub(crate) unsafe fn direct_bar1_slot_gen(local_gpu: u32, owner_gpu: u32) -> Opt
     unsafe { (*ptr::addr_of!(LIVE_ENGINES)).direct_bar1_slot_gen(local_gpu, owner_gpu) }
 }
 
+/// Pair setup can select direct BAR1, while peer-ID callers require hardware transport.
+pub(crate) fn p2p_setup_policy(gpu_a: u32, gpu_b: u32) -> Option<(bool, bool)> {
+    // SAFETY: Both setup callers hold the RM API node lock for these policy reads.
+    unsafe {
+        let direct = pcie_direct_bar1_allowed(gpu_a, gpu_b);
+        if !direct && !p2p_transport_allowed(gpu_a, gpu_b) {
+            return None;
+        }
+        let nvlink = nvlink_link_count(gpu_a, gpu_b) > 0 && nvlink_link_count(gpu_b, gpu_a) > 0;
+        let force_direct = direct && !nvlink;
+        if force_direct && !direct_bar1_pm_ready(gpu_a, gpu_b) {
+            return None;
+        }
+        Some((force_direct, pcie_p2p_allowed(gpu_a, gpu_b)))
+    }
+}
+
+pub(crate) fn direct_bar1_pm_ready(gpu_a: u32, gpu_b: u32) -> bool {
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_a, gpu_b);
+        false
+    }
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    {
+        // The host engine fixtures have no PCI power state.
+        let _ = (gpu_a, gpu_b);
+        true
+    }
+    #[cfg(not(any(nv_rs_edu_guest, test)))]
+    {
+        // SAFETY: The C query takes GPU IDs by value and checks live owners under its lock.
+        unsafe {
+            !nv_rs_rmapi_gpu_is_runtime_suspended(gpu_a)
+                && !nv_rs_rmapi_gpu_is_runtime_suspended(gpu_b)
+        }
+    }
+}
+
 /// Validates and retains one direct-BAR1 peer reference (creating the mapping or incrementing
 /// an existing slot's refcount). Returns `(bus_addr, slot_gen)` and never leaves an extra
 /// reference if range validation fails.
@@ -3152,9 +3191,7 @@ pub(crate) unsafe fn retain_direct_peer_bar1_bus(
         if !pcie_direct_bar1_allowed(local_gpu, owner_gpu) {
             return None;
         }
-        if nv_rs_rmapi_gpu_is_runtime_suspended(local_gpu)
-            || nv_rs_rmapi_gpu_is_runtime_suspended(owner_gpu)
-        {
+        if !direct_bar1_pm_ready(local_gpu, owner_gpu) {
             return None;
         }
         let end = vram_off.checked_add(len)?;
@@ -3330,9 +3367,7 @@ pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u
             return None;
         }
         let _node_guard = RmapiNodeLockGuard::acquire();
-        if !p2p_transport_allowed(gpu_a, gpu_b) {
-            return None;
-        }
+        let (force_direct, allow_mailbox_fallback) = p2p_setup_policy(gpu_a, gpu_b)?;
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
             return None;
@@ -3342,23 +3377,6 @@ pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u
         let bar1_a = gpus.bar1_phys(gpu_a)?;
         let bar0_b = gpus.bar0_phys(gpu_b)?;
         let bar1_b = gpus.bar1_phys(gpu_b)?;
-        let has_nvlink =
-            nvlink_link_count(gpu_a, gpu_b) > 0 && nvlink_link_count(gpu_b, gpu_a) > 0;
-        let direct_allowed = pcie_direct_bar1_allowed(gpu_a, gpu_b);
-        let force_direct = !has_nvlink
-            && (direct_allowed
-                || lacks_p2p_mailbox(gpu_a)
-                || lacks_p2p_mailbox(gpu_b)
-                || gpus.has_translating_iommu(gpu_a)
-                || gpus.has_translating_iommu(gpu_b));
-        if force_direct
-            && (!direct_allowed
-                || nv_rs_rmapi_gpu_is_runtime_suspended(gpu_a)
-                || nv_rs_rmapi_gpu_is_runtime_suspended(gpu_b))
-        {
-            return None;
-        }
-        let allow_mailbox_fallback = pcie_p2p_allowed(gpu_a, gpu_b);
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).setup_p2p_mailbox(
             gpu_a,
             bar0_a,

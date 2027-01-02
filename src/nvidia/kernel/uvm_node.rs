@@ -5190,7 +5190,7 @@ fn map_peer_bar1(
     prot: Protection,
     kind: u64,
 ) -> Result<(), (u64, NvStatus)> {
-    // Fix C: MMU v1 direct-BAR1 uses 4 KiB SYSTEM_NON_COHERENT_MEMORY PTEs with 40-bit ceiling
+    // MMU v1 direct-BAR1 uses 4 KiB SYSTEM_NON_COHERENT_MEMORY PTEs with 40-bit ceiling
     // enforced by `mmu_v1::try_make_pte_sys_non_coherent_kind`.
     let mut cur = 0u64;
     while cur < length {
@@ -6512,6 +6512,9 @@ impl Backend for KernelUvmBackend {
                 let mailbox_already_active = !has_nvlink
                     && !had_direct_slot
                     && unsafe { rmapi_node::p2p_peer_ids(tree.gpu_id, mem_gpu_id).is_some() };
+                if mailbox_already_active && direct_required {
+                    return Ok(status::NOT_SUPPORTED);
+                }
                 let direct_preferred = !has_nvlink
                     && !mailbox_already_active
                     && (direct_required || direct_allowed);

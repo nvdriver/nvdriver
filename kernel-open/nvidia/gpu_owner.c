@@ -2640,6 +2640,11 @@ out_starting:
     return err;
 }
 
+bool nv_rs_gpu_owner_runtime_started(struct nv_rs_gpu_owner *owner)
+{
+    return owner && smp_load_acquire(&owner->runtime_started);
+}
+
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
 {
     if (!owner)

@@ -1129,6 +1129,7 @@ MOCK_HEADERS: dict[str, str] = {
             u32 last_execute_escape;
             u32 next_minor;
             u32 inbound_peer_id;
+            bool run_restart_before_stop;
 
             /* Workqueues */
             struct work_struct *last_queued_work;
@@ -2352,13 +2353,24 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void nv_rs_gpu_owner_close(struct nv_rs_gpu_owner *o) { if (o) o->stops++; }
     void nv_rs_gpu_owner_get(struct nv_rs_gpu_owner *o) { if (o) o->refs++; }
     void nv_rs_gpu_owner_put(struct nv_rs_gpu_owner *o) { if (o && o->refs > 0) o->refs--; }
-    int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *o) { if (o) o->starts++; return 0; }
+    int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *o)
+    { if (o) { o->starts++; o->runtime_on = true; } return 0; }
     int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o) { if (o) o->stops++; return 0; }
     int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *o, bool *s) { if (s) *s = false; return nv_rs_gpu_owner_runtime_stop(o); }
     bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *o) { return o && o->runtime_on; }
+    bool nv_rs_gpu_owner_runtime_started(struct nv_rs_gpu_owner *o) { return o && o->runtime_on; }
     bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsigned int timeout_ms) { (void)o; (void)timeout_ms; return true; }
     bool nv_rs_gpu_owner_runtime_stop_bounded_status(struct nv_rs_gpu_owner *o, unsigned int timeout_ms, bool *out_stop_posted)
-    { (void)timeout_ms; if (o) o->runtime_on = false; if (out_stop_posted) *out_stop_posted = true; return true; }
+    {
+        (void)timeout_ms;
+        if (M.run_restart_before_stop) {
+            M.run_restart_before_stop = false;
+            M.last_delayed_work->work.func(&M.last_delayed_work->work);
+        }
+        if (o) o->runtime_on = false;
+        if (out_stop_posted) *out_stop_posted = true;
+        return true;
+    }
     void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *o) { return o; }
     int nv_rs_gpu_pm_verify_alive(void *storage) { (void)storage; return 0; }
     bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage) { (void)storage; return false; }
@@ -3721,6 +3733,18 @@ TEST_HARNESS_C = textwrap.dedent(
         M.last_delayed_work = NULL;
         nv_rs_rmapi_pm_complete_peer_restart(peer_id);
         assert(M.last_delayed_work == NULL);
+
+        /* A queued restart sees the new sequence but runs before the stop posts. */
+        nv_rs_rmapi_aer_restart_direct_bar1_peers(stopped, stopped_count);
+        assert(M.last_delayed_work != NULL);
+        M.run_restart_before_stop = true;
+        M.inbound_peer_id = peer_id;
+        assert(nv_rs_rmapi_aer_quiesce_direct_bar1_peers(0x100, M.jiffies_val + 1000, stopped, &stopped_count, 32));
+        assert(!M.run_restart_before_stop && !owner.runtime_on);
+        assert(nv_rs_rmapi_peer_restart_owed(peer_id));
+        nv_rs_rmapi_pm_complete_peer_restart(peer_id);
+        M.last_delayed_work->work.func(&M.last_delayed_work->work);
+        assert(owner.runtime_on && !nv_rs_rmapi_peer_restart_owed(peer_id));
 
         /* A removed GPU takes its record along. */
         owner.runtime_on = true;
