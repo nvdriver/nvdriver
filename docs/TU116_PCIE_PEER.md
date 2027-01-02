@@ -60,6 +60,14 @@ changes firmware settings.
 
 ## Mapping and teardown
 
+**Long-lived CUDA contexts can exhaust owner VRAM or the requester's
+1,024 lease slots per page tree.** Even after a full unmap and allocation
+free, retired leases keep the owner's backing pinned while any channel
+uses the requester's address space. Repeated map and free cycles can
+therefore cause later allocations or peer mappings to fail. Synchronizing
+work alone leaves the channels open. Reclamation requires channel
+retirement and the completion checks below.
+
 RM and UVM consult the pair policy. The driver pins each backing extent,
 prepares DMA mappings for the requesting GPU and uses the returned DMA
 addresses in uncached, non-atomic PCIe mappings. A successful capability

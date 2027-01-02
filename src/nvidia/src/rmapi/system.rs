@@ -133,7 +133,11 @@ impl GpuTable {
     }
 
     pub fn native_access(&self, a: u32, b: u32) -> bool {
-        self.native_pair(a, b) && self.peer_allowed(a, b)
+        self.native_pair(a, b)
+            && self.slot_of_gpu(a).zip(self.slot_of_gpu(b)).is_some_and(|(left, right)| {
+                !self.root_ports[left].blocks_cross_root_p2p(self.root_ports[right])
+            })
+            && self.peer_allowed(a, b)
     }
 
     /// Only for firmware teardown. A removed peer cannot authorize new mappings.
@@ -2248,6 +2252,24 @@ mod tu116_admission {
         assert!(table.pcie_peer_denied(0x2900, 0x2800));
         assert!(table.native_access(0x2700, 0x2900));
         table.peer_admission = Some(admin);
+        let port = PciePort {
+            vendor: 0x8086,
+            device: 0x2f04,
+            bdf: 0x10,
+        };
+        table.set_pcie_root_port(0x2800, port);
+        table.set_pcie_root_port(0x2900, PciePort { bdf: 0x18, ..port });
+        for (a, b) in [(0x2800, 0x2900), (0x2900, 0x2800)] {
+            assert!(table.native_pair(a, b));
+            assert!(table.native_teardown(a));
+            assert!(!table.native_access(a, b));
+            assert!(table.pcie_peer_denied(a, b));
+            assert!(matches!(table.pcie_p2p_status(a, b), PcieP2pStatus::RootPortErratum));
+        }
+        table.set_pcie_root_port(0x2900, port);
+        assert!(table.native_access(0x2800, 0x2900));
+        table.set_pcie_root_port(0x2800, PciePort::ABSENT);
+        table.set_pcie_root_port(0x2900, PciePort::ABSENT);
         table.native_mask = 0;
         for opt in [0x11, 0x211, 0] {
             table.force_p2p = opt;
