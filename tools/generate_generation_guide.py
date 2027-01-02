@@ -2,7 +2,10 @@
 """Generate the future-GPU contributor map; no driver or network access."""
 import argparse
 from pathlib import Path
+import posixpath
+import re
 import sys
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = "docs/GENERATION_CONTRIBUTOR_MAP.md"
@@ -67,6 +70,66 @@ SCOPE_PATTERNS = (
 )
 
 
+CODE_OR_COMMENT = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)|<!--.*?-->")
+EXPLICIT_ANCHOR = re.compile(r"""<a\s(?:[^>]*\s)?id\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))""", re.IGNORECASE)
+UNDERSCORE_EMPHASIS = re.compile(r"(?<![\w\\])(_{1,3})(?=[^\s_])(.+?)(?<=[^\s_\\])\1(?!\w)")
+
+
+def mask_code_or_comment(match):
+    """Keep what a code span adds to a heading id, its underscores as NUL; drop a comment."""
+    return re.sub(r"[^\w\- ]", "", match[2]).replace("_", "\0") if match[1] else ""
+
+
+def section_anchors(text):
+    """Fragment ids of Markdown `text`: GitHub's for `#` headings, and explicit `<a id="...">` ones."""
+    anchors, fence, comment = set(), "", False
+    for line in text.splitlines():
+        mark = re.match(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)", line)
+        if fence:
+            if mark and mark[1].startswith(fence) and not mark[2].strip():
+                fence = ""
+            continue
+        if comment or re.match(r" {0,3}<!--", line):
+            # The comment block takes its whole last line, so no heading or fence can start there.
+            _, end, line = line.partition("-->")
+            comment, mark, line = not end, None, f"<>{line}"
+        if mark:
+            fence = mark[1]
+            continue
+        line = CODE_OR_COMMENT.sub(mask_code_or_comment, line)
+        anchors.update(found[1] or found[2] or found[3] for found in EXPLICIT_ANCHOR.finditer(line))
+        heading = re.match(r" {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$", line)
+        if heading:
+            title = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading[1])
+            while (plain := UNDERSCORE_EMPHASIS.sub(r"\2", title)) != title:
+                title = plain
+            slug = anchor = re.sub(r"[^\w\- ]", "", title.replace("\0", "_").lower()).replace(" ", "-")
+            repeat = 0
+            while anchor in anchors:
+                repeat += 1
+                anchor = f"{slug}-{repeat}"
+            anchors.add(anchor)
+    return anchors
+
+
+def check_review_links(root, review, document):
+    """Refuse a link in `review` whose file or section is gone; `document` is the map as rendered now."""
+    for quoted, bare in re.findall(r"\]\(\s*(?:<([^<>]*)>|([^)\s]+))", review):
+        target = quoted or bare
+        if target.startswith(("https://", "http://")):
+            continue
+        name, fragment = map(unquote, target.partition("#")[::2])
+        # GitHub resolves a leading slash from the repository root, and a lone fragment in the page itself.
+        base = "" if name.startswith("/") else posixpath.dirname(OUTPUT)
+        guide = posixpath.normpath(posixpath.join(base, name.lstrip("/"))) if name else OUTPUT
+        if guide != OUTPUT and (guide.startswith("../") or not (root / guide).is_file()):
+            raise ValueError(f"missing guide: {guide}")
+        # The map on disk may be stale or absent, so its own sections come from the new text.
+        if fragment and fragment not in section_anchors(
+                document if guide == OUTPUT else (root / guide).read_text(encoding="utf-8")):
+            raise ValueError(f"missing guide section: {guide}#{fragment}")
+
+
 def render(root):
     lines = [
         "# Future-generation GPU contributor map",
@@ -81,8 +144,6 @@ def render(root):
         "For integration, start with [the onboarding guide](COMPOSABLE_HARDWARE_ONBOARDING.md).",
         "",
     ]
-    if not (root / "AGENTS.md").is_file():
-        raise ValueError("missing guide: AGENTS.md")
     seen = set()
     selectors = set()
     for domain, role, paths, review, guide in DOMAINS:
@@ -121,7 +182,10 @@ def render(root):
         for source in root.glob(pattern):
             if source.is_file() and source.relative_to(root).as_posix() not in seen:
                 raise ValueError(f"unmapped source: {source.relative_to(root)}")
-    return "\n".join(lines)
+    document = "\n".join(lines)
+    for _, _, _, review, _ in DOMAINS:
+        check_review_links(root, review, document)
+    return document
 
 
 def main(argv=None, root=ROOT):
