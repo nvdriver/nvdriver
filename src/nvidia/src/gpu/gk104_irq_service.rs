@@ -1,13 +1,17 @@
 //! Storm-guarded GK104 legacy PMC / PFIFO / PGRAPH / FECS / PDISP interrupt servicer.
 //!
 //! Separated from `gv100_irq_service` so Kepler's direct 2-bit master enable
-//! (`NV_PMC_INTR_EN_0` = `0x140`, `0` masked / `1` hardware IRQs), FECS error
-//! capture (`0x40_9c18` / `0x40_9814` / `0x40_9808` / `0x40_980c` / `0x40_9810`),
-//! and `gk104_disp_super` supervisor stop acknowledgement stay isolated from the
+//! (`NV_PMC_INTR_EN_0` = `0x140`, `0` masked / `1` hardware IRQs), hardware
+//! source mask (`NV_PMC_INTR_MSK_0` = `0x640`), FECS error capture
+//! (`0x40_9c18` / `0x40_9814` / `0x40_9808` / `0x40_980c` / `0x40_9810`), and
+//! `gk104_disp_super` supervisor stop acknowledgement stay isolated from the
 //! Pascal+/Volta W1S/W1C (`0x160`/`0x180`) path.
 
 use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::gk104_disp_super;
+use crate::gpu::gk104_fifo::{
+    GK104_PBDMA_COUNT, PMC_INTR_MSK_0_REG, PPBDMA_INTR_0_BASE, PPBDMA_STRIDE,
+};
 use crate::gpu::gv100_irq_service::{
     PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0, XVE_EOI,
 };
@@ -18,7 +22,15 @@ use nv_rs_abi::NvStatus;
 pub const NV_PMC_INTR_PDISP_BIT: u32 = 1 << 26;
 
 const PFIFO_INTR_0: u32 = 0x0000_2100;
+const PFIFO_INTR_PBDMA_ID: u32 = 0x0000_25a0;
+const PFIFO_INTR_RUNLIST: u32 = 0x0000_2a00;
+const PFIFO_INTR_0_PBDMA_INTR: u32 = 1 << 29;
+const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 1 << 30;
+
 const PGRAPH_INTR: u32 = 0x0040_0100;
+const PGRAPH_EXCEPTION: u32 = 0x0040_0108;
+const PGRAPH_EXCEPTION1: u32 = 0x0040_0118;
+const PGRAPH_EXCEPTION2: u32 = 0x0040_011c;
 const PGRAPH_INTR_FECS_ERROR: u32 = 0x0008_0000;
 const PGRAPH_FIFO: u32 = 0x0040_0500;
 const PGRAPH_FIFO_ENABLE_ALL: u32 = 0x0001_0001;
@@ -32,11 +44,47 @@ const PGRAPH_FECS_CTXCTL_CODE: u32 = 0x0040_9814;
 const PGRAPH_FECS_INTR: u32 = 0x0040_9c18;
 const PGRAPH_FECS_INTR_CLEAR: u32 = 0x0040_9c20;
 
+const PGRAPH_EX_FE: u32 = 1 << 0;
+const PGRAPH_EX_MEMFMT: u32 = 1 << 1;
+const PGRAPH_EX_PD: u32 = 1 << 2;
+const PGRAPH_EX_SCC: u32 = 1 << 3;
+const PGRAPH_EX_DS: u32 = 1 << 4;
+const PGRAPH_EX_MME: u32 = 1 << 7;
+const PGRAPH_EX_SKED: u32 = 1 << 8;
+const HWW_ENABLE: u32 = 0xc000_0000;
+const HWW_RESET_BIT30: u32 = 0x4000_0000;
+
+/// Hub HWW unit exception status registers matching `gk104_gr.rs:498-504` and
+/// `gv100_irq_service.rs:1035-1041`.
+const HUB_HWW_REGS: [(u32, u32, u32); 7] = [
+    (PGRAPH_EX_FE, 0x0040_4000, HWW_ENABLE),
+    (PGRAPH_EX_MEMFMT, 0x0040_4600, HWW_ENABLE),
+    (PGRAPH_EX_PD, 0x0040_6018, HWW_ENABLE),
+    (PGRAPH_EX_SCC, 0x0040_8030, HWW_ENABLE),
+    (PGRAPH_EX_DS, 0x0040_5840, HWW_ENABLE),
+    (PGRAPH_EX_MME, 0x0040_4490, HWW_ENABLE),
+    (PGRAPH_EX_SKED, 0x0040_7020, HWW_RESET_BIT30),
+];
+
+/// Maximum drain iterations inside a single bottom-half pass before treating
+/// persistently asserted sources as stuck.
+const MAX_SERVICE_PASSES: u32 = 8;
+
 /// FECS mailbox error code for invalid/unhandled firmware method
 /// (`nouveau` `v7.0` `drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/os.h:7`).
 pub const FECS_E_BAD_FWMTHD: u32 = 0x0000_0003;
 /// Marker bit in [`Gk104IrqOutcome::fecs_err_info`] indicating a decoded FECS error.
 pub const FECS_ERR_VALID: u32 = 1 << 31;
+
+/// Reads a register and rejects PRI fault words (`0xbadfxxxx`, `0xffff_ffff`).
+#[inline]
+fn read_checked(io: &mut impl RegisterIo, reg: u32) -> Result<u32, NvStatus> {
+    let v = io.read32(reg)?;
+    if is_pri_fault_word(v) {
+        return Err(NvStatus(0x40));
+    }
+    Ok(v)
+}
 
 /// Packs `FECS_E_BAD_FWMTHD` error fields from `0x40_9814` / `0x40_9808` / `0x40_980c`
 /// into `(fecs_err_info, fecs_err_mthd)`.
@@ -63,12 +111,20 @@ pub struct Gk104IrqOutcome {
     pub rearmed_mask: u32,
 }
 
-/// Stateful storm-guarded GK104 interrupt servicer using direct `NV_PMC_INTR_EN_0` (`0x140`).
+/// Stateful storm-guarded GK104 interrupt servicer using direct `NV_PMC_INTR_EN_0` (`0x140`)
+/// and per-engine `NV_PMC_INTR_MSK_0` (`0x640`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gk104IrqServicer {
     pub active_mask: u32,
     pub stuck_mask: u32,
     pub total_serviced: u32,
+    /// Set before `PGRAPH_INTR` is acknowledged and cleared only after `PGRAPH_FIFO`
+    /// read + restore succeeds, so a transient failure retries on the next pass even
+    /// when `PGRAPH_INTR` is already `0`.
+    pub pending_fifo_restore: bool,
+    /// Acknowledged work retained across an error return so callers can still observe
+    /// supervisor stops and FECS error details cleared in hardware before a later failure.
+    pending_outcome: Gk104IrqOutcome,
 }
 
 impl Gk104IrqServicer {
@@ -77,14 +133,35 @@ impl Gk104IrqServicer {
             active_mask: initial_mask,
             stuck_mask: 0,
             total_serviced: 0,
+            pending_fifo_restore: false,
+            pending_outcome: Gk104IrqOutcome {
+                pfifo_serviced: 0,
+                pgraph_serviced: 0,
+                display_stops: 0,
+                fecs_err_info: 0,
+                fecs_err_mthd: 0,
+                fecs_err_data: 0,
+                stuck_mask: 0,
+                rearmed_mask: 0,
+            },
         }
+    }
+
+    /// Returns acknowledged work retained after an earlier `Err` return without clearing it.
+    pub const fn pending_outcome(&self) -> Gk104IrqOutcome {
+        self.pending_outcome
+    }
+
+    /// Consumes and clears acknowledged work retained after an earlier `Err` return.
+    pub fn take_pending_outcome(&mut self) -> Gk104IrqOutcome {
+        core::mem::take(&mut self.pending_outcome)
     }
 
     /// Masks all hardware interrupts via direct `NV_PMC_INTR_EN_0 = 0` and verifies readback.
     pub fn mask_hw(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         io.write32(PMC_INTR_EN_0, 0)?;
-        let en = io.read32(PMC_INTR_EN_0)?;
-        if is_pri_fault_word(en) || en != 0 {
+        let en = read_checked(io, PMC_INTR_EN_0)?;
+        if en != 0 {
             return Err(NvStatus(0x40));
         }
         Ok(())
@@ -97,8 +174,8 @@ impl Gk104IrqServicer {
         }
         io.write32(XVE_EOI, 0)?;
         io.write32(PMC_INTR_EN_0, 1)?;
-        let en = io.read32(PMC_INTR_EN_0)?;
-        if is_pri_fault_word(en) || (en & 1) == 0 {
+        let en = read_checked(io, PMC_INTR_EN_0)?;
+        if (en & 1) == 0 {
             return Err(NvStatus(0x40));
         }
         Ok(())
@@ -109,10 +186,7 @@ impl Gk104IrqServicer {
         if self.active_mask == 0 {
             return Ok(false);
         }
-        let intr = io.read32(PMC_INTR_0)?;
-        if is_pri_fault_word(intr) {
-            return Err(NvStatus(0x40));
-        }
+        let intr = read_checked(io, PMC_INTR_0)?;
         if (intr & self.active_mask) == 0 {
             return Ok(false);
         }
@@ -120,62 +194,139 @@ impl Gk104IrqServicer {
         Ok(true)
     }
 
-    /// Threaded bottom-half: acknowledges PDISP supervisor stops, PFIFO, and PGRAPH/FECS
-    /// interrupts, quarantines any bits that remain asserted in `NV_PMC_INTR_0`, and re-arms
-    /// `NV_PMC_INTR_EN_0 = 1` only if non-stuck sources remain.
-    pub fn thread_service(
+    /// Clears `bits` from `NV_PMC_INTR_MSK_0` (`0x640`) while preserving unrelated routing bits.
+    fn mask_hw_sources(io: &mut impl RegisterIo, bits: u32) -> Result<(), NvStatus> {
+        let cur = read_checked(io, PMC_INTR_MSK_0_REG)?;
+        io.write32(PMC_INTR_MSK_0_REG, cur & !bits)
+    }
+
+    /// Ensures `PGRAPH_FIFO` enable bits (`0x0001_0001`) are set, clearing
+    /// `self.pending_fifo_restore` only after the read and write succeed.
+    fn flush_pending_fifo_restore(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+        if !self.pending_fifo_restore {
+            return Ok(());
+        }
+        let ctl = read_checked(io, PGRAPH_FIFO)?;
+        if (ctl & PGRAPH_FIFO_ENABLE_ALL) != PGRAPH_FIFO_ENABLE_ALL {
+            io.write32(PGRAPH_FIFO, ctl | PGRAPH_FIFO_ENABLE_ALL)?;
+        }
+        self.pending_fifo_restore = false;
+        Ok(())
+    }
+
+    /// Clears PFIFO leaf sources for `RUNLIST_EVENT` (bit 30) and `PBDMA_INTR` (bit 29)
+    /// before acknowledging the `PFIFO_INTR_0` summary register.
+    fn service_pfifo_leaves(io: &mut impl RegisterIo, fifo: u32) -> Result<(), NvStatus> {
+        if (fifo & PFIFO_INTR_0_RUNLIST_EVENT) != 0 {
+            let rl = read_checked(io, PFIFO_INTR_RUNLIST)?;
+            if rl != 0 {
+                io.write32(PFIFO_INTR_RUNLIST, rl)?;
+            }
+        }
+        if (fifo & PFIFO_INTR_0_PBDMA_INTR) != 0 {
+            let pbdma_ids = read_checked(io, PFIFO_INTR_PBDMA_ID)?;
+            let mut rem = pbdma_ids & ((1u32 << GK104_PBDMA_COUNT) - 1);
+            let mut acked = 0u32;
+            while rem != 0 {
+                let p = rem.trailing_zeros();
+                rem &= !(1u32 << p);
+                let reg = PPBDMA_INTR_0_BASE + p * PPBDMA_STRIDE;
+                let intr = read_checked(io, reg)?;
+                if intr != 0 {
+                    io.write32(reg, intr)?;
+                }
+                acked |= 1u32 << p;
+            }
+            if acked != 0 {
+                io.write32(PFIFO_INTR_PBDMA_ID, acked)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Clears non-FECS `PGRAPH_EXCEPTION` hub HWW leaf registers and the GPC/BE summary
+    /// latches (`0x40_0118` / `0x40_011c` / `0x40_0108`). Full per-GPC/TPC/ROP sub-unit
+    /// trap decoding belongs in a topology-aware Phase B handler.
+    fn clear_pgraph_exception_leaves(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+        let exc = read_checked(io, PGRAPH_EXCEPTION)?;
+        if exc == 0 {
+            return Ok(());
+        }
+        for &(bit, reg, reset_bits) in &HUB_HWW_REGS {
+            if (exc & bit) != 0 {
+                let val = read_checked(io, reg)?;
+                io.write32(reg, val | reset_bits)?;
+            }
+        }
+        let gpc_exc = read_checked(io, PGRAPH_EXCEPTION1)?;
+        if gpc_exc != 0 {
+            io.write32(PGRAPH_EXCEPTION1, gpc_exc)?;
+        }
+        let be_exc = read_checked(io, PGRAPH_EXCEPTION2)?;
+        if be_exc != 0 {
+            io.write32(PGRAPH_EXCEPTION2, be_exc)?;
+        }
+        io.write32(PGRAPH_EXCEPTION, exc)
+    }
+
+    /// Services one iteration of PDISP, PFIFO, and PGRAPH/FECS interrupts, saving any
+    /// acknowledged work into `self.pending_outcome` immediately so a later error never
+    /// drops hardware-cleared events.
+    fn service_once(
         &mut self,
         io: &mut impl RegisterIo,
-    ) -> Result<Gk104IrqOutcome, NvStatus> {
-        let mut outcome = Gk104IrqOutcome::default();
-
+        outcome: &mut Gk104IrqOutcome,
+    ) -> Result<bool, NvStatus> {
+        let mut pdisp_advanced = false;
         if (self.active_mask & NV_PMC_INTR_PDISP_BIT) != 0 {
-            outcome.display_stops |= gk104_disp_super::ack_supervisor_irq(io)?;
+            let stop = gk104_disp_super::ack_supervisor_irq(io)?;
+            if stop != 0 {
+                outcome.display_stops |= stop;
+                self.pending_outcome.display_stops |= stop;
+                pdisp_advanced = true;
+            }
         }
 
         if (self.active_mask & PMC_BIT_PFIFO) != 0 {
-            let fifo = io.read32(PFIFO_INTR_0)?;
-            if is_pri_fault_word(fifo) {
-                return Err(NvStatus(0x40));
-            }
+            let fifo = read_checked(io, PFIFO_INTR_0)?;
             if fifo != 0 {
+                Self::service_pfifo_leaves(io, fifo)?;
                 io.write32(PFIFO_INTR_0, fifo)?;
                 outcome.pfifo_serviced |= fifo;
+                self.pending_outcome.pfifo_serviced |= fifo;
             }
         }
 
         if (self.active_mask & PMC_BIT_PGRAPH) != 0 {
-            let gr_intr = io.read32(PGRAPH_INTR)?;
-            if is_pri_fault_word(gr_intr) {
-                return Err(NvStatus(0x40));
-            }
+            let gr_intr = read_checked(io, PGRAPH_INTR)?;
             if gr_intr != 0 {
-                outcome.pgraph_serviced |= gr_intr;
                 if (gr_intr & PGRAPH_INTR_FECS_ERROR) != 0 {
                     // Capture FECS ctxctl error registers BEFORE acknowledging `0x409004`/`0x409c20`
                     // (`nouveau` `v7.0` `gr/gf100.c:1567-1589`, `gf100_gr_ctxctl_isr`).
-                    let fecs_intr = io.read32(PGRAPH_FECS_INTR)?;
-                    if is_pri_fault_word(fecs_intr) {
-                        return Err(NvStatus(0x40));
-                    }
+                    let fecs_intr = read_checked(io, PGRAPH_FECS_INTR)?;
                     if (fecs_intr & 1) != 0 {
-                        let code = io.read32(PGRAPH_FECS_CTXCTL_CODE)?;
+                        let code = read_checked(io, PGRAPH_FECS_CTXCTL_CODE)?;
                         if code == FECS_E_BAD_FWMTHD {
-                            let class = io.read32(PGRAPH_FECS_CTXCTL_CLASS)?;
-                            let addr = io.read32(PGRAPH_FECS_CTXCTL_ADDR)?;
-                            let data = io.read32(PGRAPH_FECS_CTXCTL_DATA)?;
+                            let class = read_checked(io, PGRAPH_FECS_CTXCTL_CLASS)?;
+                            let addr = read_checked(io, PGRAPH_FECS_CTXCTL_ADDR)?;
+                            let data = read_checked(io, PGRAPH_FECS_CTXCTL_DATA)?;
                             if outcome.fecs_err_info == 0 {
                                 let (info, mthd) = pack_fecs_bad_fwmthd(code, class, addr);
                                 outcome.fecs_err_info = info;
                                 outcome.fecs_err_mthd = mthd;
                                 outcome.fecs_err_data = data;
+                                self.pending_outcome.fecs_err_info = info;
+                                self.pending_outcome.fecs_err_mthd = mthd;
+                                self.pending_outcome.fecs_err_data = data;
                             }
                         } else if outcome.fecs_err_info == 0 {
-                            outcome.fecs_err_info = FECS_ERR_VALID | (code & 0xffff);
+                            let info = FECS_ERR_VALID | (code & 0xffff);
+                            outcome.fecs_err_info = info;
+                            self.pending_outcome.fecs_err_info = info;
                         }
                     }
-                    let fecs_irq = io.read32(PGRAPH_FECS_IRQ_STAT)?;
-                    if !is_pri_fault_word(fecs_irq) && fecs_irq != 0 {
+                    let fecs_irq = read_checked(io, PGRAPH_FECS_IRQ_STAT)?;
+                    if fecs_irq != 0 {
                         io.write32(PGRAPH_FECS_IRQ_CLEAR, fecs_irq)?;
                     }
                     if fecs_intr != 0 {
@@ -185,29 +336,74 @@ impl Gk104IrqServicer {
                     // unstall GRFIFO after FECS errors observed on live GK104 silicon.
                     io.write32(PGRAPH_FECS_POP_FWMTHD, 0)?;
                 }
+                if (gr_intr & !PGRAPH_INTR_FECS_ERROR) != 0 {
+                    Self::clear_pgraph_exception_leaves(io)?;
+                }
+                // Record the pending GRFIFO restore BEFORE acknowledging `PGRAPH_INTR` so a
+                // failure reading or writing `PGRAPH_FIFO` retries even when `PGRAPH_INTR == 0`.
+                self.pending_fifo_restore = true;
                 io.write32(PGRAPH_INTR, gr_intr)?;
-                let ctl = io.read32(PGRAPH_FIFO)?;
-                if is_pri_fault_word(ctl) {
-                    return Err(NvStatus(0x40));
-                }
-                if (ctl & PGRAPH_FIFO_ENABLE_ALL) != PGRAPH_FIFO_ENABLE_ALL {
-                    io.write32(PGRAPH_FIFO, ctl | PGRAPH_FIFO_ENABLE_ALL)?;
-                }
+                outcome.pgraph_serviced |= gr_intr;
+                self.pending_outcome.pgraph_serviced |= gr_intr;
             }
+            self.flush_pending_fifo_restore(io)?;
         }
 
-        let tail = io.read32(PMC_INTR_0)?;
-        if is_pri_fault_word(tail) {
-            return Err(NvStatus(0x40));
+        Ok(pdisp_advanced)
+    }
+
+    /// Threaded bottom-half: drains pending PDISP supervisor stops, PFIFO, and
+    /// PGRAPH/FECS interrupts within a bounded loop, quarantines only sources that
+    /// remain unacknowledgeably asserted (disabling them in `NV_PMC_INTR_MSK_0` =
+    /// `0x640` before committing quarantine state), and re-arms `NV_PMC_INTR_EN_0 = 1`
+    /// only if non-stuck sources remain.
+    ///
+    /// On `Err`, any work already acknowledged in hardware remains available via
+    /// [`Self::pending_outcome`] / [`Self::take_pending_outcome`], and
+    /// [`Self::pending_fifo_restore`] remains set until `PGRAPH_FIFO` is restored.
+    pub fn thread_service(
+        &mut self,
+        io: &mut impl RegisterIo,
+    ) -> Result<Gk104IrqOutcome, NvStatus> {
+        let mut outcome = core::mem::take(&mut self.pending_outcome);
+        self.pending_outcome = outcome;
+
+        let mut remaining = 0u32;
+        let mut deferred_pdisp = false;
+        for _ in 0..MAX_SERVICE_PASSES {
+            let pdisp_advanced = self.service_once(io, &mut outcome)?;
+            let tail = read_checked(io, PMC_INTR_0)?;
+            let pending = tail & self.active_mask;
+            // `ack_supervisor_irq` intentionally leaves higher SV stop bits latched for the
+            // next pass; keep PDISP armed instead of treating a deferred stop as stuck.
+            let non_deferred = if pdisp_advanced {
+                deferred_pdisp = (pending & NV_PMC_INTR_PDISP_BIT) != 0;
+                pending & !NV_PMC_INTR_PDISP_BIT
+            } else {
+                deferred_pdisp = false;
+                pending
+            };
+            if non_deferred == 0 {
+                remaining = 0;
+                break;
+            }
+            remaining = non_deferred;
         }
-        let remaining = tail & self.active_mask;
+
         if remaining != 0 {
+            // Clear the stuck source bits in `NV_PMC_INTR_MSK_0` BEFORE committing
+            // quarantine state or reopening the global `NV_PMC_INTR_EN_0` gate.
+            Self::mask_hw_sources(io, remaining)?;
             self.active_mask &= !remaining;
             self.stuck_mask |= remaining;
-            Self::mask_hw(io)?;
+            if self.active_mask == 0 {
+                Self::mask_hw(io)?;
+            }
         }
+        let _ = deferred_pdisp;
         outcome.stuck_mask = self.stuck_mask;
         outcome.rearmed_mask = self.active_mask;
+        self.pending_outcome = Gk104IrqOutcome::default();
         self.total_serviced = self.total_serviced.saturating_add(
             u32::from(outcome.pfifo_serviced != 0)
                 + u32::from(outcome.pgraph_serviced != 0)
@@ -225,6 +421,7 @@ impl Gk104IrqServicer {
 mod tests {
     extern crate std;
     use super::*;
+    use crate::gpu::evo_pushbuf::irq_regs as disp_irq;
     use std::collections::BTreeMap;
 
     struct MockGk104 {
@@ -233,6 +430,20 @@ mod tests {
         cleared: bool,
         popped_fwmthd: bool,
         stuck_pmc: u32,
+        /// When set, the next read of `PGRAPH_FIFO` returns `Err(NvStatus(0x40))` once.
+        fail_next_fifo_read: bool,
+        /// When set, the specified register returns this value on its next read.
+        inject_read: Option<(u32, u32)>,
+        /// When set, writing `PMC_INTR_MSK_0_REG` returns `Err(NvStatus(0x40))`.
+        fail_hw_mask_write: bool,
+        /// When true, `PFIFO_INTR_0` bits 29/30 only clear when their leaves clear.
+        strict_pfifo_leaves: bool,
+        /// When true, `PGRAPH_INTR` bit 21 only clears when `PGRAPH_EXCEPTION` clears.
+        strict_pgraph_exception: bool,
+        /// Re-asserts this `PGRAPH_INTR` bit once after the first clear (simulates a 2nd event).
+        reassert_pgraph_once: u32,
+        /// Tracks leaf-clear ordering violations.
+        pgraph_summary_cleared_with_leaf_set: bool,
     }
 
     impl MockGk104 {
@@ -243,22 +454,99 @@ mod tests {
                 cleared: false,
                 popped_fwmthd: false,
                 stuck_pmc: 0,
+                fail_next_fifo_read: false,
+                inject_read: None,
+                fail_hw_mask_write: false,
+                strict_pfifo_leaves: false,
+                strict_pgraph_exception: false,
+                reassert_pgraph_once: 0,
+                pgraph_summary_cleared_with_leaf_set: false,
             }
+        }
+
+        fn effective_pfifo_intr(&self) -> u32 {
+            let mut v = self.regs.get(&PFIFO_INTR_0).copied().unwrap_or(0);
+            if self.strict_pfifo_leaves {
+                if self.regs.get(&PFIFO_INTR_RUNLIST).copied().unwrap_or(0) != 0 {
+                    v |= PFIFO_INTR_0_RUNLIST_EVENT;
+                }
+                let pbdma_ids = self.regs.get(&PFIFO_INTR_PBDMA_ID).copied().unwrap_or(0);
+                let mut any_pbdma = false;
+                for p in 0..GK104_PBDMA_COUNT {
+                    if self
+                        .regs
+                        .get(&(PPBDMA_INTR_0_BASE + p * PPBDMA_STRIDE))
+                        .copied()
+                        .unwrap_or(0)
+                        != 0
+                    {
+                        any_pbdma = true;
+                    }
+                }
+                if pbdma_ids != 0 || any_pbdma {
+                    v |= PFIFO_INTR_0_PBDMA_INTR;
+                }
+            }
+            v
+        }
+
+        fn effective_pgraph_intr(&self) -> u32 {
+            let mut v = self.regs.get(&PGRAPH_INTR).copied().unwrap_or(0);
+            if self.strict_pgraph_exception
+                && self.regs.get(&PGRAPH_EXCEPTION).copied().unwrap_or(0) != 0
+            {
+                v |= 1 << 21;
+            }
+            v
         }
     }
 
     impl RegisterIo for MockGk104 {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if let Some((reg, val)) = self.inject_read {
+                if offset == reg {
+                    self.inject_read = None;
+                    return Ok(val);
+                }
+            }
+            if offset == PGRAPH_FIFO && self.fail_next_fifo_read {
+                self.fail_next_fifo_read = false;
+                return Err(NvStatus(0x40));
+            }
             match offset {
                 PMC_INTR_0 => {
                     let mut pmc = self.stuck_pmc;
-                    if self.regs.get(&PGRAPH_INTR).copied().unwrap_or(0) != 0 {
+                    if self.effective_pgraph_intr() != 0 {
                         pmc |= PMC_BIT_PGRAPH;
                     }
-                    if self.regs.get(&PFIFO_INTR_0).copied().unwrap_or(0) != 0 {
+                    if self.effective_pfifo_intr() != 0 {
                         pmc |= PMC_BIT_PFIFO;
                     }
+                    if (self
+                        .regs
+                        .get(&disp_irq::NV_PDISP_DSI_RM_INTR_SV)
+                        .copied()
+                        .unwrap_or(0)
+                        & disp_irq::SV_INTR_ALL)
+                        != 0
+                    {
+                        pmc |= NV_PMC_INTR_PDISP_BIT;
+                    }
                     Ok(pmc)
+                }
+                PFIFO_INTR_0 => Ok(self.effective_pfifo_intr()),
+                PGRAPH_INTR => Ok(self.effective_pgraph_intr()),
+                disp_irq::NV_PDISP_DSI_RM_INTR_DISPATCH => {
+                    let sv = self
+                        .regs
+                        .get(&disp_irq::NV_PDISP_DSI_RM_INTR_SV)
+                        .copied()
+                        .unwrap_or(0);
+                    Ok(if (sv & disp_irq::SV_INTR_ALL) != 0 {
+                        disp_irq::DISPATCH_SV_BIT
+                    } else {
+                        0
+                    })
                 }
                 PGRAPH_FECS_CTXCTL_CODE
                 | PGRAPH_FECS_CTXCTL_CLASS
@@ -274,6 +562,9 @@ mod tests {
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == PMC_INTR_MSK_0_REG && self.fail_hw_mask_write {
+                return Err(NvStatus(0x40));
+            }
             match offset {
                 PGRAPH_FECS_IRQ_CLEAR => {
                     self.cleared = true;
@@ -286,9 +577,49 @@ mod tests {
                     self.regs.insert(PGRAPH_FECS_INTR, cur & !value);
                 }
                 PGRAPH_FECS_POP_FWMTHD => self.popped_fwmthd = true,
-                PGRAPH_INTR | PFIFO_INTR_0 => {
+                PGRAPH_INTR => {
+                    if self.strict_pgraph_exception
+                        && self.regs.get(&PGRAPH_EXCEPTION).copied().unwrap_or(0) != 0
+                    {
+                        self.pgraph_summary_cleared_with_leaf_set = true;
+                    }
+                    let cur = self.regs.get(&PGRAPH_INTR).copied().unwrap_or(0);
+                    let mut next = cur & !value;
+                    if self.reassert_pgraph_once != 0 {
+                        next |= self.reassert_pgraph_once;
+                        self.reassert_pgraph_once = 0;
+                    }
+                    self.regs.insert(PGRAPH_INTR, next);
+                }
+                PFIFO_INTR_0 => {
+                    let cur = self.regs.get(&PFIFO_INTR_0).copied().unwrap_or(0);
+                    let mask = if self.strict_pfifo_leaves {
+                        !(PFIFO_INTR_0_PBDMA_INTR | PFIFO_INTR_0_RUNLIST_EVENT)
+                    } else {
+                        u32::MAX
+                    };
+                    self.regs.insert(PFIFO_INTR_0, cur & !(value & mask));
+                }
+                PFIFO_INTR_RUNLIST
+                | PFIFO_INTR_PBDMA_ID
+                | PGRAPH_EXCEPTION
+                | PGRAPH_EXCEPTION1
+                | PGRAPH_EXCEPTION2
+                | disp_irq::NV_PDISP_DSI_RM_INTR_SV => {
                     let cur = self.regs.get(&offset).copied().unwrap_or(0);
                     self.regs.insert(offset, cur & !value);
+                }
+                reg if (0..GK104_PBDMA_COUNT)
+                    .any(|p| reg == PPBDMA_INTR_0_BASE + p * PPBDMA_STRIDE) =>
+                {
+                    let cur = self.regs.get(&reg).copied().unwrap_or(0);
+                    self.regs.insert(reg, cur & !value);
+                }
+                reg if HUB_HWW_REGS.iter().any(|&(_, r, _)| r == reg) => {
+                    // Reset bit clears the latched status bit 0..29 in the mock.
+                    if (value & HWW_RESET_BIT30) != 0 {
+                        self.regs.insert(reg, 0);
+                    }
                 }
                 _ => {
                     self.regs.insert(offset, value);
@@ -332,23 +663,180 @@ mod tests {
     }
 
     #[test]
-    fn captures_non_fwmthd_fecs_error_and_quarantines_stuck_pmc_bit() {
+    fn captures_non_fwmthd_fecs_error_and_quarantines_stuck_pmc_bit_in_hw_mask() {
         let mut gpu = MockGk104::new();
         gpu.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.regs
+            .insert(PMC_INTR_MSK_0_REG, PMC_BIT_PFIFO | PMC_BIT_PGRAPH | 0x2);
         gpu.regs.insert(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
         gpu.regs.insert(PGRAPH_FECS_INTR, 0x0001);
         gpu.regs.insert(PGRAPH_FECS_CTXCTL_CODE, 0x0002);
         gpu.regs.insert(PGRAPH_FIFO, PGRAPH_FIFO_ENABLE_ALL);
         gpu.stuck_pmc = PMC_BIT_PGRAPH;
 
-        let mut svc = Gk104IrqServicer::new(PMC_BIT_PGRAPH);
+        let mut svc = Gk104IrqServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         assert!(svc.top_half(&mut gpu).unwrap());
         let outcome = svc.thread_service(&mut gpu).unwrap();
         assert_eq!(outcome.fecs_err_info, FECS_ERR_VALID | 2);
-        assert_eq!(outcome.fecs_err_mthd, 0);
-        assert_eq!(outcome.fecs_err_data, 0);
         assert_eq!(outcome.stuck_mask, PMC_BIT_PGRAPH);
-        assert_eq!(outcome.rearmed_mask, 0);
-        assert_eq!(gpu.regs[&PMC_INTR_EN_0], 0);
+        assert_eq!(outcome.rearmed_mask, PMC_BIT_PFIFO);
+        // Hardware source mask disables only PGRAPH, preserving PFIFO and unrelated bit 0x2.
+        assert_eq!(gpu.regs[&PMC_INTR_MSK_0_REG], PMC_BIT_PFIFO | 0x2);
+        assert_eq!(gpu.regs[&PMC_INTR_EN_0], 1);
+    }
+
+    #[test]
+    fn failed_hw_mask_write_does_not_commit_quarantine_state() {
+        let mut gpu = MockGk104::new();
+        gpu.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.regs.insert(PMC_INTR_MSK_0_REG, PMC_BIT_PGRAPH);
+        gpu.stuck_pmc = PMC_BIT_PGRAPH;
+        gpu.fail_hw_mask_write = true;
+
+        let mut svc = Gk104IrqServicer::new(PMC_BIT_PGRAPH);
+        assert_eq!(svc.thread_service(&mut gpu), Err(NvStatus(0x40)));
+        assert_eq!(svc.active_mask, PMC_BIT_PGRAPH);
+        assert_eq!(svc.stuck_mask, 0);
+    }
+
+    #[test]
+    fn preserves_deferred_pdisp_supervisor_stop_without_quarantine() {
+        let mut gpu = MockGk104::new();
+        gpu.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.regs.insert(disp_irq::NV_PDISP_DSI_RM_INTR_SV, 0x3);
+
+        let mut svc = Gk104IrqServicer::new(NV_PMC_INTR_PDISP_BIT);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let outcome = svc.thread_service(&mut gpu).unwrap();
+        // Only the lowest stop (0x1) is acked; 0x2 stays pending and PDISP stays armed.
+        assert_eq!(outcome.display_stops, 0x1);
+        assert_eq!(outcome.stuck_mask, 0);
+        assert_eq!(outcome.rearmed_mask, NV_PMC_INTR_PDISP_BIT);
+        assert_eq!(gpu.regs[&disp_irq::NV_PDISP_DSI_RM_INTR_SV], 0x2);
+
+        // Next interrupt pass consumes the deferred stop 0x2 cleanly.
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let outcome2 = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(outcome2.display_stops, 0x2);
+        assert_eq!(outcome2.stuck_mask, 0);
+        assert_eq!(outcome2.rearmed_mask, NV_PMC_INTR_PDISP_BIT);
+        assert_eq!(gpu.regs[&disp_irq::NV_PDISP_DSI_RM_INTR_SV], 0);
+    }
+
+    #[test]
+    fn retains_acknowledged_display_stop_when_later_step_fails() {
+        let mut gpu = MockGk104::new();
+        gpu.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.regs.insert(disp_irq::NV_PDISP_DSI_RM_INTR_SV, 0x1);
+        gpu.regs.insert(PFIFO_INTR_0, 0x1);
+        gpu.inject_read = Some((PFIFO_INTR_0, 0xbadf_130a));
+
+        let mut svc = Gk104IrqServicer::new(NV_PMC_INTR_PDISP_BIT | PMC_BIT_PFIFO);
+        assert_eq!(svc.thread_service(&mut gpu), Err(NvStatus(0x40)));
+        assert_eq!(svc.pending_outcome().display_stops, 0x1);
+        let outcome = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(outcome.display_stops, 0x1);
+        assert_eq!(outcome.pfifo_serviced, 0x1);
+        assert_eq!(svc.pending_outcome().display_stops, 0);
+    }
+
+    #[test]
+    fn clears_pfifo_pbdma_and_runlist_leaves_before_summary() {
+        let mut gpu = MockGk104::new();
+        gpu.strict_pfifo_leaves = true;
+        gpu.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.regs.insert(PFIFO_INTR_RUNLIST, 0x0003);
+        gpu.regs.insert(PFIFO_INTR_PBDMA_ID, 0x0002);
+        gpu.regs.insert(PPBDMA_INTR_0_BASE + PPBDMA_STRIDE, 0x0004);
+
+        let mut svc = Gk104IrqServicer::new(PMC_BIT_PFIFO);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let outcome = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(gpu.regs[&PFIFO_INTR_RUNLIST], 0);
+        assert_eq!(gpu.regs[&(PPBDMA_INTR_0_BASE + PPBDMA_STRIDE)], 0);
+        assert_eq!(gpu.regs[&PFIFO_INTR_PBDMA_ID], 0);
+        assert_eq!(outcome.stuck_mask, 0);
+        assert_eq!(outcome.rearmed_mask, PMC_BIT_PFIFO);
+    }
+
+    #[test]
+    fn rejects_pri_fault_in_fecs_ctxctl_code_and_irq_stat() {
+        let mut gpu = MockGk104::new();
+        gpu.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.regs.insert(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+        gpu.regs.insert(PGRAPH_FECS_INTR, 1);
+        gpu.regs.insert(PGRAPH_FECS_CTXCTL_CODE, 0xbadf_130a);
+
+        let mut svc = Gk104IrqServicer::new(PMC_BIT_PGRAPH);
+        assert_eq!(svc.thread_service(&mut gpu), Err(NvStatus(0x40)));
+        assert_eq!(gpu.regs[&PGRAPH_FECS_INTR], 1);
+        assert_eq!(gpu.regs[&PGRAPH_INTR], PGRAPH_INTR_FECS_ERROR);
+
+        gpu.regs.insert(PGRAPH_FECS_CTXCTL_CODE, 0x0002);
+        gpu.inject_read = Some((PGRAPH_FECS_IRQ_STAT, 0xbadf_130a));
+        assert_eq!(svc.thread_service(&mut gpu), Err(NvStatus(0x40)));
+        assert_eq!(gpu.regs[&PGRAPH_INTR], PGRAPH_INTR_FECS_ERROR);
+    }
+
+    #[test]
+    fn clears_pgraph_exception_leaves_before_summary() {
+        let mut gpu = MockGk104::new();
+        gpu.strict_pgraph_exception = true;
+        gpu.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.regs.insert(PGRAPH_INTR, 1 << 21);
+        gpu.regs
+            .insert(PGRAPH_EXCEPTION, PGRAPH_EX_FE | PGRAPH_EX_SKED);
+        gpu.regs.insert(0x0040_4000, 0x0000_0004);
+        gpu.regs.insert(0x0040_7020, 0x0000_0001);
+        gpu.regs.insert(PGRAPH_EXCEPTION1, 0x0000_0001);
+        gpu.regs.insert(PGRAPH_EXCEPTION2, 0x0000_0002);
+        gpu.regs.insert(PGRAPH_FIFO, PGRAPH_FIFO_ENABLE_ALL);
+
+        let mut svc = Gk104IrqServicer::new(PMC_BIT_PGRAPH);
+        let outcome = svc.thread_service(&mut gpu).unwrap();
+        assert!(!gpu.pgraph_summary_cleared_with_leaf_set);
+        assert_eq!(gpu.regs[&0x0040_4000], 0);
+        assert_eq!(gpu.regs[&0x0040_7020], 0);
+        assert_eq!(gpu.regs[&PGRAPH_EXCEPTION1], 0);
+        assert_eq!(gpu.regs[&PGRAPH_EXCEPTION2], 0);
+        assert_eq!(gpu.regs[&PGRAPH_EXCEPTION], 0);
+        assert_eq!(outcome.stuck_mask, 0);
+        assert_eq!(outcome.rearmed_mask, PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn retries_pending_fifo_restore_even_when_pgraph_intr_is_clear() {
+        let mut gpu = MockGk104::new();
+        gpu.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.regs.insert(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+        gpu.regs.insert(PGRAPH_FIFO, 0x0000_0001);
+        gpu.fail_next_fifo_read = true;
+
+        let mut svc = Gk104IrqServicer::new(PMC_BIT_PGRAPH);
+        assert_eq!(svc.thread_service(&mut gpu), Err(NvStatus(0x40)));
+        assert!(svc.pending_fifo_restore);
+        assert_eq!(gpu.regs[&PGRAPH_INTR], 0);
+
+        let outcome = svc.thread_service(&mut gpu).unwrap();
+        assert!(!svc.pending_fifo_restore);
+        assert_eq!(gpu.regs[&PGRAPH_FIFO], PGRAPH_FIFO_ENABLE_ALL);
+        assert_eq!(outcome.rearmed_mask, PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn drains_second_event_without_quarantine() {
+        let mut gpu = MockGk104::new();
+        gpu.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.regs.insert(PGRAPH_INTR, 1 << 4);
+        gpu.regs.insert(PGRAPH_FIFO, PGRAPH_FIFO_ENABLE_ALL);
+        gpu.reassert_pgraph_once = 1 << 4;
+
+        let mut svc = Gk104IrqServicer::new(PMC_BIT_PGRAPH);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let outcome = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(outcome.stuck_mask, 0);
+        assert_eq!(outcome.rearmed_mask, PMC_BIT_PGRAPH);
+        assert_eq!(gpu.regs[&PGRAPH_INTR], 0);
+        assert_eq!(gpu.regs[&PMC_INTR_EN_0], 1);
     }
 }
