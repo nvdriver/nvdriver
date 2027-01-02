@@ -11516,7 +11516,9 @@ mod version_negotiation_tests {
             escape: escape::RM_ALLOC,
             control_node: true,
         };
-        let step = node.prepare(&call, &mut top);
-        assert!(matches!(step, Step::Copy { address: 1, len: 304 }));
+        let Step::Copy { address, len } = node.prepare(&call, &mut top) else {
+            panic!("channel alloc asks for no copy");
+        };
+        assert_eq!((address, len), (1, 304));
     }
 }

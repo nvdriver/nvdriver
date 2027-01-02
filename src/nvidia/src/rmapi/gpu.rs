@@ -6578,7 +6578,8 @@ fn fb_info_v2_with_arch_heap_opt(
     params: &mut [u8],
 ) -> NvStatus {
     let count = get(params, 0) as usize;
-    if count == 0 || count > 128 {
+    // The R470 block (412 bytes) holds 51 entries, fewer than the 128 of the 580 one.
+    if count == 0 || count > 128 || count > params.len().saturating_sub(4) / 8 {
         return status::INVALID_ARGUMENT;
     }
     let info = fb_info_kib(

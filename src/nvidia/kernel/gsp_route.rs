@@ -22474,6 +22474,14 @@ mod tests {
                     assert_eq!(ask(&mut node, object, cmd, &mut params[..len]), (None, 0));
                     assert_eq!(params, [0xa5; 340]);
                 }
+                // R470 sizes without a translation are refused here, not sent short or left to the native provider.
+                for (object, cmd, len) in [(dev, 0x0080_0289, 4), (sub, 0x2080_012f, 904), (sub, 0x2080_1303, 412)] {
+                    let mut params = [0u8; 904];
+                    wr(&mut params, 0, 1);
+                    let sent = params;
+                    assert_eq!(ask(&mut node, object, cmd, &mut params[..len]), (Some(0), ST_NOT_SUPPORTED));
+                    assert_eq!(params, sent);
+                }
                 let g = ga10x::get(gpu).unwrap();
                 let mut engines = [0x5au8; 340];
                 wr(&mut engines, 0, 2);

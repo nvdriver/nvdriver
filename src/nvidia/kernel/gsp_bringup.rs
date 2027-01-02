@@ -3999,7 +3999,12 @@ pub fn forward_escape(
             // GSP-RM RPC failure (including `level > 2`); under 620.73.04+ (`table_nice == false`)
             // `kfifoValidateInterleaveLevelAccess_IMPL` returns INVALID_ARGUMENT for `level > 2` and propagates
             // RPC errors via `NV_CHECK_OK_OR_RETURN`. See `gsp_route::pre`.
-            let st = if matches!(cmd, 0xa06c_0107 | 0xa06f_0109) && params.len() >= 4 {
+            let st = if gsp_abi() == GspAbiVersion::R580
+                && nv_rs_core::rmapi::r470_compat::is_untranslated_r470_control(cmd, params.len())
+            {
+                // An R470 block is shorter than the one 580 GSP-RM reads. See `gsp_route::pre`.
+                nv_rs_core::rmapi::status::NOT_SUPPORTED
+            } else if matches!(cmd, 0xa06c_0107 | 0xa06f_0109) && params.len() >= 4 {
                 let req_level = idx::u32(params, 0);
                 let table_nice = nv_rs_core::gpu_nice::interleave_table_requires_nice(cmd);
                 if req_level > 2 {
