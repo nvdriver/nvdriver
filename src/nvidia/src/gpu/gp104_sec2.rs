@@ -112,6 +112,7 @@ impl<R: RegisterIo, W: FnMut()> Bus<'_, R, W> {
     fn emem_bounds(&mut self) -> Result<Ring, Error> {
         let hwcfg1 = read32_checked(self.io, HWCFG1)?;
         let exp = ((hwcfg1 >> 21) & 0x1f) + 8;
+        // stock divergence SD-5659b: reject HWCFG1 shift counts >= 32 instead of wrapping mod 32.
         let base = 1u32.checked_shl(exp).ok_or(Error::Malformed)?;
         let cfg = read32_checked(self.io, EMEM_CFG)?;
         let size = (cfg & 0x1ff) << 8;

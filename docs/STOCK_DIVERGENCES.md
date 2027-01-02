@@ -587,6 +587,29 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/gp104_sec2.rs` (`Bus::emem_bounds`, comment `stock divergence SD-5659`).
 - **Status:** open.
 
+### SD-5659b — GP104 rejects SEC2 `HWCFG1` shift counts `>= 32`
+
+- **Stock:** In 580.178.04 `nv-kernel.o_binary`, `_nv055741rm` (`0xa542e0`) reads
+  `HWCFG1` (`0x8712c`), extracts `field = (val >> 21) & 0x1f`, adds `8`, and executes
+  x86-64 `shl %cl, %eax` (`0xa54314`) with `%eax = 1`. Because `shl` masks `%cl` by
+  `0x1f`, `field` values `24..=31` wrap modulo 32 to `0..=7`, returning
+  `1 << ((field + 8) & 0x1f)` (`0x80` for `field = 31`). Note: the binary oracle
+  (`tools/check_gpu_sec2_gp104_binary.py`) exercises only `field = 31` in this range;
+  fields `24..=30` are inferred from the same `shl %cl, %eax` masking.
+- **nvdriver:** `Bus::emem_bounds` uses `1u32.checked_shl(exp).ok_or(Error::Malformed)?`
+  and returns `Error::Malformed` before reading `EMEM_CFG` (`0x87abc`) for `field`
+  `24..=31`.
+- **Why:** Wrapping the shift count produces bogus EMEM base addresses (`0x1..=0x80`)
+  that fail alignment or silently alias instead of failing closed on invalid register
+  state.
+- **Stock's likely reason:** An unchecked C shift (`1U << (field + 8)`) assumes hardware
+  keeps `HWCFG1[25:21]` below `24` (e.g., `0xca0e1136` yields `field = 16`, base
+  `0x100_0000`).
+- **Suspect it when:** Graphics bootstrap returns `Malformed` before reading `EMEM_CFG`
+  (`0x87abc`) and `HWCFG1` (`0x8712c`) bits `[25:21]` are `24..=31`.
+- **Code:** `src/nvidia/src/gpu/gp104_sec2.rs` (`Bus::emem_bounds`, comment `stock divergence SD-5659b`).
+- **Status:** open.
+
 ## GSP-RM events and RC
 
 ### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING
