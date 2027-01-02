@@ -728,6 +728,52 @@ fn a_restore_that_fails_every_stop_is_finished_by_a_later_resume() {
 }
 
 #[test]
+fn a_resumed_restore_that_fails_part_way_keeps_its_updated_record() {
+    let mut card = Card::new();
+    let mut clocks = raised(&mut card, 80);
+    card.stuck = Some(GPC);
+    for _ in 0..5 {
+        assert!(clocks.stop(&mut card, nap).is_err());
+    }
+    let first = clocks.retained();
+    assert_eq!(ndiv(first.held[0]), 80);
+    // At the next start the fault clears, the first descent write lands with a failed readback,
+    // and the direct restore of the boot word fails too.
+    card.stuck = None;
+    card.break_after_write = Some((GPC, 80 - STEP));
+    card.write_fault = Some((GPC, BOOT_NDIV));
+    let mut resumed = OpenLoop::resume(&mut card, first).unwrap();
+    assert!(resumed.stop(&mut card, nap).is_err());
+    assert_eq!(card.multipliers(), [80 - STEP, 36, 36]);
+    // What the runtime start keeps when this stop fails (`retain_p4_clock(clock.retained())`).
+    let updated = resumed.retained();
+    assert_eq!(ndiv(updated.held[0]), 80 - STEP);
+    // That controller is gone, and the fault clears.
+    card.write_fault = None;
+    card.writes.clear();
+    // The first record would take 76 for a word of somebody else and leave the core raised.
+    let mut stale = OpenLoop::resume(&mut card, first).unwrap();
+    assert_eq!(
+        stale.stop(&mut card, nap),
+        Err(Error::Request(GPC, card.words[&GPC]))
+    );
+    assert!(card.writes.is_empty());
+    // The updated record finishes it, and no write on the way raises a clock.
+    let mut clocks = OpenLoop::resume(&mut card, updated).unwrap();
+    clocks.stop(&mut card, nap).unwrap();
+    assert!(clocks.restored());
+    assert!(card.at_boot());
+    assert!(card
+        .writes
+        .iter()
+        .all(|&(r, w)| r != GPC || ndiv(w) <= 80 - STEP));
+    assert!(card
+        .writes
+        .iter()
+        .all(|&(r, w)| r == GPC || ndiv(w) <= BOOT_NDIV));
+}
+
+#[test]
 fn a_resume_keeps_the_floor_of_a_core_that_booted_at_ndiv_35() {
     let mut card = Card::new();
     let gpc_35 = GPC_BOOT & !NDIV | u32::from(BOOT_NDIV_LOW) << 4;

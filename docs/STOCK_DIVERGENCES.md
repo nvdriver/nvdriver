@@ -810,14 +810,19 @@ Existing entries keep their original numbers.
   in the fixed mode of `SW_FREQ_REQ`. With `p4_gpc_ndiv=N` the runtime worker writes the GPC (`0x132a58`), XBAR
   (`0x136458`) and SYS (`0x136e58`) multipliers itself: the GPC to N (at most 88, 1113.75 MHz), XBAR and SYS to 97 and
   90 % of it (the ratio of the P0 maxima above), never below their boot words. Moves are four multipliers, 1 ms apart, followers up
-  before the core and down after it, each write read back. It never writes a voltage: the rail PWM words
+  before the core and down after it, each write read back; when a stepped descent back to the VBIOS's clocks fails, the
+  restore writes each request it owns straight to its boot word in one write (for example the GPC from NDIV 80 to 36). It never writes a voltage: the rail PWM words
   (`0x20340`..`0x2034c`) are read at the start and at every 200 ms tick, and a word that changes or does not read
   puts the VBIOS's clocks back. So do 80 °C (until 70 °C), no temperature, `idle_pstate_delay_s` without load when
   `idle_pstate=1` (load is `NV_PGRAPH_STATUS` non-zero or an RM call that schedules work), a request word that is not
   the one it last wrote (left alone, the others go back), a failed write or readback (both stop the controller until
   the runtime restarts), and the runtime stop (unbind, unload, suspend, AER, removal), which restores the exact
   words found. A restore that does not read back is retried at every tick; one that still fails at the stop (five
-  tries) is kept with the GPU object and finished at the next runtime start before any controller starts. A word of
+  tries) is kept with the GPU object, and the next runtime start tries it again before any controller starts. That is
+  an attempt, not a guarantee: if it fails again, that runtime starts no controller and does not retry on its ticks
+  (the next try is the runtime start after it, with the updated record), and the record lives only as long as the GPU
+  object, so device removal or module unload drops it. `dmesg` says `the earlier restore is still not finished` with
+  the register and word until it is done. A word of
   somebody else is never written. It starts only on a GP104 Tesla P4 whose three requests are in fixed mode, with the core at NDIV 35 or 36
   (that multiplier is then the floor of the clock) and XBAR and SYS not above 36.
 - **Why:** on master the P4 runs CUDA at about 457 MHz, 42 % of stock's clock (#897: 8.1 against 53.6 tok/s with

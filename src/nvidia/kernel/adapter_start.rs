@@ -3762,9 +3762,16 @@ impl P4Clock {
         if let Some(retained) = lease.p4_clock_retained() {
             // SAFETY: as below.
             let mut guard = unsafe { lease.lock_register_io() }.ok()?;
-            // SAFETY: a busy wait of the settle time, with no lock but the register guard held.
-            let finished = OpenLoop::resume(&mut guard, retained)
-                .and_then(|mut clock| clock.stop(&mut guard, |us| unsafe { nv_rs_os_busy_us(us) }));
+            let finished = OpenLoop::resume(&mut guard, retained).and_then(|mut clock| {
+                // SAFETY: a busy wait of the settle time, with no lock but the register guard held.
+                let stopped = clock.stop(&mut guard, |us| unsafe { nv_rs_os_busy_us(us) });
+                if stopped.is_err() {
+                    // This stop may have moved some requests before it failed: the record kept
+                    // is the updated one, so that the next start takes those words for its own.
+                    lease.retain_p4_clock(Some(clock.retained()));
+                }
+                stopped
+            });
             match finished {
                 Ok(()) => {
                     lease.retain_p4_clock(None);
