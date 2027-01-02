@@ -3504,26 +3504,33 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_ctrl_train`, `kms_dp_notify_lt_send`).
 - **Status:** open.
 
-### SD-21: a refused DP_CTRL retries once with FALLBACK_CONFIG, at the same rate
-- **Stock:** `EvoMainLink::train` (`dp_evoadapter.cpp` ~1514-1659) clears `FALLBACK_CONFIG` before each
+### SD-21: a refused DP_CTRL without CR/EQ bits still retries once with FALLBACK_CONFIG at the same rate
+- **Stock:** `EvoMainLink::train` (`dp_evoadapter.cpp:1512-1676`) clears `FALLBACK_CONFIG` before each
   `DP_CTRL`, sleeps `retryTimeMs`, and stops that inner loop after success or 3 tries or `retryTimeMs == 0`.
-  The outer loop then sets `FALLBACK_CONFIG` and walks `lowerConfig` / `CR_DONE_LANE`, clearing the bit again
-  before the next `DP_CTRL`.
-- **nvdriver:** same inner loop (up to 3 calls, sleep `retryTimeMs` only while it is non-zero). After that,
-  one `DP_CTRL` with `FALLBACK_CONFIG` (bit 14) at the same bw and lanes. No `lowerConfig` walk. With
-  `TRAIN_PHY_REPEATER` set, this whole sequence runs once per target, from the last of N repeaters down to the
-  sink, so one training makes up to 4 * (N + 1) `DP_CTRL` calls; the first target that still fails ends it.
+  On failure it aborts immediately on `LINK_STATUS_DISCONNECTED`, drops `TRAIN_PHY_REPEATER` to transparent mode on
+  `INVALID_PARAMETER | TRAIN_PHY_REPEATER`, and walks `lowerConfig` / `CR_DONE_LANE` (bounded by
+  `NV_DP_RBR_FALLBACK_MAX_TRIES = 3`) on `CLOCK_RECOVERY` / `CHANNEL_EQUALIZATION`. If neither CR nor EQ is set,
+  stock breaks without a same-rate retry.
+- **nvdriver:** matches stock's inner retry loop, `LINK_STATUS_DISCONNECTED` abort, `TRAIN_PHY_REPEATER`
+  transparent-mode fallback, and `lowerConfig` / `CR_DONE_LANE` rate/lane fallback ladder (clamping 1-lane
+  wraparound to the sink's max lane count so 2-lane sinks never train at 4 lanes, and validating auto-watermark SST
+  and DSC capacity against the trained fallback link). For non-CR/EQ refusals (such as FEC-only errors or generic
+  refusals with `err == 0`), nvdriver still keeps one same-rate `DP_CTRL` retry with `FALLBACK_CONFIG` (bit 14) set.
   Downspread bits are set when a successful `GET_CAPS` says the GPU has no downspread. `TRAIN_PHY_REPEATER` is set
   when `bIsTrainPhyRepeater` is set, both repeater counts are valid and the DPCD count equals the DFP count,
   including 0 == 0. A failed `DFP_GET_INFO` leaves the DFP count invalid and the bit clear; a failed LTTPR read
   counts as a valid DPCD count of 0, as in stock.
-- **Why:** the rate ladder is a second policy on top of the retry the 0x25 window needs. Keeping the existing
-  same-rate fallback preserves the host tests and the previous DSC rollback behaviour.
-- **Stock's likely reason:** a sink that fails clock recovery at the requested rate can still train at a lower one.
-- **Suspect it when:** stock trains a lower rate after `DP_CTRL` fails and nvdriver either succeeds at the
-  original rate via bit 14 or gives up. dmesg: `DP_CTRL bw=0x.. lanes=.. refused ... retrying with fallback`.
-- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_ctrl_train`, `kms_dp_ornament_cmd`).
-- **Status:** open.
+- **Why:** keeping the one same-rate `FALLBACK_CONFIG` retry for non-CR/EQ refusals preserves compatibility with
+  existing RM refusal paths and host tests while restoring stock's full CR/EQ rate/lane fallback and LTTPR
+  transparent-mode recovery.
+- **Stock's likely reason:** a sink that fails clock recovery or channel equalization at the requested rate can
+  still train at a lower rate or lane count, and a disconnected sink needs no further retries.
+- **Suspect it when:** a non-CR/EQ `DP_CTRL` refusal succeeds on the extra same-rate `FALLBACK_CONFIG` retry where
+  stock would give up immediately (`dmesg: DP_CTRL bw=0x.. lanes=.. refused ... retrying with fallback`).
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp14_lower_rate`, `kms_dp14_lower_config`,
+  `kms_dp_ctrl_train`, `kms_dp_ornament_cmd`, `kms_train_dp_link_locked`).
+- **Status:** open (CR/EQ `lowerConfig`/`CR_DONE_LANE`, disconnect abort, and LTTPR transparent fallback implemented
+  and verified offline; same-rate `FALLBACK_CONFIG` retry retained for non-CR/EQ refusals; not run on hardware).
 
 ### SD-22: a failed sink-cap read installs fake DPCD immediately
 - **Stock:** `DPCDHALImpl::notifyHPD(true)` (`dp_configcaps.cpp:1150-1169`, 620.73.04) calls

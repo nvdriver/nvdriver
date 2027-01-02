@@ -619,6 +619,13 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV0073_DP_CMD_TRAIN_PHY_REPEATER      (1U << 13)
 #define NV0073_DP_CMD_FALLBACK_CONFIG         (1U << 14)
 #define NV0073_DP2X_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION (1U << 19)
+#define NV0073_DP_ERR_CLOCK_RECOVERY          (1U << 4)
+#define NV0073_DP_ERR_CHANNEL_EQUALIZATION    (1U << 5)
+#define NV0073_DP_ERR_TRAIN_PHY_REPEATER      (1U << 6)
+#define NV0073_DP_ERR_CR_DONE_LANE_SHIFT      8U
+#define NV0073_DP_ERR_CR_DONE_LANE_MASK       0xfU
+#define NV0073_DP_ERR_LINK_STATUS_DISCONNECTED (1U << 29)
+#define NV0073_DP_ERR_INVALID_PARAMETER       (1U << 30)
 #define NV0073_DP_ERR_ENABLE_FEC              (1U << 7)
 #define NV0073_DP_AUXCH_CMD_NATIVE_WRITE      0x08U
 #define NV0073_DP_AUXCH_CMD_NATIVE_READ       0x09U
@@ -8353,9 +8360,58 @@ static u32 kms_dp_ornament_cmd(u32 cmd, const u8 *caps, u32 caps_len,
 	return cmd;
 }
 
-/* Stock EvoMainLink::train inner loop: up to 3 DP_CTRL calls while RM returns
- * retryTimeMs, then one FALLBACK_CONFIG retry at the same bw/lanes.
- * stock divergence SD-21: stock then walks lowerConfig / CR_DONE_LANE. */
+/* Stock LinkRates::getLowerRate (dp_linkconfig.h:135-149) for DP 1.4 rates. */
+static u32 kms_dp14_lower_rate(u32 bw)
+{
+	switch (bw) {
+	case 0x1eU:
+		return 0x14U;
+	case 0x14U:
+		return 0x0aU;
+	case 0x0aU:
+		return 0x06U;
+	default:
+		return 0U;
+	}
+}
+
+/* Stock LinkConfiguration::lowerConfig (dp_linkconfig.cpp:36-82): step down link
+ * rate or lane count (clamping the 1-lane wraparound to max_lanes so a 2-lane
+ * sink is never trained at 4 lanes). Returns false when no valid config remains. */
+static bool kms_dp14_lower_config(u32 *bw, u32 *lanes, u32 max_lanes,
+				  bool reduce_lane_cnt)
+{
+	u32 lower_rate = kms_dp14_lower_rate(*bw);
+	u32 reset_lanes = (max_lanes == 1U || max_lanes == 2U || max_lanes == 4U)
+			  ? max_lanes : 4U;
+
+	if (reduce_lane_cnt) {
+		if (*lanes == 1U) {
+			if (lower_rate != 0U) {
+				*lanes = reset_lanes;
+				*bw = lower_rate;
+			} else {
+				*lanes = 0U;
+			}
+		} else {
+			*lanes /= 2U;
+		}
+	} else {
+		if (lower_rate != 0U)
+			*bw = lower_rate;
+		else
+			*lanes /= 2U;
+	}
+	return *lanes != 0U;
+}
+
+/* Stock EvoMainLink::train (dp_evoadapter.cpp:1512-1676):
+ * - Inner loop: up to 3 DP_CTRL calls while RM returns retryTimeMs > 0.
+ * - Outer loop: walk LTTPR repeaters down to sink; abort on LINK_STATUS_DISCONNECTED;
+ *   drop LTTPR to transparent mode on INVALID_PARAMETER | TRAIN_PHY_REPEATER;
+ *   walk lowerConfig / CR_DONE_LANE on CLOCK_RECOVERY / CHANNEL_EQUALIZATION
+ *   (bounded by NV_DP_RBR_FALLBACK_MAX_TRIES = 3); preserve one same-rate
+ *   FALLBACK_CONFIG retry for non-CR/EQ refusals (stock divergence SD-21). */
 static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 			     u32 cmd, u32 bw, u32 lanes,
 			     const struct nv_rs_kms_dp_sink *sink,
@@ -8364,6 +8420,12 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 {
 	u32 target = 0U;
 	u32 st = 0xffffffffU;
+	u32 init_bw = bw, init_lanes = lanes;
+	u32 cur_bw = bw, cur_lanes = lanes;
+	u32 rbr_fallback_count = 0U;
+	u32 outer_iters = 0U;
+	bool is_fake_lt = (cmd & NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) != 0U;
+	bool did_same_rate_fallback = false;
 	bool phy;
 	bool notified;
 
@@ -8377,19 +8439,20 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (dp_notify_lt && dev->caps.rm_abi_flags & NV_RS_KMS_ABI_FLAG_GMC)
 		notified = kms_dp_notify_lt_send(dev, dpy_id, true);
 
-	for (;;) {
+	while (outer_iters++ < 48U) {
 		u32 attempt;
-		u32 data = (bw << 8) | (lanes & 0x1fU) | ((target & 0xfU) << 19);
+		u32 data = (cur_bw << 8) | (cur_lanes & 0x1fU) | ((target & 0xfU) << 19);
 		u32 try_cmd = cmd & ~NV0073_DP_CMD_FALLBACK_CONFIG;
+		u32 last_err = 0U;
 		bool fec_bad = false;
 
 		for (attempt = 0U; attempt < 3U; attempt++) {
 			u32 retry_ms = 0U;
 
 			st = kms_dp_ctrl_gsp(dev, dpy_id, try_cmd, data,
-					     out_data, err, &retry_ms);
+					     out_data, &last_err, &retry_ms);
 			fec_bad = (try_cmd & NV0073_DP_CMD_ENABLE_FEC_TRUE) != 0U &&
-				  err && (*err & NV0073_DP_ERR_ENABLE_FEC) != 0U;
+				  (last_err & NV0073_DP_ERR_ENABLE_FEC) != 0U;
 			if (st == 0U && !fec_bad)
 				break;
 			/* A completed call that only failed FEC is not an RM retry. */
@@ -8397,21 +8460,102 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 				break;
 			msleep(retry_ms);
 		}
-		if (st != 0U || fec_bad) {
+		if (err)
+			*err = last_err;
+		if (st == 0U && fec_bad)
+			st = 0xffffffffU;
+		if (st == 0U) {
+			if (!phy || target == 0U)
+				break;
+			target--;
+			did_same_rate_fallback = false;
+			continue;
+		}
+		/* Do not retry or lower config when RM reports the sink disconnected. */
+		if ((last_err & NV0073_DP_ERR_LINK_STATUS_DISCONNECTED) != 0U)
+			break;
+		/* RM has fewer LTTPRs than expected: drop to transparent mode. */
+		if (phy &&
+		    (last_err & NV0073_DP_ERR_INVALID_PARAMETER) != 0U &&
+		    (last_err & NV0073_DP_ERR_TRAIN_PHY_REPEATER) != 0U) {
+			phy = false;
+			target = 0U;
+			cmd &= ~NV0073_DP_CMD_TRAIN_PHY_REPEATER;
+			did_same_rate_fallback = false;
+			continue;
+		}
+		if (!is_fake_lt &&
+		    (last_err & (NV0073_DP_ERR_CLOCK_RECOVERY | NV0073_DP_ERR_CHANNEL_EQUALIZATION)) != 0U) {
+			bool fell_back = false;
+
+			if ((last_err & NV0073_DP_ERR_CLOCK_RECOVERY) != 0U) {
+				if (cur_bw != 0x06U) {
+					if (!kms_dp14_lower_config(&cur_bw, &cur_lanes, init_lanes, false))
+						break;
+					fell_back = true;
+				} else {
+					u32 cr_lanes = (last_err >> NV0073_DP_ERR_CR_DONE_LANE_SHIFT) &
+						       NV0073_DP_ERR_CR_DONE_LANE_MASK;
+					if (cr_lanes > init_lanes)
+						cr_lanes = init_lanes;
+					while (cr_lanes != 0U && cr_lanes != 1U &&
+					       cr_lanes != 2U && cr_lanes != 4U)
+						cr_lanes--;
+					if (cr_lanes == 0U) {
+						cr_lanes = cur_lanes / 2U;
+						if (cr_lanes == 0U)
+							break;
+					}
+					cur_lanes = cr_lanes;
+					cur_bw = init_bw;
+					rbr_fallback_count++;
+					fell_back = true;
+				}
+			}
+			if ((last_err & NV0073_DP_ERR_CHANNEL_EQUALIZATION) != 0U) {
+				u32 cr_lanes = (last_err >> NV0073_DP_ERR_CR_DONE_LANE_SHIFT) &
+					       NV0073_DP_ERR_CR_DONE_LANE_MASK;
+				if (cr_lanes == 0U) {
+					if (cur_bw == 0x06U ||
+					    !kms_dp14_lower_config(&cur_bw, &cur_lanes, init_lanes, false))
+						break;
+				} else {
+					if (!kms_dp14_lower_config(&cur_bw, &cur_lanes, init_lanes, true))
+						break;
+				}
+				fell_back = true;
+			}
+			/* Stock displayport.h:870 NV_DP_RBR_FALLBACK_MAX_TRIES = 3. */
+			if (!fell_back || rbr_fallback_count >= 3U)
+				break;
+			if (phy && sink)
+				target = sink->phy_dpcd;
+			did_same_rate_fallback = false;
+			kms_fail(st, "dpy 0x%x: DP_CTRL err=0x%x; falling back to bw=0x%x lanes=%u",
+				 dpy_id, last_err, cur_bw, cur_lanes);
+			continue;
+		}
+		if (!did_same_rate_fallback) {
+			did_same_rate_fallback = true;
 			kms_fail(st, "dpy 0x%x: DP_CTRL bw=0x%x lanes=%u refused st=0x%x err=0x%x; retrying with fallback",
-				 dpy_id, bw, lanes, st, err ? *err : 0U);
+				 dpy_id, cur_bw, cur_lanes, st, last_err);
 			try_cmd |= NV0073_DP_CMD_FALLBACK_CONFIG;
-			st = kms_dp_ctrl_gsp(dev, dpy_id, try_cmd, data, out_data, err, NULL);
+			st = kms_dp_ctrl_gsp(dev, dpy_id, try_cmd, data, out_data, &last_err, NULL);
+			if (err)
+				*err = last_err;
 			fec_bad = (try_cmd & NV0073_DP_CMD_ENABLE_FEC_TRUE) != 0U &&
-				  err && (*err & NV0073_DP_ERR_ENABLE_FEC) != 0U;
+				  (last_err & NV0073_DP_ERR_ENABLE_FEC) != 0U;
 			if (st == 0U && fec_bad)
 				st = 0xffffffffU;
+			if (st == 0U && !fec_bad) {
+				if (!phy || target == 0U)
+					break;
+				target--;
+				did_same_rate_fallback = false;
+				continue;
+			}
 		}
-		if (st != 0U || fec_bad)
-			break;
-		if (!phy || target == 0U)
-			break;
-		target--;
+		break;
 	}
 	if (notified && !kms_dp_notify_lt_send(dev, dpy_id, false))
 		notified = false;
@@ -8826,34 +8970,41 @@ rm_sst:
 		if (flush_entered)
 			flush_ok = kms_set_sor_flush_mode_gsp(dev, sor, head, false);
 
-		if (st == 0U && flush_ok && dev->dp_manual_enabled) {
-			u32 trained_bw, trained_lanes;
-			u32 stream_st = 0U;
-			int wm_rc = 0;
+		if (st == 0U && flush_ok) {
+			u32 trained_lanes = trained_data & 0x1fU;
+			u32 trained_bw = (trained_data >> 8) & 0xffU;
 
-			trained_lanes = trained_data & 0x1fU;
-			trained_bw = (trained_data >> 8) & 0xffU;
 			if ((trained_lanes != 1U && trained_lanes != 2U && trained_lanes != 4U) ||
 			    kms_dp14_norm_link_bw((u8)trained_bw) != trained_bw) {
 				trained_bw = link_bw;
 				trained_lanes = eff_max_lanes;
 			}
-			if (!have_wm || trained_bw != link_bw || trained_lanes != eff_max_lanes) {
-				wm_rc = nv_rs_modeset_calc_dp_sst_watermark(caps_ok ? caps : NULL,
-									    caps_len, trained_bw,
-									    trained_lanes, pclk_hz,
-									    mode->hdisplay,
-									    mode->htotal,
-									    is_10bpc ? 10U : 8U,
-									    &tu, &wm, &hb, &vb);
-			}
-			if (wm_rc != 0 ||
-			    !kms_dp_config_stream_sst_gsp(dev, head, sor, sor_proto,
-							  tu, wm, hb, vb, false, &stream_st)) {
-				pr_warn("nvidia_rs_modeset: DP SST config_stream fail dpy=0x%x head=%u sor=%u bw=0x%x lanes=%u wm_rc=%d st=0x%x tu=%u wm=%u hb=%u vb=%u\n",
-					dpy_id, head, sor, trained_bw, trained_lanes,
-					wm_rc, stream_st, tu, wm, hb, vb);
-				return false;
+			if (dev->dp_manual_enabled) {
+				u32 stream_st = 0U;
+				int wm_rc = 0;
+
+				if (!have_wm || trained_bw != link_bw || trained_lanes != eff_max_lanes) {
+					wm_rc = nv_rs_modeset_calc_dp_sst_watermark(caps_ok ? caps : NULL,
+										    caps_len, trained_bw,
+										    trained_lanes, pclk_hz,
+										    mode->hdisplay,
+										    mode->htotal,
+										    is_10bpc ? 10U : 8U,
+										    &tu, &wm, &hb, &vb);
+				}
+				if (wm_rc != 0 ||
+				    !kms_dp_config_stream_sst_gsp(dev, head, sor, sor_proto,
+								  tu, wm, hb, vb, false, &stream_st)) {
+					pr_warn("nvidia_rs_modeset: DP SST config_stream fail dpy=0x%x head=%u sor=%u bw=0x%x lanes=%u wm_rc=%d st=0x%x tu=%u wm=%u hb=%u vb=%u\n",
+						dpy_id, head, sor, trained_bw, trained_lanes,
+						wm_rc, stream_st, tu, wm, hb, vb);
+					return false;
+				}
+			} else if ((trained_bw != link_bw || trained_lanes != eff_max_lanes) &&
+				   kms_dp14_uncomp_cap_bps_margin(trained_bw, trained_lanes) < req_bps) {
+				return kms_fail(false, "dpy 0x%x: DP fallback bw=0x%x lanes=%u below mode req %llu bps",
+						dpy_id, trained_bw, trained_lanes,
+						(unsigned long long)req_bps);
 			}
 		}
 		if (st != 0U || !flush_ok) {

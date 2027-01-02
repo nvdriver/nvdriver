@@ -2522,6 +2522,8 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_ctrl_gsp("),
             extract_function(source, "static bool kms_dp_notify_lt_send("),
             extract_function(source, "static u32 kms_dp_ornament_cmd("),
+            extract_function(source, "static u32 kms_dp14_lower_rate("),
+            extract_function(source, "static bool kms_dp14_lower_config("),
             extract_function(source, "static u32 kms_dp_ctrl_train("),
             extract_function(source, "static void kms_dp_fake_train_locked("),
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
@@ -8177,6 +8179,228 @@ int main(void) {{
                 check=True,
             )
             self._run_probe(probe, "kms_enable_vblank_updates_vblank_irq_armed", cwd=tmp)
+
+    def test_dp_ctrl_train_fallback_ladder_disconnect_and_lttpr_transparent(self) -> None:
+        source = MODESET_SOURCE.read_text(encoding="utf-8")
+        dp_defines = extract_block(
+            source,
+            "#define NV0073_DP_CMD_ENABLE_FEC_TRUE",
+            "#define NV0073_DP_ERR_ENABLE_FEC              (1U << 7)",
+        )
+        ornament_fn = extract_function(source, "static u32 kms_dp_ornament_cmd(")
+        lower_rate_fn = extract_function(source, "static u32 kms_dp14_lower_rate(")
+        lower_cfg_fn = extract_function(source, "static bool kms_dp14_lower_config(")
+        train_fn = extract_function(source, "static u32 kms_dp_ctrl_train(")
+        harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+
+#define NV_RS_KMS_ABI_FLAG_GMC (1U << 0)
+{dp_defines}
+
+struct nv_rs_kms_dp_sink {{
+    bool phy_dpcd_ok;
+    bool phy_rm_ok;
+    u32 phy_dpcd;
+    u32 phy_rm;
+}};
+
+struct nv_rs_kms_device {{
+    struct {{
+        u32 rm_abi_flags;
+    }} caps;
+}};
+
+static bool dp_notify_lt;
+static u32 msleep_calls;
+static void msleep(u32 ms) {{ (void)ms; msleep_calls++; }}
+static bool kms_dp_notify_lt_send(struct nv_rs_kms_device *dev, u32 dpy_id, bool in_progress) {{
+    (void)dev; (void)dpy_id; (void)in_progress;
+    return true;
+}}
+#define kms_fail(ret, fmt, ...) ((void)(ret))
+
+struct dp_ctrl_call {{
+    u32 cmd;
+    u32 data;
+}};
+static struct dp_ctrl_call calls[64];
+static u32 call_n;
+
+struct mock_reply {{
+    u32 st;
+    u32 err;
+    u32 retry_ms;
+    u32 out_data;
+}};
+static struct mock_reply replies[64];
+static u32 reply_n;
+static struct mock_reply default_reply;
+
+static void reset_mock(void) {{
+    call_n = 0U;
+    reply_n = 0U;
+    msleep_calls = 0U;
+    memset(&default_reply, 0, sizeof(default_reply));
+}}
+
+static u32 kms_dp_ctrl_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+                           u32 cmd, u32 data, u32 *out_data, u32 *err, u32 *retry_ms) {{
+    struct mock_reply r = (call_n < reply_n) ? replies[call_n] : default_reply;
+    (void)dev; (void)dpy_id;
+    assert(call_n < 64U);
+    calls[call_n].cmd = cmd;
+    calls[call_n].data = data;
+    call_n++;
+    if (out_data)
+        *out_data = r.out_data ? r.out_data : data;
+    if (err)
+        *err = r.err;
+    if (retry_ms)
+        *retry_ms = r.retry_ms;
+    return r.st;
+}}
+
+{ornament_fn}
+{lower_rate_fn}
+{lower_cfg_fn}
+{train_fn}
+
+int main(void) {{
+    struct nv_rs_kms_device dev;
+    struct nv_rs_kms_dp_sink sink;
+    u8 caps[64];
+    u32 out_data = 0U, err = 0U, st;
+
+    memset(&dev, 0, sizeof(dev));
+    memset(&sink, 0, sizeof(sink));
+    memset(caps, 0, sizeof(caps));
+
+    /* 1. lowerConfig unit checks: rate-first and lane-first (4-lane and 2-lane clamp). */
+    {{
+        u32 bw = 0x1eU, lanes = 4U;
+        assert(kms_dp14_lower_config(&bw, &lanes, 4U, false) && bw == 0x14U && lanes == 4U);
+        assert(kms_dp14_lower_config(&bw, &lanes, 4U, false) && bw == 0x0aU && lanes == 4U);
+        assert(kms_dp14_lower_config(&bw, &lanes, 4U, false) && bw == 0x06U && lanes == 4U);
+        assert(kms_dp14_lower_config(&bw, &lanes, 4U, false) && bw == 0x06U && lanes == 2U);
+        assert(kms_dp14_lower_config(&bw, &lanes, 4U, false) && bw == 0x06U && lanes == 1U);
+        assert(!kms_dp14_lower_config(&bw, &lanes, 4U, false) && lanes == 0U);
+
+        bw = 0x14U; lanes = 2U;
+        assert(kms_dp14_lower_config(&bw, &lanes, 2U, true) && bw == 0x14U && lanes == 1U);
+        /* 2-lane sink resets to 2 lanes (never 4) when dropping rate after 1 lane. */
+        assert(kms_dp14_lower_config(&bw, &lanes, 2U, true) && bw == 0x0aU && lanes == 2U);
+    }}
+
+    /* 2. LINK_STATUS_DISCONNECTED aborts immediately without fallback retry. */
+    reset_mock();
+    default_reply.st = 0xffffU;
+    default_reply.err = NV0073_DP_ERR_LINK_STATUS_DISCONNECTED | NV0073_DP_ERR_CLOCK_RECOVERY;
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x1eU, 4U, &sink, NULL, 0U, &out_data, &err);
+    assert(st == 0xffffU && call_n == 1U);
+
+    /* 3. LTTPR INVALID_PARAMETER | TRAIN_PHY_REPEATER drops to transparent mode (target=0). */
+    reset_mock();
+    caps[0x1a] = 1U; /* bIsTrainPhyRepeater */
+    sink.phy_dpcd_ok = true;
+    sink.phy_rm_ok = true;
+    sink.phy_dpcd = 1U;
+    sink.phy_rm = 1U;
+    replies[0].st = 0x1fU;
+    replies[0].err = NV0073_DP_ERR_INVALID_PARAMETER | NV0073_DP_ERR_TRAIN_PHY_REPEATER;
+    replies[1].st = 0U;
+    reply_n = 2U;
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, caps, sizeof(caps), &out_data, &err);
+    assert(st == 0U && call_n == 2U);
+    assert((calls[0].cmd & NV0073_DP_CMD_TRAIN_PHY_REPEATER) != 0U);
+    assert(((calls[0].data >> 19) & 0xfU) == 1U);
+    assert((calls[1].cmd & NV0073_DP_CMD_TRAIN_PHY_REPEATER) == 0U);
+    assert(((calls[1].data >> 19) & 0xfU) == 0U);
+
+    /* 4. CLOCK_RECOVERY walks HBR3 -> HBR2 -> HBR -> RBR, then uses CR_DONE_LANE=2 at init_bw. */
+    reset_mock();
+    memset(caps, 0, sizeof(caps));
+    memset(&sink, 0, sizeof(sink));
+    replies[0].st = 0xffffU; replies[0].err = NV0073_DP_ERR_CLOCK_RECOVERY;
+    replies[1].st = 0xffffU; replies[1].err = NV0073_DP_ERR_CLOCK_RECOVERY;
+    replies[2].st = 0xffffU; replies[2].err = NV0073_DP_ERR_CLOCK_RECOVERY;
+    replies[3].st = 0xffffU; replies[3].err = NV0073_DP_ERR_CLOCK_RECOVERY | (2U << NV0073_DP_ERR_CR_DONE_LANE_SHIFT);
+    replies[4].st = 0U;
+    reply_n = 5U;
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x1eU, 4U, &sink, NULL, 0U, &out_data, &err);
+    assert(st == 0U && call_n == 5U);
+    assert(calls[0].data == 0x1e04U);
+    assert(calls[1].data == 0x1404U);
+    assert(calls[2].data == 0x0a04U);
+    assert(calls[3].data == 0x0604U);
+    assert(calls[4].data == 0x1e02U);
+    assert(out_data == 0x1e02U);
+
+    /* 5. Persistent CR failure at RBR terminates cleanly at NV_DP_RBR_FALLBACK_MAX_TRIES (3). */
+    reset_mock();
+    default_reply.st = 0xffffU;
+    default_reply.err = NV0073_DP_ERR_CLOCK_RECOVERY | (4U << NV0073_DP_ERR_CR_DONE_LANE_SHIFT);
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x0aU, 4U, &sink, NULL, 0U, &out_data, &err);
+    /* 3 passes of (HBR 0x0a -> RBR 0x06) = 6 calls total before rbr_fallback_count == 3 breaks. */
+    assert(st == 0xffffU && call_n == 6U);
+
+    /* 6. CHANNEL_EQUALIZATION with CR_DONE_LANE=4 reduces lanes first, then rate. */
+    reset_mock();
+    replies[0].st = 0xffffU; replies[0].err = NV0073_DP_ERR_CHANNEL_EQUALIZATION | (4U << NV0073_DP_ERR_CR_DONE_LANE_SHIFT);
+    replies[1].st = 0xffffU; replies[1].err = NV0073_DP_ERR_CHANNEL_EQUALIZATION | (2U << NV0073_DP_ERR_CR_DONE_LANE_SHIFT);
+    replies[2].st = 0xffffU; replies[2].err = NV0073_DP_ERR_CHANNEL_EQUALIZATION | (1U << NV0073_DP_ERR_CR_DONE_LANE_SHIFT);
+    replies[3].st = 0U;
+    reply_n = 4U;
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err);
+    assert(st == 0U && call_n == 4U);
+    assert(calls[0].data == 0x1404U);
+    assert(calls[1].data == 0x1402U);
+    assert(calls[2].data == 0x1401U);
+    assert(calls[3].data == 0x0a04U);
+
+    /* 7. CHANNEL_EQUALIZATION with CR_DONE_LANE=0 reduces rate and stops at RBR. */
+    reset_mock();
+    default_reply.st = 0xffffU;
+    default_reply.err = NV0073_DP_ERR_CHANNEL_EQUALIZATION;
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U, 0x14U, 4U, &sink, NULL, 0U, &out_data, &err);
+    assert(st == 0xffffU && call_n == 3U);
+    assert(calls[0].data == 0x1404U);
+    assert(calls[1].data == 0x0a04U);
+    assert(calls[2].data == 0x0604U);
+
+    /* 8. Fake link training never walks lowerConfig; FEC-bad never returns 0. */
+    reset_mock();
+    default_reply.st = 0xffffU;
+    default_reply.err = NV0073_DP_ERR_CLOCK_RECOVERY;
+    st = kms_dp_ctrl_train(&dev, 0x100U,
+                           0x83U | NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION,
+                           0x14U, 4U, &sink, NULL, 0U, &out_data, &err);
+    assert(st == 0xffffU && call_n == 2U && calls[0].data == 0x1404U && calls[1].data == 0x1404U);
+
+    reset_mock();
+    default_reply.st = 0U;
+    default_reply.err = NV0073_DP_ERR_ENABLE_FEC | NV0073_DP_ERR_CHANNEL_EQUALIZATION;
+    st = kms_dp_ctrl_train(&dev, 0x100U, 0x83U | NV0073_DP_CMD_ENABLE_FEC_TRUE,
+                           0x06U, 4U, &sink, NULL, 0U, &out_data, &err);
+    assert(st != 0U);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "dp_fallback_ladder_probe"
+            subprocess.run(
+                [*cc_cmd(), "-std=c11", "-D__KERNEL__", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            self._run_probe(probe, "dp_ctrl_train_fallback_ladder_disconnect_and_lttpr_transparent", cwd=tmp)
 
 
 if __name__ == "__main__":

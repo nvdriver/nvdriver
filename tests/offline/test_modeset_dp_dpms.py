@@ -2495,6 +2495,8 @@ class ModesetDpDpmsTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_ctrl_gsp("),
             extract_function(source, "static bool kms_dp_notify_lt_send("),
             extract_function(source, "static u32 kms_dp_ornament_cmd("),
+            extract_function(source, "static u32 kms_dp14_lower_rate("),
+            extract_function(source, "static bool kms_dp14_lower_config("),
             extract_function(source, "static u32 kms_dp_ctrl_train("),
             extract_function(source, "static void kms_dp_fake_train_locked("),
             extract_function(source, "static bool kms_train_dp_link_locked("),
