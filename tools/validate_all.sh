@@ -25,6 +25,7 @@ while [ "$#" -gt 0 ]; do
         --jobs=*) JOBS=${1#--jobs=} ;;
         -h|--help)
             echo "usage: $0 [--offline] [--jobs N]"
+            echo "The signed startup provenance fixture requires OpenSSL 3.0+ (pkeyutl -rawin), including with --offline."
             exit 0
             ;;
         *)
@@ -343,6 +344,7 @@ step board_reference python3 tests/offline/test_board_reference.py
 step hda_audio_probe python3 tests/offline/test_hda_audio_probe.py
 secs=6 step gsp_firmware_store python3 tests/offline/test_gsp_firmware_store.py
 step startup_provenance python3 tests/offline/test_startup_provenance.py
+step startup_provenance_match python3 tests/offline/test_match_startup_provenance.py
 step test_bind_dev_nodes python3 tests/offline/test_dev_loop_and_fw_extractor.py TestBindDevNodesArguments
 step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/gsp_image.rs
 step ga10x_parity_cleanup python3 tests/vm/test_ga10x_core_parity_cleanup.py

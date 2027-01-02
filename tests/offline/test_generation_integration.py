@@ -207,6 +207,34 @@ class GenerationPlanTests(unittest.TestCase):
         self.assertFalse(out["planning_complete"])
         self.assertTrue(any("overlaps a historical identity" in x for x in out["baseline_review_required"]))
 
+    def test_appended_blacklist_overlap_requires_review(self):
+        import json
+        self.fill()
+        original = Path.read_bytes
+        blacklist = ROOT / "abi/hardware/pci-blacklist.json"
+        old_blacklist = {r["device"] for r in json.loads(blacklist.read_bytes())}
+        old_products = {int(r["devid"], 0) for r in json.loads(
+            (ROOT / "abi/hardware/product-matrix.json").read_bytes())["rows"]}
+        product_only = min(old_products - old_blacklist)
+        unused = next(i for i in range(1, 65536) if i not in old_blacklist | old_products)
+        for device, blocked in ((product_only, True), (min(old_blacklist), True), (unused, False)):
+            with self.subTest(device=device):
+                def changed(path):
+                    data = original(path)
+                    if path == blacklist:
+                        rows = json.loads(data)
+                        rows.append(dict(device=device, subdevice=0, subvendor=0, branch=1))
+                        return json.dumps(rows).encode()
+                    return data
+                with patch.object(Path, "read_bytes", changed):
+                    report = g.check(ROOT, self.plan)
+                    self.assertEqual(report["planning_complete"], not blocked)
+                    self.assertEqual(any("pci-blacklist.json" in x and "overlaps a historical identity" in x
+                                         for x in report["baseline_review_required"]), blocked)
+                    if blocked:
+                        with self.assertRaisesRegex(ValueError, "incomplete"):
+                            g.render(ROOT, self.plan)
+
     def test_boolean_substitution_is_not_historical_equality(self):
         import json
         self.fill()

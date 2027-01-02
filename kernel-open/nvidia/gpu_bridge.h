@@ -33,6 +33,10 @@ void nv_rs_provenance_staged(struct nv_rs_pci *pci, u64 attempt, u32 role,
 void nv_rs_provenance_aux(struct nv_rs_pci *pci, u64 attempt, u32 role,
                          u32 source, const u8 *data, size_t size);
 
+void *nv_rs_provenance_catalog_begin(struct nv_rs_pci *pci, u64 attempt);
+void nv_rs_provenance_catalog_update(void *handle, const u8 *data, size_t size);
+void nv_rs_provenance_catalog_end(struct nv_rs_pci *pci, u64 attempt, void *handle);
+
 void nv_rs_rm_api_lock(void);
 bool nv_rs_rm_api_trylock(void);
 void nv_rs_rm_api_unlock(void);

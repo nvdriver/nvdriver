@@ -51046,6 +51046,28 @@ fn vbios_power_topology_matches_stock_tesla_p4_0x2080a612() {
 }
 
 #[test]
+fn power_topology_unavailable_is_not_legacy_fallback() {
+    use crate::rmapi::nvml_ctrl::{pmgr_pwr_monitor_info_for_gpu, VbiosTableRef};
+    let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);
+    let mut params = std::vec![0xa5; 11680];
+    assert_eq!(
+        pmgr_pwr_monitor_info_for_gpu(&facts, &mut params),
+        status::OK
+    );
+    facts.vbios_pwr_topology = Some(VbiosTableRef::Unavailable);
+    params.fill(0xa5);
+    assert_eq!(
+        pmgr_pwr_monitor_info_for_gpu(&facts, &mut params),
+        status::INVALID_STATE
+    );
+    assert!(params.iter().all(|&b| b == 0xa5));
+    assert_eq!(
+        pmgr_pwr_monitor_info_for_gpu(&facts, &mut params[..8]),
+        status::INVALID_PARAM_STRUCT
+    );
+}
+
+#[test]
 fn vbios_pwr_equations_match_stock_tesla_p4_0x2080a616() {
     use super::nvml_ctrl::{
         pmgr_pwr_equations_info as info, try_read_prom_vbios_pwr_equations_into as parse_eq,

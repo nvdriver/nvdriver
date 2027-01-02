@@ -6547,6 +6547,15 @@ pub fn pmgr_pwr_monitor_info_for_gpu(
     gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
+    // The explicit sentinel is an error. The kernel does not publish it for this table: an absent,
+    // unreadable or unmodelled table stays `None` and gets the fallback (stock divergence SD-268).
+    if matches!(gpu.vbios_pwr_topology, Some(VbiosTableRef::Unavailable)) {
+        return if params.len() < 11680 {
+            status::INVALID_PARAM_STRUCT
+        } else {
+            status::INVALID_STATE
+        };
+    }
     with_power_topology(gpu, |topology| match topology {
         Some(t) => pmgr_pwr_monitor_info_with_topology(Some(t), params),
         None => pmgr_pwr_monitor_info_fallback(gpu, params),
@@ -23298,7 +23307,6 @@ pub(crate) mod tests {
 
         let refs = [
             None,
-            Some(VbiosTableRef::Unavailable),
             Some(VbiosTableRef::Live {
                 gpu_id: 0,
                 generation: 1,
@@ -23319,6 +23327,14 @@ pub(crate) mod tests {
             );
             assert!(short.iter().all(|&b| b == 0x5a));
         }
+        // The explicit unavailable sentinel is an error, never a legacy fallback.
+        facts.vbios_pwr_topology = Some(VbiosTableRef::Unavailable);
+        let mut out = std::vec![0x5au8; 11680];
+        assert_eq!(
+            pmgr_pwr_monitor_info_for_gpu(&facts, &mut out),
+            status::INVALID_STATE
+        );
+        assert!(out.iter().all(|&b| b == 0x5a));
 
         // The recorded Tesla P100 PCIe 16 GB gets its ten-channel fallback for the same refs; the
         // other recorded GP100 boards keep the GV100 reply.
@@ -23346,6 +23362,13 @@ pub(crate) mod tests {
                 );
                 assert!(short.iter().all(|&b| b == 0x5a));
             }
+            facts.vbios_pwr_topology = Some(VbiosTableRef::Unavailable);
+            let mut out = std::vec![0x5au8; 11680];
+            assert_eq!(
+                pmgr_pwr_monitor_info_for_gpu(&facts, &mut out),
+                status::INVALID_STATE
+            );
+            assert!(out.iter().all(|&b| b == 0x5a));
         }
     }
 

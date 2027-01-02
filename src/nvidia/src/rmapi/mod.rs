@@ -13,6 +13,7 @@
 //! No userspace pointer is dereferenced here: the OS adapter copies the escape block and
 //! the parameter block in and out.
 pub mod abi;
+pub mod abi_catalog;
 pub mod alloc_registry;
 pub mod backing_set;
 pub mod brand_caps;

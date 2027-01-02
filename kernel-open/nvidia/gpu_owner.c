@@ -152,7 +152,7 @@ u64 nv_rs_provenance_begin(struct nv_rs_pci *pci, u64 generation)
     if (!attempt)
         return 0;
     dev_info(nv_rs_pci_device(pci),
-             "provenance v2 begin attempt=%llu generation=%llu\n",
+             "provenance v5 begin attempt=%llu generation=%llu\n",
              (unsigned long long)attempt, (unsigned long long)generation);
     return attempt;
 }
@@ -215,40 +215,78 @@ static void nv_rs_sha256_transform(u32 state[8], const u8 block[64])
 }
 
 /* Self-contained FIPS 180-4 SHA-256 (non-GPL: avoids crypto_alloc_shash). */
-static int provenance_hash(const u8 *data, size_t size, u8 *digest)
+struct nv_rs_sha256 {
+    u32 state[8];
+    u64 bytes;
+    u8 block[64]; /* the last bytes % 64 bytes, not yet hashed */
+};
+
+static void nv_rs_sha256_init(struct nv_rs_sha256 *ctx)
 {
-    u32 state[8] = {
+    static const u32 initial[8] = {
         0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
         0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U,
     };
-    u8 tail[64];
-    u64 bit_len = (u64)size * 8ULL;
-    size_t offset = 0, rem;
+    memset(ctx, 0, sizeof(*ctx));
+    memcpy(ctx->state, initial, sizeof(initial));
+}
+
+static void nv_rs_sha256_update(struct nv_rs_sha256 *ctx, const u8 *data, size_t size)
+{
+    size_t used = (size_t)(ctx->bytes & 63);
+
+    ctx->bytes += size;
+    if (used) {
+        size_t take = 64 - used;
+        if (take > size)
+            take = size;
+        memcpy(ctx->block + used, data, take);
+        if (used + take < 64)
+            return;
+        nv_rs_sha256_transform(ctx->state, ctx->block);
+        data += take;
+        size -= take;
+    }
+    while (size >= 64) {
+        nv_rs_sha256_transform(ctx->state, data);
+        data += 64;
+        size -= 64;
+    }
+    if (size)
+        memcpy(ctx->block, data, size);
+}
+
+static void nv_rs_sha256_final(struct nv_rs_sha256 *ctx, u8 *digest)
+{
+    u64 bit_len = ctx->bytes * 8ULL;
+    size_t rem = (size_t)(ctx->bytes & 63);
     unsigned int i;
 
-    while (size - offset >= 64) {
-        nv_rs_sha256_transform(state, data + offset);
-        offset += 64;
-    }
-    rem = size - offset;
-    memset(tail, 0, sizeof(tail));
-    if (rem)
-        memcpy(tail, data + offset, rem);
-    tail[rem] = 0x80;
+    memset(ctx->block + rem, 0, 64 - rem);
+    ctx->block[rem] = 0x80;
     if (rem >= 56) {
-        nv_rs_sha256_transform(state, tail);
-        memset(tail, 0, sizeof(tail));
+        nv_rs_sha256_transform(ctx->state, ctx->block);
+        memset(ctx->block, 0, sizeof(ctx->block));
     }
     for (i = 0; i < 8; i++)
-        tail[56 + i] = (u8)(bit_len >> (56 - i * 8));
-    nv_rs_sha256_transform(state, tail);
+        ctx->block[56 + i] = (u8)(bit_len >> (56 - i * 8));
+    nv_rs_sha256_transform(ctx->state, ctx->block);
 
     for (i = 0; i < 8; i++) {
-        digest[i * 4]     = (u8)(state[i] >> 24);
-        digest[i * 4 + 1] = (u8)(state[i] >> 16);
-        digest[i * 4 + 2] = (u8)(state[i] >> 8);
-        digest[i * 4 + 3] = (u8)(state[i]);
+        digest[i * 4]     = (u8)(ctx->state[i] >> 24);
+        digest[i * 4 + 1] = (u8)(ctx->state[i] >> 16);
+        digest[i * 4 + 2] = (u8)(ctx->state[i] >> 8);
+        digest[i * 4 + 3] = (u8)(ctx->state[i]);
     }
+}
+
+static int provenance_hash(const u8 *data, size_t size, u8 *digest)
+{
+    struct nv_rs_sha256 ctx;
+
+    nv_rs_sha256_init(&ctx);
+    nv_rs_sha256_update(&ctx, data, size);
+    nv_rs_sha256_final(&ctx, digest);
     return 0;
 }
 
@@ -286,11 +324,11 @@ void nv_rs_provenance_staged(struct nv_rs_pci *pci, u64 attempt, u32 role,
     error = provenance_hash(fw->data, fw->size, digest);
     if (error) {
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v2 staged attempt=%llu role=%u version=%.*s size=%zu digest_error=%d\n",
+                 "provenance v5 staged attempt=%llu role=%u version=%.*s size=%zu digest_error=%d\n",
                  (unsigned long long)attempt, role, (int)version_len, version, fw->size, error);
     } else {
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v2 staged attempt=%llu role=%u version=%.*s size=%zu sha256=%*phN\n",
+                 "provenance v5 staged attempt=%llu role=%u version=%.*s size=%zu sha256=%*phN\n",
                  (unsigned long long)attempt, role, (int)version_len, version, fw->size, 32, digest);
     }
 }
@@ -303,17 +341,62 @@ void nv_rs_provenance_aux(struct nv_rs_pci *pci, u64 attempt, u32 role,
 {
     u8 digest[32];
     int error;
-    if (!attempt || !pci || !data || !size || role > 3 || source > 2)
+    if (!attempt || !pci || !data || !size || role > 6 || source > 2)
         return;
     error = provenance_hash(data, size, digest);
     if (error)
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v2 auxiliary attempt=%llu role=%u source=%u size=%zu digest_error=%d\n",
+                 "provenance v5 auxiliary attempt=%llu role=%u source=%u size=%zu digest_error=%d\n",
                  (unsigned long long)attempt, role, source, size, error);
     else
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v2 auxiliary attempt=%llu role=%u source=%u size=%zu sha256=%*phN\n",
+                 "provenance v5 auxiliary attempt=%llu role=%u source=%u size=%zu sha256=%*phN\n",
                  (unsigned long long)attempt, role, source, size, 32, digest);
+}
+
+static void provenance_catalog_result(struct nv_rs_pci *pci, u64 attempt,
+                                      int error, const u8 *digest)
+{
+    if (error)
+        dev_info(nv_rs_pci_device(pci),
+                 "provenance v5 catalog attempt=%llu digest_error=%d\n",
+                 (unsigned long long)attempt, error);
+    else
+        dev_info(nv_rs_pci_device(pci),
+                 "provenance v5 catalog attempt=%llu sha256=%*phN\n",
+                 (unsigned long long)attempt, 32, digest);
+}
+
+/* A short-lived diagnostic streaming SHA-256 context. The Rust caller
+ * always ends a successful begin. */
+void *nv_rs_provenance_catalog_begin(struct nv_rs_pci *pci, u64 attempt)
+{
+    struct nv_rs_sha256 *ctx;
+    if (!attempt || !pci)
+        return NULL;
+    ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
+    if (!ctx) {
+        provenance_catalog_result(pci, attempt, -ENOMEM, NULL);
+        return NULL;
+    }
+    nv_rs_sha256_init(ctx);
+    return ctx;
+}
+
+void nv_rs_provenance_catalog_update(void *handle, const u8 *data, size_t size)
+{
+    if (handle && size)
+        nv_rs_sha256_update(handle, data, size);
+}
+
+void nv_rs_provenance_catalog_end(struct nv_rs_pci *pci, u64 attempt, void *handle)
+{
+    u8 digest[32];
+    if (!handle)
+        return;
+    nv_rs_sha256_final(handle, digest);
+    provenance_catalog_result(pci, attempt, 0, digest);
+    kfree(handle);
 }
 
 static bool open_trace;

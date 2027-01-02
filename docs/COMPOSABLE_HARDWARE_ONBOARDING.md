@@ -107,9 +107,13 @@ Use `Manifest::validate_plan` against the existing planner's ordered
 descriptors, with explicit mappings from descriptors to component requirements.
 Verify all roots and transitive dependencies; reject duplicates, missing
 providers, cycles, stale device generations and incompatible interface versions.
-For teardown, verify consumer-before-provider order rather than independently
-guessing a second graph. These metadata checks do not run hardware or guarantee
-transactional rollback by themselves.
+For teardown, the planner orders consumers before providers. Reverse the
+mapped requirements of each unload and destroy list separately before calling
+`Manifest::validate_plan`, which expects provider-before-consumer order.
+For example, if FUTURE depends on MEMORY, validate the reversed teardown list
+`[MEMORY, FUTURE]` rather than `[FUTURE, MEMORY]`; leave execution order unchanged.
+These metadata checks do not run hardware or guarantee transactional rollback
+by themselves.
 
 ## 3. Extend an existing integration point
 

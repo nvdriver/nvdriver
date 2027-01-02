@@ -12,9 +12,10 @@ with `-EINVAL`, before checking context. It reuses
 !in_atomic()`); a refused context returns `-EWOULDBLOCK` before crypto work.
 Callers must also obey their normal sleeping/lock constraints.
 
-The existing private `provenance_hash` remains the only hashing implementation.
-It is a self-contained FIPS 180-4 SHA-256 that needs no crypto API, so it
-cannot fail for lack of a transform or allocation.
+The existing private `provenance_hash` and the streamed provenance catalog share
+the only hashing implementation (`nv_rs_sha256_*`). It is a self-contained
+FIPS 180-4 SHA-256 that needs no crypto API, so `provenance_hash` cannot fail
+for lack of a transform or allocation.
 
 The wrapper computes into a private 32-byte scratch buffer and copies all 32
 bytes to the output only on success. Every error leaves the caller's output

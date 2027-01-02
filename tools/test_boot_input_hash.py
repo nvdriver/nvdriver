@@ -32,6 +32,10 @@ def main():
     generated = text[start:end] + "\n"
     generated += function(text, "nv_rs_rotr32")
     generated += function(text, "nv_rs_sha256_transform")
+    start = text.index("struct nv_rs_sha256 {")
+    generated += text[start:text.index("\n};\n", start)] + "\n};\n"
+    for name in ("nv_rs_sha256_init", "nv_rs_sha256_update", "nv_rs_sha256_final"):
+        generated += function(text, name)
     generated += function(text, "provenance_hash")
     generated += function(text, "nv_rs_boot_input_sha256")
     (out / "boot_input_hash_production.inc").write_text(generated)

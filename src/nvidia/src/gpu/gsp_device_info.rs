@@ -35,6 +35,29 @@ pub struct PageSummary {
     pub overwritten: u32,
 }
 
+/// Track capture completeness separately from the owner's bounded projection.
+#[derive(Default)]
+pub struct Enumeration {
+    missing: bool,
+    final_page: bool,
+}
+
+impl Enumeration {
+    pub fn observe(&mut self, page: PageSummary, copied: bool) {
+        // A zeroed request can look like a final page without a full reply.
+        self.missing |= !copied
+            || page.missing_header_fields != 0
+            || page.incomplete_entries != 0
+            || page.reported != page.consumed
+            || (page.more && page.consumed == 0);
+        self.final_page = !page.more;
+    }
+
+    pub fn complete(&self) -> bool {
+        self.final_page && !self.missing
+    }
+}
+
 /// Apply one returned page, preserving the existing count clamp, missing-field
 /// defaults, eight-bit projection and last-wins behavior. Stride comes from the
 /// selected firmware layout; never infer a new layout from reply contents.
@@ -360,6 +383,38 @@ mod tests {
                 assert_eq!(av, bv);
             }
         }
+    }
+
+    #[test]
+    fn empty_final_page_requires_copyback() {
+        let page = project(&[0; 12], 100, &mut [0; 64], &mut [false; 64]);
+        let mut missing = Enumeration::default();
+        missing.observe(page, false);
+        assert!(!missing.complete());
+        let mut received = Enumeration::default();
+        received.observe(page, true);
+        assert!(received.complete());
+    }
+
+    #[test]
+    fn page_limit_and_missing_intermediate_reply_leave_capture_incomplete() {
+        let mut bytes = [0; 112];
+        bytes[4] = 1;
+        bytes[8] = 1;
+        let page = project(&bytes, 100, &mut [0; 64], &mut [false; 64]);
+        let mut limited = Enumeration::default();
+        let mut missing = Enumeration::default();
+        for i in 0..4 {
+            limited.observe(page, true);
+            missing.observe(page, i != 1);
+        }
+        assert!(!limited.complete());
+        let final_page = PageSummary {
+            more: false,
+            ..page
+        };
+        missing.observe(final_page, true);
+        assert!(!missing.complete());
     }
 
     #[test]

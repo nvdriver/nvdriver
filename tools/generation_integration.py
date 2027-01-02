@@ -292,7 +292,11 @@ def check(root, plan):
                 collision = any((r["architecture"], r["implementation"], r["soc_combined"]) in old_ids
                                 for r in new[len(old):])
             else:
-                old_ids = {r["device"] for r in old}
+                # Blacklist additions can change historical product admission
+                # even if that device was absent from the old blacklist.
+                historical_products = table(git(
+                    root, "show", plan["baseline_commit"] + ":abi/hardware/product-matrix.json"), "rows")
+                old_ids = {r["device"] for r in old} | {int(r["devid"], 0) for r in historical_products}
                 collision = any(r["device"] in old_ids for r in new[len(old):])
             if collision:
                 changes.append(path + ": appended row overlaps a historical identity; explicit review required")

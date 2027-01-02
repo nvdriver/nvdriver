@@ -116,7 +116,8 @@ static inline bool IS_ERR(const void *ptr) {
 #define pr_warn(fmt, ...) do { if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define pr_warn_ratelimited(fmt, ...) do { if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define pr_err(fmt, ...) do { if (0) printf(fmt, ##__VA_ARGS__); } while (0)
-#define dev_info(dev, fmt, ...) do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+void mock_dev_info(const char *fmt, ...);
+#define dev_info(dev, fmt, ...) do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); mock_dev_info(fmt, ##__VA_ARGS__); } while (0)
 #define dev_warn(dev, fmt, ...) do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define dev_err(dev, fmt, ...) do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 
@@ -667,6 +668,7 @@ HARNESS_C = r"""
 #include "clock_store_adapter.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
+#include "gpu_bridge.h"
 #include "hwmon_adapter.h"
 #include "rmapi_node.h"
 
@@ -728,6 +730,10 @@ static struct {
     unsigned long timeout_cap_ms;
     bool in_atomic_flag;
     bool process_ctx;
+
+    /* Last logged provenance catalog digest */
+    unsigned int catalog_digests;
+    u8 catalog_digest[32];
 
     /* Workqueue tracking */
     struct delayed_work *last_dwork;
@@ -801,6 +807,7 @@ static void reset_mock(void)
     __atomic_store_n(&M.timeout_cap_ms, 0UL, __ATOMIC_RELEASE);
     M.in_atomic_flag = false;
     M.process_ctx = true;
+    M.catalog_digests = 0;
     M.last_dwork = NULL;
     M.last_dwork_delay = 0;
     M.queue_dwork_calls = 0;
@@ -1281,6 +1288,19 @@ int crypto_shash_digest(struct shash_desc *desc, const u8 *data, unsigned int le
     return 0;
 }
 void crypto_free_shash(struct crypto_shash *tfm) { (void)tfm; }
+
+/* Keeps the digest of a catalog record: attempt, 32, digest. */
+void mock_dev_info(const char *fmt, ...) {
+    va_list ap;
+    if (!strstr(fmt, " catalog attempt=") || !strstr(fmt, " sha256="))
+        return;
+    va_start(ap, fmt);
+    (void)va_arg(ap, unsigned long long);
+    assert(va_arg(ap, int) == 32);
+    memcpy(M.catalog_digest, va_arg(ap, const u8 *), 32);
+    va_end(ap);
+    M.catalog_digests++;
+}
 
 /* Driver subsystem mocks */
 bool nv_rs_clock_store_process_context(void) { return M.process_ctx; }
@@ -1873,6 +1893,52 @@ static void test_metadata_clamps_and_sha256(void)
     assert(memcmp(out, abc_digest, sizeof(out)) == 0);
 }
 
+static void test_catalog_streaming(void)
+{
+    struct device dev = { .init_name = "fixture" };
+    struct nv_rs_pci pci = { .dev = &dev, .refcount = 1 };
+    /* FIPS 180-4 example vector of two blocks. */
+    static const char message[] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    static const u8 message_digest[32] = {
+        0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8,
+        0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e, 0x60, 0x39,
+        0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67,
+        0xf6, 0xec, 0xed, 0xd4, 0x19, 0xdb, 0x06, 0xc1,
+    };
+    static const size_t steps[] = { 1, 7, 55, 63, 64, 65, 200 };
+    u8 input[200], expected[32];
+    reset_mock();
+    assert(!nv_rs_provenance_catalog_begin(NULL, 1));
+    assert(!nv_rs_provenance_catalog_begin(&pci, 0));
+    nv_rs_provenance_catalog_end(&pci, 1, NULL);
+    assert(M.catalog_digests == 0);
+
+    void *catalog = nv_rs_provenance_catalog_begin(&pci, 1);
+    assert(catalog);
+    nv_rs_provenance_catalog_update(catalog, (const u8 *)message, 3);
+    nv_rs_provenance_catalog_update(catalog, NULL, 0);
+    nv_rs_provenance_catalog_update(catalog, (const u8 *)message + 3, sizeof(message) - 1 - 3);
+    nv_rs_provenance_catalog_end(&pci, 1, catalog);
+    assert(M.catalog_digests == 1);
+    assert(memcmp(M.catalog_digest, message_digest, 32) == 0);
+
+    /* The split into updates does not change the digest. */
+    for (size_t i = 0; i < sizeof(input); i++)
+        input[i] = (u8)(i * 7 + 1);
+    assert(nv_rs_boot_input_sha256(input, sizeof(input), expected) == 0);
+    for (size_t s = 0; s < ARRAY_SIZE(steps); s++) {
+        catalog = nv_rs_provenance_catalog_begin(&pci, 2 + s);
+        assert(catalog);
+        for (size_t at = 0; at < sizeof(input); at += steps[s]) {
+            size_t left = sizeof(input) - at;
+            nv_rs_provenance_catalog_update(catalog, input + at, left < steps[s] ? left : steps[s]);
+        }
+        nv_rs_provenance_catalog_end(&pci, 2 + s, catalog);
+        assert(M.catalog_digests == 2 + s);
+        assert(memcmp(M.catalog_digest, expected, 32) == 0);
+    }
+}
+
 static void test_owner_lifecycle_and_diag_open(void)
 {
     struct pci_bus bus = { .domain = 0, .number = 0x10 };
@@ -2196,6 +2262,7 @@ int main(void)
     test_gsp_clk_overrides();
     test_laptop_tgp_overrides();
     test_metadata_clamps_and_sha256();
+    test_catalog_streaming();
     test_owner_lifecycle_and_diag_open();
     test_runtime_kthread_and_requests();
     printf("gpu_owner_host: PASS\n");

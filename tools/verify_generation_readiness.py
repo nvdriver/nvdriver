@@ -179,17 +179,33 @@ fn main() {
     assert!(BoundPlan::new(&m, scope, ORDER, ORDER, Policy::PhysicallyQualified, &providers).is_err());
 
     let mut baseline_cases = 0;
-    for p in PROFILES {
+    // Reviewed local dispatch routes and class counts, independent of both
+    // the candidate's admission list and its generated class databases.
+    // Ada and five Turing chips; the 620 releases also have Blackwell.
+    const R615: &[(u32, usize)] = &[
+        (0x192, 132), (0x193, 132), (0x194, 132), (0x196, 132), (0x197, 132),
+        (0x162, 109), (0x164, 110), (0x166, 111), (0x167, 109), (0x168, 109),
+    ];
+    const R620: &[(u32, usize)] = &[
+        (0x192, 132), (0x193, 132), (0x194, 132), (0x196, 132), (0x197, 132),
+        (0x1b2, 170), (0x1b3, 165), (0x1b5, 161), (0x1b6, 161), (0x1b7, 160),
+        (0x162, 109), (0x164, 110), (0x166, 111), (0x167, 109), (0x168, 109),
+    ];
+    const BASELINE: &[(&str, &[(u32, usize)])] = &[
+        ("615.71.09", R615),
+        ("620.73.04", R620),
+        ("620.85.02", R620),
+        ("621.73.03", R615),
+    ];
+    assert_eq!(PROFILES.len(), BASELINE.len());
+    for &(version, routes) in BASELINE {
+        let p = PROFILES.iter().find(|p| p.version == version).expect(version);
         for a in 0..64u32 {
             for i in 0..16u32 {
-                // Keep the baseline independent of LOCAL_CLASS_CHIPS. Only the
-                // five reviewed Turing chips join the Ada and Blackwell routes.
                 let chip = (a << 4) | i;
-                let turing = matches!(chip, 0x162 | 0x164 | 0x166 | 0x167 | 0x168);
-                let expected = if turing || matches!(a, 0x19 | 0x1b) {
-                    p.class_db.iter().find(|r| r.chip_id == chip).map(|r| r.classes)
-                } else { None };
-                assert_eq!(local_class_db(p, a << 4, i), expected, "profile {}, chip {chip:#x}", p.version);
+                let expected = routes.iter().find(|r| r.0 == chip).map(|r| r.1);
+                let actual = local_class_db(p, a << 4, i).map(|db| db.len());
+                assert_eq!(actual, expected, "{version} BOOT42 {chip:#x}");
                 baseline_cases += 1;
             }
         }

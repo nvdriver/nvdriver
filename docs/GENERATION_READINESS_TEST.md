@@ -13,7 +13,7 @@ binds typed providers for six real reusable selector APIs (firmware files, VRAM 
 dispatcher. The synthetic route has no permission in the production allowlist; the
 test supplies a local explicit allowance only. Stale identity and physical-policy
 promotion are rejected. All existing profile/BOOT42 local-route choices are compared
-with the previous implementation.
+with a reviewed list of local routes and class counts keyed by release and BOOT42 tuple.
 
 This is readiness of the shared integration format and one complete integration
 seam. It is not a claim that all existing architecture-specific implementations

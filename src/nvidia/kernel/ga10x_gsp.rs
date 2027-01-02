@@ -61,6 +61,9 @@ unsafe extern "C" {
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
     fn nv_rs_firmware_release(handle: *mut c_void);
     fn nv_rs_provenance_begin(pci: *mut c_void, generation: u64) -> u64;
+    fn nv_rs_provenance_catalog_begin(pci: *mut c_void, attempt: u64) -> *mut c_void;
+    fn nv_rs_provenance_catalog_update(handle: *mut c_void, data: *const u8, size: usize);
+    fn nv_rs_provenance_catalog_end(pci: *mut c_void, attempt: u64, handle: *mut c_void);
     fn nv_rs_provenance_aux(pci: *mut c_void, attempt: u64, role: u32,
                             source: u32, data: *const u8, size: usize);
     fn nv_rs_provenance_staged(pci: *mut c_void, attempt: u64, role: u32,
@@ -2731,11 +2734,13 @@ impl Ga10xGsp {
     fn observe_aux(&self, role: u32, source: u32, bytes: &[u8]) {
         if self.provenance_id == 0 { return; }
         // Observation only; never change the existing preparation result.
+        // SAFETY: The device lease covers this call and C reads the borrowed slice synchronously.
         unsafe { nv_rs_provenance_aux(self.pci, self.provenance_id, role, source,
                                       bytes.as_ptr(), bytes.len()) };
     }
 
     fn begin_provenance(&mut self) {
+        // SAFETY: The boot owner holds the PCI device lease through this call.
         self.provenance_id = unsafe { nv_rs_provenance_begin(self.pci, self.suspend_gen) };
     }
 
@@ -2747,8 +2752,29 @@ impl Ga10xGsp {
             self.booted_driver_version()
         };
         // This handle remains owned by the caller until release_firmware.
+        // SAFETY: The device lease and firmware handle are live and version is borrowed through return.
         unsafe { nv_rs_provenance_staged(self.pci, self.provenance_id, role, handle,
                                         version.as_ptr(), version.len() as u32) };
+    }
+
+    pub(crate) fn provenance_attempt(&self) -> u64 {
+        self.provenance_id
+    }
+
+    fn observe_catalog(&self) {
+        use nv_rs_core::rmapi::abi_catalog;
+        let id = self.provenance_id;
+        if id == 0 { return; }
+        // SAFETY: The boot owner holds the PCI device lease until after catalog finalization.
+        let handle = unsafe { nv_rs_provenance_catalog_begin(self.pci, id) };
+        if handle.is_null() { return; }
+        let profile = if self.gmc { Some(nv_rs_core::profile::current()) } else { None };
+        abi_catalog::visit_selected(profile, |bytes| {
+            // SAFETY: the handle is exclusively owned until end and C consumes each slice before return.
+            unsafe { nv_rs_provenance_catalog_update(handle, bytes.as_ptr(), bytes.len()) }
+        });
+        // SAFETY: The PCI lease is still held and this consumes the unique handle exactly once.
+        unsafe { nv_rs_provenance_catalog_end(self.pci, id, handle) };
     }
 
     /// Facts already read by the existing owner. These partial observations
@@ -2756,24 +2782,37 @@ impl Ga10xGsp {
     pub(crate) fn observe_startup(&self, pci: &PciInfo, info: &fw::StaticInfo) {
         let id = self.provenance_id;
         if id == 0 { return; }
+        self.observe_catalog();
         let chip = self.boot_id;
         let product = u64::from(pci.vendor) << 16 | u64::from(pci.device);
         let subsystem = u64::from(pci.subsystem_vendor) << 16 | u64::from(pci.subsystem_device);
-        self.note(b"provenance v2 identity (attempt, chip, product, subsystem)\0",
+        self.note(b"provenance v5 identity (attempt, chip, product, subsystem)\0",
                   id, u64::from(chip.chip_id), product, subsystem);
-        self.note(b"provenance v2 revisions (attempt, boot42 revisions, pci rev, gmc)\0",
+        self.note(b"provenance v5 revisions (attempt, boot42 revisions, pci rev, gmc)\0",
                   id, u64::from(chip.major_rev << 8 | chip.minor_rev << 4 | chip.minor_ext_rev),
                   u64::from(pci.revision), u64::from(self.gmc));
-        self.note(b"provenance v2 engine report (attempt, caps0, caps1, caps2)\0",
+        self.note(b"provenance v5 engine report (attempt, caps0, caps1, caps2)\0",
                   id, u64::from(info.engine_caps[0]), u64::from(info.engine_caps[1]), u64::from(info.engine_caps[2]));
-        self.note(b"provenance v2 memory (attempt, fb bytes, heap base, heap limit)\0",
+        self.note(b"provenance v5 memory (attempt, fb bytes, heap base, heap limit)\0",
                   id, info.fb_length, info.heap_base, info.heap_limit);
-        self.note(b"provenance v2 bars (attempt, bar0 bytes, bar1 bytes, bar2 bytes)\0",
+        self.note(b"provenance v5 bars (attempt, bar0 bytes, bar1 bytes, bar2 bytes)\0",
                   id, pci.bar_len[0], pci.bar_len[1], pci.bar_len[2]);
-        // before GSP-RM reports the user register access map: the stock heap size without it and without the CPU-RM
-        // reserved memory
-        self.note(b"provenance v2 limits (attempt, pma bytes, max user va, split vas)\0",
+        self.note(b"provenance v5 limits (attempt, pma bytes, max user va, split vas)\0",
                   id, info.pma.total(0, 0, 0), pci.max_user_va, u64::from(info.split_vas));
+        if !self.is_fmc_boot() {
+            self.note(b"provenance v5 security (attempt, descriptor version, rom offset, generic loader)\0",
+                      id, if self.fwsec_is_v2 { 2 } else { 3 }, u64::from(self.vb.desc),
+                      u64::from(self.tu_falcons()));
+            let l = &self.layout;
+            self.note(b"provenance v5 carveout fb (attempt, fb size, vga addr, vga size)\0",
+                      id, l.fb_size, l.vga_addr, l.vga_size);
+            self.note(b"provenance v5 carveout frts (attempt, frts addr, frts size, reserved)\0",
+                      id, l.frts_addr, l.frts_size, 0);
+            self.note(b"provenance v5 carveout wpr (attempt, wpr addr, wpr size, reserved)\0",
+                      id, l.wpr2_addr, l.wpr2_size, 0);
+            self.note(b"provenance v5 carveout heap (attempt, heap addr, heap size, reserved)\0",
+                      id, l.heap_addr, l.heap_size, 0);
+        }
     }
 
     #[inline(never)]
@@ -7055,7 +7094,23 @@ impl Ga10xGsp {
             // transactional GA10x booter replacement. No stale pair is logged.
             let fmc = self.is_fmc_boot();
             if !fmc {
-                self.observe_aux(3, 2, rom_slice(self.vbios, self.vbios_len));
+                use nv_rs_core::gpu::gsp_ucode::{FALCON_BL_CODE_SIZE, FALCON_BL_TU102};
+                let rom = rom_slice(self.vbios, self.vbios_len);
+                self.observe_aux(3, 2, rom);
+                let regions = if self.fwsec_is_v2 {
+                    fw::fwsec_v2_sources(rom, &self.fwsec2)
+                } else {
+                    fw::fwsec_v3_sources(rom, &self.fwsec)
+                };
+                // A failed diagnostic span must not change firmware execution.
+                // Its missing role makes the resulting observation incomplete.
+                if let Ok([first, second]) = regions {
+                    self.observe_aux(4, 2, first);
+                    self.observe_aux(5, 2, second);
+                }
+                if self.tu_falcons() {
+                    self.observe_aux(6, 0, &FALCON_BL_TU102[..FALCON_BL_CODE_SIZE as usize]);
+                }
                 if self.tu_falcons() || self.fw_family == GspFirmwareChipFamily::Ga10x {
                     if let Some((load, unload)) = booters_for(self.fw_family, self.release) {
                         self.observe_aux(1, 0, load);
@@ -7063,8 +7118,8 @@ impl Ga10xGsp {
                     }
                 }
             }
-            self.note(b"provenance v2 auxiliary set (attempt, required roles, reserved, reserved)\0",
-                      self.provenance_id, if fmc { 1 } else { 15 }, 0, 0);
+            self.note(b"provenance v5 auxiliary set (attempt, required roles, reserved, reserved)\0",
+                      self.provenance_id, if fmc { 1 } else if self.tu_falcons() { 127 } else { 63 }, 0, 0);
         }
         self.libos_init()?;
         if !self.gmc {
