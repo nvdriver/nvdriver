@@ -405,6 +405,21 @@ static int cb_display(void *user, CUVIDPARSERDISPINFO_L *disp) {
     return 1;
 }
 
+static size_t utf8_sequence_length(const unsigned char *p) {
+    unsigned char lead = p[0];
+    if (lead < 0xc2 || lead > 0xf4) return 0;
+
+    size_t length = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+    /* Reject overlong forms, surrogates, and values beyond U+10FFFF. */
+    unsigned char low = lead == 0xe0 ? 0xa0 : lead == 0xf0 ? 0x90 : 0x80;
+    unsigned char high = lead == 0xed ? 0x9f : lead == 0xf4 ? 0x8f : 0xbf;
+    if (p[1] < low || p[1] > high) return 0;
+    for (size_t i = 2; i < length; ++i) {
+        if (p[i] < 0x80 || p[i] > 0xbf) return 0;
+    }
+    return length;
+}
+
 static void fill_synthetic_nv12(uint8_t *dst, uint32_t pitch, uint32_t w, uint32_t h, uint32_t frame_idx) {
     /* Deterministic gradient + moving checkerboard pattern */
     for (uint32_t y = 0; y < h + h / 2; y++) {
@@ -716,7 +731,26 @@ int main(int argc, char **argv) {
         passed = 0;
     }
 
-    printf("{\"passed\":%s,\"codec\":\"%s\",\"device\":\"%s\",\"pci_bdf\":\"%s\",\"selection\":\"%s\","
+    printf("{\"passed\":%s,\"codec\":\"%s\",\"device\":\"", passed ? "true" : "false", codec_name);
+    for (const unsigned char *p = (const unsigned char *)dev_name; *p; ++p) {
+        if (*p == '"' || *p == '\\') {
+            putchar('\\');
+            putchar(*p);
+        } else if (*p < 0x20) {
+            printf("\\u%04x", (unsigned int)*p);
+        } else if (*p < 0x80) {
+            putchar(*p);
+        } else {
+            size_t length = utf8_sequence_length(p);
+            if (length == 0) {
+                fputs("\\ufffd", stdout);
+            } else {
+                fwrite(p, 1, length, stdout);
+                p += length - 1;
+            }
+        }
+    }
+    printf("\",\"pci_bdf\":\"%s\",\"selection\":\"%s\","
            "\"context_destroy_rc\":%d,"
            "\"nvenc\":{\"open_rc\":%u,\"preset_rc\":%u,\"init_rc\":%u,\"inbuf_rc\":%u,\"bsbuf_rc\":%u,"
            "\"err_rc\":%u,\"frames\":%u,\"bitstream_bytes\":%zu,\"bitstream_hash\":\"%016llx\"},"
@@ -725,7 +759,7 @@ int main(int argc, char **argv) {
            "\"seq_count\":%d,\"dec_count\":%d,\"disp_count\":%d,\"w\":%u,\"h\":%u,"
            "\"yuv_bytes\":%llu,\"yuv_hash\":\"%016llx\","
            "\"first_y\":[%u,%u,%u,%u,%u,%u,%u,%u]}}\n",
-           passed ? "true" : "false", codec_name, dev_name, observed_bdf, requested_bdf ? "explicit_bdf" : "ordinal_zero",
+           observed_bdf, requested_bdf ? "explicit_bdf" : "ordinal_zero",
            context_destroy_rc, enc_open_rc, enc_preset_rc, enc_init_rc, enc_inbuf_rc, enc_bsbuf_rc,
            enc_err_rc, enc_frames, bs_len, (unsigned long long)bs_hash,
            parser_create_rc, parse_rc, parse_eos_rc, dst.last_err,
