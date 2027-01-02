@@ -105,6 +105,7 @@ void nv_rs_laptop_tgp_schedule_retry(bool reset_delay);
 void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate,
                                           bool force_rollback);
 void nv_rs_laptop_tgp_exit(void);
+bool nv_rs_v100_disable_dbi(struct nv_rs_pci *pci);
 u32 nv_rs_v100_hbm_ndiv(void);
 u32 nv_rs_v100_cilp(void);
 size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap);
@@ -129,6 +130,8 @@ bool nv_rs_v100_pmu_power(void);
 bool nv_rs_v100_power_balance(void);
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c);
 u32 nv_rs_force_pcie_gen(void);
+u32 nv_rs_p4_gpc_ndiv(void);
+void nv_rs_p4_clock_log(struct nv_rs_pci *pci, const char *what, u32 first, u32 second, bool hex);
 bool nv_rs_idle_pstate(void);
 u32 nv_rs_idle_pstate_delay_s(void);
 u32 nv_rs_idle_pstate_gpc_khz(void);

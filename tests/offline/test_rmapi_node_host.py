@@ -1026,6 +1026,8 @@ MOCK_HEADERS: dict[str, str] = {
             int refs;
             int starts;
             int stops;
+            bool runtime_on;
+            bool pm_suspended;
         };
         struct nv_rs_rmapi_gpu;
 
@@ -1126,6 +1128,7 @@ MOCK_HEADERS: dict[str, str] = {
             int execute_ret;
             u32 last_execute_escape;
             u32 next_minor;
+            u32 inbound_peer_id;
 
             /* Workqueues */
             struct work_struct *last_queued_work;
@@ -2352,22 +2355,32 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *o) { if (o) o->starts++; return 0; }
     int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o) { if (o) o->stops++; return 0; }
     int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *o, bool *s) { if (s) *s = false; return nv_rs_gpu_owner_runtime_stop(o); }
-    bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *o) { (void)o; return false; }
+    bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *o) { return o && o->runtime_on; }
     bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsigned int timeout_ms) { (void)o; (void)timeout_ms; return true; }
     bool nv_rs_gpu_owner_runtime_stop_bounded_status(struct nv_rs_gpu_owner *o, unsigned int timeout_ms, bool *out_stop_posted)
-    { (void)o; (void)timeout_ms; if (out_stop_posted) *out_stop_posted = true; return true; }
+    { (void)timeout_ms; if (o) o->runtime_on = false; if (out_stop_posted) *out_stop_posted = true; return true; }
     void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *o) { return o; }
     int nv_rs_gpu_pm_verify_alive(void *storage) { (void)storage; return 0; }
     bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage) { (void)storage; return false; }
-    bool nv_rs_gpu_pm_is_suspended(const void *storage) { (void)storage; return false; }
+    bool nv_rs_gpu_pm_is_suspended(const void *storage)
+    { const struct nv_rs_gpu_owner *o = storage; return o && o->pm_suspended; }
     bool nv_rs_gpu_owner_aer_recovering(const struct nv_rs_gpu_owner *o) { (void)o; return false; }
     bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *pci) { (void)pci; return false; }
     void nv_rs_pci_set_aer_mmio_blocked(struct nv_rs_pci *pci, bool blocked) { (void)pci; (void)blocked; }
     void *nv_rs_pci_pdev(struct nv_rs_pci *pci) { (void)pci; return NULL; }
     bool nv_rs_rmapi_inbound_direct_bar1_peers(u32 target_gpu_id, u32 *out_gpu_ids, u32 cap, u32 *out_count)
-    { (void)target_gpu_id; (void)out_gpu_ids; (void)cap; if (out_count) *out_count = 0; return true; }
+    {
+        (void)target_gpu_id;
+        if (M.inbound_peer_id && out_gpu_ids && cap > 0) out_gpu_ids[0] = M.inbound_peer_id;
+        if (out_count) *out_count = M.inbound_peer_id ? 1 : 0;
+        return true;
+    }
     bool nv_rs_rmapi_aer_retire_inactive_peer(u32 target_gpu_id, u32 peer_gpu_id, unsigned int timeout_ms, bool peer_post_reset)
-    { (void)target_gpu_id; (void)peer_gpu_id; (void)timeout_ms; (void)peer_post_reset; return true; }
+    {
+        (void)target_gpu_id; (void)timeout_ms; (void)peer_post_reset;
+        if (M.inbound_peer_id == peer_gpu_id) M.inbound_peer_id = 0;
+        return true;
+    }
     int nv_rs_gpu_owner_read_client_vram(const struct nv_rs_gpu_owner *owner,
                                         struct nv_rs_client_vram_snapshot *out) {
         (void)owner;
@@ -2416,6 +2429,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
         }
         return 0;
     }
+    void nv_rs_pci_pm_lendable_add(struct nv_rs_pci *pci) { (void)pci; }
+    void nv_rs_pci_pm_lendable_remove(struct nv_rs_pci *pci) { (void)pci; }
     void nv_rs_pci_pm_hold_release(struct nv_rs_pci_pm_hold *hold) {
         if (hold && hold->active) {
             nv_rs_pci_power_put_autosuspend(hold->pci);
@@ -3655,6 +3670,69 @@ TEST_HARNESS_C = textwrap.dedent(
         mock_rmapi_assert_clean();
     }
 
+    /* A system suspend of another GPU stops this direct-BAR1 peer's runtime. The restart stays owed until the end of the
+     * sleep, also when this GPU's own suspend callback never ran. */
+    static void test_pm_peer_restart_stays_owed(void)
+    {
+        struct pci_dev gpdev;
+        struct reader_ctx rctx = { 0, 0 };
+        struct nv_rs_gpu_owner owner = { .refs = 1 };
+        struct nv_rs_rmapi_gpu_desc desc;
+        u32 peer_id = bdf_gpu_id(0, 0x18, 0);
+        u32 stopped[32];
+        u32 stopped_count = 0;
+        int starts;
+
+        memset(&gpdev, 0, sizeof(gpdev));
+        gpdev.dev.bus = &pci_bus_type;
+        gpdev.dev.refs = 1;
+        gpdev.dev.dma_mask_val = DMA_BIT_MASK(47);
+        gpdev.device = 0x1db5;
+
+        mock_rmapi_reset();
+        M.owner_pci_stub.dev = &gpdev.dev;
+        assert(nv_rs_rmapi_node_init() == 0);
+        desc = make_desc(&gpdev.dev, &rctx, &owner);
+        assert(nv_rs_rmapi_node_gpu_add_desc(&desc) == 0);
+        assert(!nv_rs_rmapi_peer_restart_owed(peer_id));
+
+        owner.runtime_on = true;
+        M.inbound_peer_id = peer_id;
+        assert(nv_rs_rmapi_aer_quiesce_direct_bar1_peers(0x100, M.jiffies_val + 1000, stopped, &stopped_count, 32));
+        assert(stopped_count == 1 && stopped[0] == peer_id && !owner.runtime_on);
+        assert(nv_rs_rmapi_peer_restart_owed(peer_id));
+        assert(!nv_rs_rmapi_peer_restart_owed(0x100));
+
+        /* Still suspended: its own resume restarts it. */
+        M.last_delayed_work = NULL;
+        owner.pm_suspended = true;
+        nv_rs_rmapi_pm_complete_peer_restart(peer_id);
+        assert(M.last_delayed_work == NULL && nv_rs_rmapi_peer_restart_owed(peer_id));
+
+        owner.pm_suspended = false;
+        starts = owner.starts;
+        nv_rs_rmapi_pm_complete_peer_restart(peer_id);
+        assert(M.last_delayed_work != NULL && owner.starts == starts);
+        M.last_delayed_work->work.func(&M.last_delayed_work->work);
+        assert(owner.starts == starts + 1);
+        assert(!nv_rs_rmapi_peer_restart_owed(peer_id));
+
+        /* Nothing is owed any more. */
+        M.last_delayed_work = NULL;
+        nv_rs_rmapi_pm_complete_peer_restart(peer_id);
+        assert(M.last_delayed_work == NULL);
+
+        /* A removed GPU takes its record along. */
+        owner.runtime_on = true;
+        M.inbound_peer_id = peer_id;
+        assert(nv_rs_rmapi_aer_quiesce_direct_bar1_peers(0x100, M.jiffies_val + 1000, stopped, &stopped_count, 32));
+        assert(nv_rs_rmapi_peer_restart_owed(peer_id));
+        nv_rs_rmapi_node_gpu_remove_by_bdf(0, 0x18, 0);
+        assert(!nv_rs_rmapi_peer_restart_owed(peer_id));
+        nv_rs_rmapi_node_exit();
+        mock_rmapi_assert_clean();
+    }
+
     int main(void)
     {
         char name[64];
@@ -3678,6 +3756,8 @@ TEST_HARNESS_C = textwrap.dedent(
             test_pid_gpu_nice_and_console_helpers();
         } else if (strcmp(name, "gpu_node_class_or_misc") == 0) {
             test_gpu_node_class_device_or_misc_fallback();
+        } else if (strcmp(name, "pm_peer_restart") == 0) {
+            test_pm_peer_restart_stays_owed();
         } else {
             fprintf(stderr, "unknown test case: %s\n", name);
             return 3;
@@ -3776,6 +3856,9 @@ class RmapiNodeHostTests(unittest.TestCase):
 
     def test_gpu_node_class_device_or_misc_fallback(self) -> None:
         self._run_case("gpu_node_class_or_misc")
+
+    def test_pm_peer_restart_stays_owed(self) -> None:
+        self._run_case("pm_peer_restart")
 
 
 def _c_function(name: str) -> str:

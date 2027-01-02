@@ -728,6 +728,8 @@ void nv_rs_rmapi_aer_restart_direct_bar1_peers(const u32 *stopped_peers, u32 sto
 }
 void nv_rs_rmapi_aer_peer_restart_kick(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_aer_peer_restart_cancel(u32 gpu_id) { (void)gpu_id; }
+bool nv_rs_rmapi_peer_restart_owed(u32 gpu_id) { (void)gpu_id; return false; }
+void nv_rs_rmapi_pm_complete_peer_restart(u32 gpu_id) { (void)gpu_id; }
 bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *pci, u32 gpu_id, unsigned int timeout_ms)
 {
     (void)gpu_id;
