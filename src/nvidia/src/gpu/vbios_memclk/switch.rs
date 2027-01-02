@@ -64,8 +64,9 @@ pub enum Step {
 pub struct State {
     /// Stock has a display object for the card: the display engine is on (0x21c04 bit 0 is 0) and the board uses it. A
     /// monitor is not needed. Tesla M10, P4 and P40 and a laptop board without display outputs have none.
-    /// These are the steps for a card that shows no picture: with an active display head stock adds steps (SD-5505).
     pub display: bool,
+    /// Bit N: display head N shows a picture (the head has an output, stock `_nv024194rm`). Only with `display`.
+    pub active_heads: u8,
     /// The frame buffer partitions that are on.
     pub fbp_mask: u32,
     /// The training patterns were loaded since the last switch.
@@ -96,9 +97,10 @@ pub enum SwitchRefusal {
     Word(u32),    // the words have no value for this register
     Register(u32), // the reader does not have this register
     RegisterRoom,
-    ClockSource, // 0x1373f4 names no PLL
-    Partitions,  // the mask of partitions is empty, or has a partition that is not one of 0 to 15
-    ScriptSlot,  // no script slot for the clock row
+    ClockSource,  // 0x1373f4 names no PLL
+    Partitions,   // the mask of partitions is empty, or has a partition that is not one of 0 to 15
+    DisplayHeads, // an active head that is not one of 0 to 3
+    ScriptSlot,   // no script slot for the clock row
 
     // stock divergence SD-5505: what follows is in stock, but no compared script of stock shows it.
     StopDelay,
@@ -111,6 +113,7 @@ pub enum SwitchRefusal {
     VoltagePulse,  // header byte 6 bit 2 without an FBVDDQ line that changes
     SettleDefault, // a settle time of 0 in the clock table header
     HubFlush,
+    PictureWait, // strap byte 2 bit 0: stock waits for the active heads before it stops the frame buffer
     ModeRegisterBits, // MR1 bits 5:4 or 3:2 not in use, or bits 1:0 in use on Pascal
     StrapByte1,
     StrapByte3,
@@ -385,6 +388,8 @@ impl Builder<'_> {
         self.refuse_if(mode, No::ModeRegisterBits);
         self.refuse_if(byte1, No::StrapByte1);
         self.refuse_if(byte3, No::StrapByte3);
+        self.refuse_if(self.heads() > 0xf, No::DisplayHeads);
+        self.refuse_if(self.heads() != 0 && strap[2] & 1 != 0, No::PictureWait);
         self.refuse_if(edc, No::Edc);
         self.refuse_if(kind, No::TrainingKind);
         self.refuse_if(extra, No::ExtraTraining);
@@ -656,19 +661,37 @@ impl Builder<'_> {
         (current, first, last)
     }
 
+    /// The display heads that show a picture. All these chips have four heads.
+    fn heads(&self) -> u32 {
+        match self.state.display {
+            true => u32::from(self.state.active_heads),
+            false => 0,
+        }
+    }
+
     /// Stops the frame buffer. Gives bit 11 of 0x..200 for the start.
     fn stop_framebuffer(&mut self) -> u32 {
         use Step::{Op0b, Op20, Op22, Op34};
-        self.steps(match self.state.display {
-            true => &[
-                Op0b(0x62_c040),
+        if self.state.display {
+            // Stock `_nv056276rm`. The addresses are those of the first active head, else of head 0.
+            let heads = self.heads();
+            let head = match heads {
+                0 => 0,
+                _ => heads.trailing_zeros() * 0x800,
+            };
+            if heads != 0 {
+                self.write(0x62_c000, 0x0f0f_0000);
+            }
+            self.steps(&[
+                Op0b(0x62_c040 + head),
                 Op22(0xa),
-                Op0b(0x61_6340),
+                Op0b(0x61_6340 + head),
                 Op22(0xb),
                 Op34(0xc),
-            ],
-            false => &[Op34(0xa)],
-        });
+            ]);
+        } else {
+            self.step(Op34(0xa));
+        }
         self.step(Op20 { stop: true });
 
         let (current, first, _) = self.mode_register_1();
@@ -1362,7 +1385,7 @@ impl Builder<'_> {
         self.step(Step::Op20 { stop: false });
         if self.state.display {
             self.step(Step::Op34(0xd));
-            // Stock `_nv035165rm`, for four display heads. All these chips have four.
+            // Stock `_nv035165rm`, for four display heads.
             self.write(0x62_c000, 0x0f0f_0f00);
         } else {
             self.step(Step::Op34(0xb));
