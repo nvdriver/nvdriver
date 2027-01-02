@@ -23956,13 +23956,14 @@ unsafe fn execute(
                             }
                         }
                     }
-                } else if matches!(
-                    class,
-                    0xb06f
-                        | 0xc06f
-                        | 0xc36f
-                        | 0xc46f
-                        | 0xc56f
+                } else if (class == 0xa06f && crate::experimental_kepler_enabled())
+                    || matches!(
+                        class,
+                        0xb06f
+                            | 0xc06f
+                            | 0xc36f
+                            | 0xc46f
+                            | 0xc56f
                         | 0xc76f
                         | 0xc86f
                         | 0xc96f
