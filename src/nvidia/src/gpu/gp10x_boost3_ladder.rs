@@ -177,7 +177,13 @@ where
     V: FnMut(&mut C, LogicRail) -> Result<(), NvStatus>,
     R: FnMut(&mut C) -> Result<OperatingPoint, NvStatus>,
 {
-    if current.is_confirmed() && !above_rated(current.upper_bound, rated) {
+    let strictly_sub_rated_clocks = current.upper_bound.clocks.gpc_khz < rated.clocks.gpc_khz
+        && current.upper_bound.clocks.xbar_khz < rated.clocks.xbar_khz
+        && current.upper_bound.clocks.sys_khz < rated.clocks.sys_khz;
+    if current.is_confirmed()
+        && !above_rated(current.upper_bound, rated)
+        && (strictly_sub_rated_clocks || current.confirmed_rail_supports(rated.rail))
+    {
         return FailClosedOutcome::AlreadyAtRated;
     }
     if is_transport_failed(ctx) {
@@ -463,6 +469,8 @@ impl Boost3Ladder {
         let domains = ClockDomains::from_rom(rom)?;
         let programs = ClockPrograms::from_rom(rom)?;
         let gpc_scale = gp107_clock_fll::frequency_scale(fll, GPC2CLK, None)?;
+        let _ = gp107_clock_fll::frequency_scale(fll, XBAR2CLK, None)?;
+        let _ = gp107_clock_fll::frequency_scale(fll, SYS2CLK, None)?;
         let (first_prog, last_prog) = domains
             .domains()
             .find(|d| d.index == GPC_DOMAIN)
@@ -522,7 +530,7 @@ impl Boost3Ladder {
                     return Ok(true);
                 }
                 let target_uv = sub_running_max_uv;
-                let Ok(point) = build_ladder_point(
+                let point = build_ladder_point(
                     fll,
                     rounded_gpc_mhz,
                     xbar_ratio,
@@ -531,9 +539,7 @@ impl Boost3Ladder {
                     sys_bounds,
                     target_uv,
                     min_uv,
-                ) else {
-                    return Ok(true);
-                };
+                )?;
                 self.points[len] = point;
                 len += 1;
                 Ok(len < sub_rated_cap)
@@ -963,6 +969,21 @@ mod tests {
         );
         assert!(ladder.is_empty());
 
+        // Malformed FLL group missing XBAR2CLK fails closed even when vrel_uv == rated voltage
+        // (no boost points attempted), emptying any previously populated ladder.
+        let _ = ladder
+            .populate_from_curve(&rom, &fll_group, &status, rated, 0, rated.rail.target_uv)
+            .unwrap();
+        assert!(!ladder.is_empty());
+        let mut no_xbar_fll = fll_group.clone();
+        // Zero out XBAR2CLK controller slot (index 2 in make_synthetic_ladder_fixture: mask bit 2).
+        no_xbar_fll[0x08] &= !(1 << 2);
+        no_xbar_fll[0x1c] &= !(1 << 2);
+        assert!(ladder
+            .populate_from_curve(&rom, &no_xbar_fll, &status, rated, 0, rated.rail.target_uv)
+            .is_err());
+        assert!(ladder.is_empty());
+
         // Invalid `rated_peak` rail ordering fails closed and empties ladder.
         let mut bad_rated = rated;
         bad_rated.rail.target_uv = bad_rated.rail.minimum_uv - 1;
@@ -1137,9 +1158,14 @@ mod tests {
                 1_068_750,
             )
             .unwrap();
-        stored_rated = refreshed;
         let ladder_rated = ladder.rated_point().unwrap();
         assert_eq!(ladder_rated, warm_live);
+        // Populated ladder must take precedence even while `stored_rated` still holds cold boot_peak.
+        assert_eq!(
+            select_rated_operating_point(boot_peak, Some((&ladder, stored_rated))),
+            ladder_rated
+        );
+        stored_rated = refreshed;
 
         gov.reset_at(ladder.rated_idx());
         let reacquire = select_rated_operating_point(boot_peak, Some((&ladder, stored_rated)));
@@ -1180,6 +1206,48 @@ mod tests {
         let rated = test_point(3_164_000, 843_750);
         let boosted = test_point(3_746_000, 1_050_000);
         let baseline = test_point(1_215_000, 781_250);
+
+        // Successful `track_transition` passes `(confirmed_from, target)` and confirms `target`.
+        let mut ok_cur = TrackedOperatingPoint::confirmed(rated);
+        let mut seen_pair = None;
+        assert_eq!(
+            track_transition(&mut seen_pair, &mut ok_cur, boosted, |slot, from, to| {
+                *slot = Some((from, to));
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(seen_pair, Some((rated, boosted)));
+        assert_eq!(ok_cur, TrackedOperatingPoint::confirmed(boosted));
+
+        // Equal-clock undervolted point after warm refresh (3164 MHz @ 843.75 mV vs warm rated
+        // 3164 MHz @ 862.5 mV): NOT `AlreadyAtRated`; must escalate straight to `restore_baseline`.
+        let warm_equal_clk = test_point(rated.clocks.gpc_khz, 862_500);
+        let mut eq_cur = TrackedOperatingPoint::confirmed(rated);
+        let mut eq_log = std::vec::Vec::new();
+        let eq_out = execute_fail_closed_step_down(
+            &mut eq_log,
+            &mut eq_cur,
+            warm_equal_clk,
+            |_| false,
+            |_, _| {
+                unreachable!("must not run clocks-first transition at undervolted equal-clock rail")
+            },
+            |_, _| {
+                unreachable!("must not run clocks-first fallback at undervolted equal-clock rail")
+            },
+            |_, _| unreachable!(),
+            |log| {
+                log.push("baseline");
+                Ok(baseline)
+            },
+        );
+        assert_eq!(
+            eq_out,
+            FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
+        );
+        assert_eq!(eq_cur, TrackedOperatingPoint::confirmed(baseline));
+        assert_eq!(eq_log, std::vec!["baseline"]);
 
         // `track_transition` preserves higher clocks/rail in `upper_bound` while keeping
         // `confirmed_min_rail` at the lower rail so step-down runs safely.
