@@ -377,6 +377,28 @@ class DriverBenchTest(unittest.TestCase):
                        for module, page in (("nvidia", 4096), ("nvidia_rs", 65536)))
         self.assertIn("| — | different workloads |", bench.compare(left, right))
 
+    def test_compare_does_not_rank_bandwidth_without_transfer_sizes(self):
+        left = capture("nvidia", {"d2d_gbps": samples([10] * 5), "init_us": samples([10] * 5)})
+        right = capture("nvidia_rs", {"d2d_gbps": samples([20] * 5), "init_us": samples([5] * 5)})
+        rows = bench.metric_comparison(left, right, 5)
+        self.assertEqual(rows["d2d_gbps"], (None, "different workloads"))
+        self.assertEqual(rows["init_us"], (0.5, "better"))
+
+    def test_combined_keeps_raw_bandwidth_without_transfer_sizes(self):
+        stock = capture("nvidia", {"d2d_gbps": samples([10] * 5), "init_us": samples([10] * 5)})
+        candidate = capture("nvidia_rs", {"d2d_gbps": samples([20] * 5), "init_us": samples([5] * 5)})
+        bundle = {"schema": 1, "runs": [stock, candidate],
+                  "comparison": bench.comparison_context(stock, candidate)}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pair.json").write_text(json.dumps(bundle))
+            combined = results_table.render_combined(list(results_table.read_bundles(root)))
+        stock_run, candidate_run = stock["metrics"]["d2d_gbps"], candidate["metrics"]["d2d_gbps"]
+        stock_cell = bench.human_value(stock_run["stats"]["median"], stock_run["unit"])
+        candidate_cell = bench.human_value(candidate_run["stats"]["median"], candidate_run["unit"])
+        self.assertIn(f"<td>{stock_cell}</td><td>{candidate_cell}</td>", combined)
+        self.assertIn("different workloads", combined)
+
     def test_second_context_failure_is_reported(self):
         class FakeCuda:
             def __init__(self, *args):
@@ -1121,10 +1143,10 @@ class DriverBenchTest(unittest.TestCase):
         vram = "vram_3072_mib_first_touch_us"
         d2h = "pageable_d2h_gbps"
         d2d = "d2d_gbps"
-        a = capture("nvidia", {vram: samples([100000] * 5), d2h: samples([20] * 5),
-                               d2d: samples([20] * 4 + [25])})
-        b = capture("nvidia_rs", {vram: samples([100300] * 5), d2h: samples([19.7] * 5),
-                                  d2d: samples([22] * 5)})
+        a = capture("nvidia", {vram: samples([100000] * 5), d2h: samples([20] * 5, 32),
+                               d2d: samples([20] * 4 + [25], 32)})
+        b = capture("nvidia_rs", {vram: samples([100300] * 5), d2h: samples([19.7] * 5, 32),
+                                  d2d: samples([22] * 5, 32)})
         table = bench.compare(a, b)
         self.assertIn("| 1.003× | within noise |", table)
         self.assertIn("| 0.985× | within noise |", table)

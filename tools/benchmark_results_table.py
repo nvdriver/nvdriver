@@ -162,8 +162,9 @@ def render_combined(bundles):
         arch = architecture(driver)
         if arch == "unknown":
             arch = architecture(stock["driver"])
+        context = bench.comparison_context(stock, candidate) if context is None else context
         rows = bench.metric_comparison(stock, candidate, effect, context)
-        pairs.append((arch, model, path, stock, candidate, rows))
+        pairs.append((arch, model, path, stock, candidate, rows, context))
         names.update(rows)
     pairs.sort(key=lambda pair: pair[:3])
 
@@ -192,14 +193,17 @@ def render_combined(bundles):
         lines.extend(("<tbody>", f'<tr><th colspan="{1 + 3 * len(pairs)}">{title}</th></tr>'))
         for name in members:
             cells = []
-            for _, model, _, stock, candidate, rows in pairs:
+            for _, model, _, stock, candidate, rows, context in pairs:
                 ratio, verdict = rows.get(name, (None, "unavailable"))
+                # Bandwidth without transfer sizes keeps its raw values; only the ratio is withheld.
+                hide_values = verdict == "different workloads" and bench.workload_mismatch(
+                    name, stock, candidate, context) == "workload"
                 reasons = []
                 for run in (stock, candidate):
                     entry = run["metrics"].get(name)
                     reason = (None if verdict == "not comparable" and entry and entry["stats"]
                               else unavailable_reason(entry, run, cases.get(name)))
-                    if not reason and verdict == "different workloads":
+                    if not reason and hide_values:
                         reason = verdict
                     if reason:
                         reasons.append(reason)
@@ -228,7 +232,7 @@ def render_combined(bundles):
         lines.append("</tbody>")
     lines.append("</table>")
     headings = []
-    for arch, model, path, stock, candidate, _ in pairs:
+    for arch, model, path, stock, candidate, _, _ in pairs:
         marker = ""
         if versions_differ(stock, candidate):
             note = f"{model}: " + VERSION_NOTE.replace("A and B", "stock and nvidia_rs")

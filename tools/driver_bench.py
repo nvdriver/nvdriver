@@ -1505,6 +1505,24 @@ def comparison_context(a, b):
             "llm_mismatches": sorted(llm_workload_differences(a, b) & {"cuda", "vulkan"})}
 
 
+def workload_mismatch(name, a, b, context):
+    """Why the two entries of one metric cannot be ranked: "workload", "transfer size" or None."""
+    left, right = a["metrics"].get(name), b["metrics"].get(name)
+    differing_llm = tuple(f"llm_{backend}_" for backend in context["llm_mismatches"])
+    footprints = [{(row.get("bytes"), row.get("page_bytes"))
+                   for row in entry["trials"] if "value" in row}
+                  for entry in (left, right)]
+    if (context["hardware_mismatch"] or name.startswith(differing_llm)
+            or (name.startswith("hmm_") and
+                a["driver"].get("hmm_migration") != b["driver"].get("hmm_migration"))
+            or footprints[0] != footprints[1] or len(footprints[0]) != 1):
+        return "workload"
+    # Bandwidth with unknown transfer sizes: the raw values are shown, the ratio is not ranked.
+    if name.endswith("_gbps") and any(size is None for size, _ in footprints[0]):
+        return "transfer size"
+    return None
+
+
 def comparison_stats(entry):
     # Compare decimal samples exactly at inclusive cutoffs. The saved float
     # midpoint of an even sample can already be on the wrong side of a tie.
@@ -1515,7 +1533,6 @@ def comparison_stats(entry):
 
 def metric_comparison(a, b, min_effect, context=None):
     context = comparison_context(a, b) if context is None else context
-    differing_llm = tuple(f"llm_{backend}_" for backend in context["llm_mismatches"])
     failed_metrics = failed_worker_metrics(a["worker_errors"] + b["worker_errors"])
     rows = {}
     for name in a["metrics"].keys() | b["metrics"].keys():
@@ -1529,13 +1546,7 @@ def metric_comparison(a, b, min_effect, context=None):
         if not (have_left and have_right):
             rows[name] = (None, "failed on one side" if have_left != have_right else "unavailable")
             continue
-        footprints = [{(row.get("bytes"), row.get("page_bytes"))
-                       for row in entry["trials"] if "value" in row}
-                      for entry in (left, right)]
-        if (context["hardware_mismatch"] or name.startswith(differing_llm)
-                or (name.startswith("hmm_") and
-                    a["driver"].get("hmm_migration") != b["driver"].get("hmm_migration"))
-                or footprints[0] != footprints[1] or len(footprints[0]) != 1):
+        if workload_mismatch(name, a, b, context):
             rows[name] = (None, "different workloads")
             continue
         aa, bb = left["stats"], right["stats"]
