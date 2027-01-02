@@ -816,7 +816,11 @@ fn vfe(vb: &Vbios<'_>) -> Option<Vfe> {
             return None;
         }
     }
-    let equations = vb.rom.get(v.equ(0)..v.equ(v.ne))?.as_chunks::<VFE_EQUATION_BYTES>().0;
+    let equations = vb
+        .rom
+        .get(v.equ(0)..v.equ(v.ne))?
+        .as_chunks::<VFE_EQUATION_BYTES>()
+        .0;
     if !super::vfe_table::resolve(
         |index| equations.get(usize::from(index)).copied(),
         |row| row[0] != EQU_QUADRATIC_FXP,
