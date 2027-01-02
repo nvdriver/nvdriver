@@ -13,7 +13,7 @@
 use super::chip_arch::BootId;
 use super::rom_bit::BitTokenId;
 use super::vbios_image::{Shape, VbiosError, VbiosImage};
-use super::vbios_memclk::{self, pll_record, pll_row, pll_table, Limits};
+use super::vbios_memclk::{self, pll_record, pll_row, pll_table, Limits, PLL_RECORD_BYTES};
 use crate::le::idx::u32 as le32;
 
 /// The GPC PLL in the PLL Info Table and in the noise-aware PLL table.
@@ -34,7 +34,7 @@ pub enum Refusal {
     /// Not a chip that the rules were read for.
     Chip,
     Limits(vbios_memclk::Refusal),
-    /// The entry has not two records, or the switch clocks or the reference clocks are of no use.
+    /// The entry has not two whole records, or the switch clocks or the reference clocks are of no use.
     Entry,
     NoiseTable(VbiosError),
     /// The VBIOS turns the noise-aware mode off. Stock's setting for that is not known.
@@ -152,6 +152,9 @@ impl GpcPll {
             return Err(Refusal::Entry);
         }
         let record_size = image.u8(table.at + 4)?;
+        if record_size < PLL_RECORD_BYTES {
+            return Err(Refusal::Entry);
+        }
         let mut record = |at| pll_record(image, row, GPC_PLL, at).map_err(Refusal::Limits);
         let limits = [record(0)?, record(record_size.into())?];
         let mhz = |at| image.u16(at).map(|mhz| u64::from(mhz) * 1000);

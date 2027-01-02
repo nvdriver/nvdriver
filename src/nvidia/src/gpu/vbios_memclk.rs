@@ -379,6 +379,9 @@ fn pll_limits<R: FnMut(u32) -> Option<u32>>(
     pll_record(image, row, id, 0)
 }
 
+/// The part of a limit record that [`pll_record`] reads.
+pub(super) const PLL_RECORD_BYTES: u8 = 14;
+
 /// The limit record `offset` bytes after the first one of the entry at `row`.
 pub(super) fn pll_record<R: FnMut(u32) -> Option<u32>>(
     image: &mut VbiosImage<R>,
@@ -388,7 +391,7 @@ pub(super) fn pll_record<R: FnMut(u32) -> Option<u32>>(
 ) -> Result<Limits, Refusal> {
     let record = image.u16(row + 1)?;
     let record = image.relocate(record.into())? + offset;
-    let record: [u8; 14] = image.bytes(record)?;
+    let record: [u8; PLL_RECORD_BYTES as usize] = image.bytes(record)?;
     let reference = u64::from(image.u16(row + 9)?) * 1000;
     if reference == 0 {
         return Err(Refusal::NoReferenceClock(id));

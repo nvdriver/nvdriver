@@ -225,6 +225,8 @@ fn an_image_without_the_tables_is_refused() {
         Refusal::Limits(vbios_memclk::Refusal::PllEntry(8))
     );
     assert_eq!(refusal(|r| r[ENTRY + 11] = 1), Refusal::Entry);
+    assert_eq!(refusal(|r| r[0x404] = 0), Refusal::Entry);
+    assert_eq!(refusal(|r| r[0x404] = 13), Refusal::Entry);
     assert_eq!(refusal(|r| put(r, ENTRY + 7, &[810])), Refusal::Entry);
     assert_eq!(refusal(|r| put(r, ENTRY + 12, &[1900])), Refusal::Entry);
     assert_eq!(refusal(|r| put(r, RECORD + 16, &[0])), Refusal::Entry);
