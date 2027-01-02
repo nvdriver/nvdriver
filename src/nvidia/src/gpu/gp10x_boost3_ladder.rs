@@ -401,7 +401,9 @@ where
 /// transition or interrupted two-phase step-down) and states below rated clocks or rail skip
 /// stages 1-2 and escalate straight to stage 3's safe P8 restoration. If `restore_baseline` fails
 /// or returns a point violating `is_safe_baseline`, confirmed bounds are invalidated
-/// (`[ZERO_POINT, MAX_POINT]`).
+/// (`[ZERO_POINT, MAX_POINT]`). Stale or invalid bounds require independently safe P8
+/// settings from the callback. Recovery attempts that restore only with healthy transport
+/// and invalidates the cache regardless of the result.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_fail_closed_step_down<C, T, F, V, R, P, G>(
     ctx: &mut C,
@@ -425,21 +427,22 @@ where
     V: FnMut(&mut C, LogicRail) -> Result<(), NvStatus>,
     R: FnMut(&mut C) -> Result<OperatingPoint, NvStatus>,
 {
-    // Stale bounds cannot authorize a transition or confirm a restored point.
+    // Stale or invalid bounds cannot authorize a transition or confirm a restored point.
     // The restore callback must use independently safe P8 settings.
-    if bounds_generation != curve_generation {
+    let bounds_error = if bounds_generation != curve_generation {
+        Some(NvStatus::INVALID_LOCK_STATE)
+    } else if !recovery_bounds_valid(rated, expected_baseline, &mut vid_valid) {
+        Some(NvStatus::INVALID_ARGUMENT)
+    } else {
+        None
+    };
+    if let Some(err) = bounds_error {
         if !is_transport_failed(ctx) {
             let _ = restore_baseline(ctx);
         }
         current.invalidate_confirmed_bounds();
         return FailClosedOutcome::Failed {
-            err: NvStatus::INVALID_LOCK_STATE,
-            clocks_lowered: false,
-        };
-    }
-    if !recovery_bounds_valid(rated, expected_baseline, &mut vid_valid) {
-        return FailClosedOutcome::Failed {
-            err: NvStatus::INVALID_ARGUMENT,
+            err,
             clocks_lowered: false,
         };
     }
@@ -4325,8 +4328,10 @@ mod tests {
             |_, _| unreachable!(),
             |_, _| unreachable!(),
             |_, _| unreachable!(),
-            |_| unreachable!(),
+            |_| Ok(warm_eq_base_rated),
         );
+        assert!(!eqb_cur.is_at_baseline());
+        assert!(!eqb_cur.is_confirmed());
         assert_eq!(
             eqb_out,
             FailClosedOutcome::Failed {
@@ -5122,8 +5127,7 @@ mod tests {
                 clocks_lowered: false,
             }
         );
-        // Invalid `rated` (slave > GPC or voltage > MAX_BOOST3_VOLTAGE_UV) must fail closed
-        // before invoking any recovery callback.
+        // Invalid rated bounds permit only an independent P8 restore.
         let mut bad_rated_xbar = rated;
         bad_rated_xbar.clocks.gpc_khz = 2_000_000;
         bad_rated_xbar.clocks.xbar_khz = 2_500_000;
@@ -5135,9 +5139,10 @@ mod tests {
         let over_ceil_rated = test_point(rated.clocks.gpc_khz, MAX_BOOST3_VOLTAGE_UV + 6_250);
         for bad_rated in [bad_rated_xbar, bad_rated_sys, over_ceil_rated] {
             let mut cur_bad = TrackedOperatingPoint::confirmed(boosted);
+            let mut restores = 0;
             assert_eq!(
                 execute_fail_closed_step_down(
-                    &mut (),
+                    &mut restores,
                     &mut cur_bad,
                     bad_rated,
                     baseline,
@@ -5148,13 +5153,20 @@ mod tests {
                     |_, _| unreachable!("invalid rated must not invoke transition"),
                     |_, _| unreachable!("invalid rated must not invoke set_fll_at_current_rail"),
                     |_, _| unreachable!("invalid rated must not invoke set_rated_voltage"),
-                    |_| unreachable!("invalid rated must not invoke restore_baseline"),
+                    |count| {
+                        *count += 1;
+                        Ok(baseline)
+                    },
                 ),
                 FailClosedOutcome::Failed {
                     err: NvStatus::INVALID_ARGUMENT,
                     clocks_lowered: false,
                 }
             );
+            assert_eq!(restores, 1);
+            assert_eq!(cur_bad.lower_bound, ZERO_POINT);
+            assert_eq!(cur_bad.upper_bound, MAX_POINT);
+            assert!(!cur_bad.is_confirmed());
         }
         // Malformed restored baseline (`900/1100/1000 MHz`: slave > GPC) MUST be rejected rather
         // than marked confirmed at baseline, and a cached malformed baseline MUST NOT return
@@ -5351,6 +5363,41 @@ mod tests {
         let mut offgrid_rated = rated;
         offgrid_rated.rail.target_uv = 843_751;
         assert!(!valid_boosted_cur.can_step_down_clocks_first(offgrid_rated, 0, test_vid_grid_ok));
+        let mut current = valid_boosted_cur;
+        let mut live = boosted;
+        let outcome = execute_fail_closed_step_down(
+            &mut live,
+            &mut current,
+            offgrid_rated,
+            baseline,
+            0,
+            0,
+            test_vid_grid_ok,
+            |_| false,
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |point| {
+                assert_eq!(*point, boosted);
+                point.clocks = baseline.clocks;
+                point.rail = baseline.rail;
+                Ok(*point)
+            },
+        );
+        assert_eq!(live, baseline);
+        assert_eq!(outcome.unconfirmed(), Some(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(
+            track_transition(
+                &mut (),
+                &mut current,
+                rated,
+                0,
+                0,
+                test_vid_grid_ok,
+                |_, _, _| unreachable!(),
+            ),
+            Err(NvStatus::INVALID_LOCK_STATE)
+        );
         let mut overcap_rated = rated;
         overcap_rated.rail.target_uv = MAX_BOOST3_VOLTAGE_UV + 6_250;
         assert!(!valid_boosted_cur.can_step_down_clocks_first(overcap_rated, 0, test_vid_grid_ok));
@@ -5971,8 +6018,7 @@ mod tests {
             std::vec![("transition", 1_139_000), ("baseline", 900_000)]
         );
 
-        // 9. Malformed/zero `rated` input fails closed immediately with `INVALID_ARGUMENT`
-        // before authorizing any hardware callback.
+        // 9. Dead transport prevents even the independent restore for malformed rated bounds.
         let mut zero_cur = TrackedOperatingPoint::confirmed(boosted);
         let zero_out = execute_fail_closed_step_down(
             &mut (),
@@ -5982,11 +6028,11 @@ mod tests {
             0,
             0,
             test_vid_grid_ok,
-            |_| false,
+            |_| true,
             |_, _| unreachable!("must not invoke transition with malformed rated"),
             |_, _| unreachable!("must not invoke set_fll_at_current_rail with malformed rated"),
             |_, _| unreachable!("must not invoke set_rated_voltage with malformed rated"),
-            |_| unreachable!("must not invoke restore_baseline with malformed rated"),
+            |_| unreachable!("transport dead"),
         );
         assert_eq!(
             zero_out,
@@ -5995,6 +6041,10 @@ mod tests {
                 clocks_lowered: false,
             }
         );
+
+        assert!(!zero_cur.is_confirmed());
+        assert_eq!(zero_cur.lower_bound, ZERO_POINT);
+        assert_eq!(zero_cur.upper_bound, MAX_POINT);
 
         // 10. Equal-clock undervolted `restore_baseline` return (warm rated 3164 MHz @ 862.5 mV,
         // baseline callback returns 3164 MHz @ 843.75 mV) MUST be rejected instead of setting
