@@ -69,6 +69,34 @@ pub struct Boost3VbiosConfig {
     pub ina3221: Ina3221Config,
 }
 
+/// Validate a standard NVIDIA VBIOS table header (`[version, header_size, entry_size, count]`)
+/// and return `(header, entries, entry_size)` covering the full declared header and entry array.
+fn checked_vbios_table(
+    tbl: &[u8],
+    version: u8,
+    min_hsz: usize,
+    min_esz: usize,
+    allow_empty: bool,
+    err: Boost3Refusal,
+) -> Result<(&[u8], &[u8], usize), Boost3Refusal> {
+    if tbl.len() < min_hsz || tbl[0] != version {
+        return Err(err);
+    }
+    let hsz = usize::from(tbl[1]);
+    let esz = usize::from(tbl[2]);
+    let cnt = usize::from(tbl[3]);
+    if hsz < min_hsz || esz < min_esz || (!allow_empty && cnt == 0) {
+        return Err(err);
+    }
+    let header = tbl.get(..hsz).ok_or(err)?;
+    let total = cnt
+        .checked_mul(esz)
+        .and_then(|n| hsz.checked_add(n))
+        .ok_or(err)?;
+    let entries = tbl.get(hsz..total).ok_or(err)?;
+    Ok((header, entries, esz))
+}
+
 fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refusal> {
     let Some(ptr) = le::get::u32(perf, BIT_P_FACTORY_OC_PTR).filter(|&p| p != 0) else {
         return Ok(0);
@@ -76,13 +104,9 @@ fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refu
     let tbl = rom
         .get(ptr as usize..)
         .ok_or(Boost3Refusal::FactoryOcTable)?;
-    if tbl.len() < 6 || tbl[0] != 0x10 || tbl[1] < 6 || tbl[2] < 5 || tbl[3] == 0 {
-        return Err(Boost3Refusal::FactoryOcTable);
-    }
-    let hsz = usize::from(tbl[1]);
-    let esz = usize::from(tbl[2]);
-    let end = hsz.checked_add(esz).ok_or(Boost3Refusal::FactoryOcTable)?;
-    let entry0 = tbl.get(hsz..end).ok_or(Boost3Refusal::FactoryOcTable)?;
+    let (_, entries, esz) =
+        checked_vbios_table(tbl, 0x10, 6, 5, false, Boost3Refusal::FactoryOcTable)?;
+    let entry0 = &entries[..esz];
     if entry0[0] == 0 {
         return Ok(0);
     }
@@ -103,14 +127,9 @@ fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal>
         .filter(|&p| p != 0)
         .ok_or(Boost3Refusal::VoltRailTable)? as usize;
     let tbl = rom.get(ptr..).ok_or(Boost3Refusal::VoltRailTable)?;
-    if tbl.len() < 5 || tbl[0] != 0x10 || tbl[1] < 5 || tbl[2] < 11 || tbl[3] == 0 {
-        return Err(Boost3Refusal::VoltRailTable);
-    }
-    let hsz = usize::from(tbl[1]);
-    let esz = usize::from(tbl[2]);
-    let end = hsz.checked_add(esz).ok_or(Boost3Refusal::VoltRailTable)?;
-    let rail0 = tbl.get(hsz..end).ok_or(Boost3Refusal::VoltRailTable)?;
-    let rel_vfe = rail0[4];
+    let (_, entries, esz) =
+        checked_vbios_table(tbl, 0x10, 5, 11, false, Boost3Refusal::VoltRailTable)?;
+    let rel_vfe = entries[..esz][4];
     if rel_vfe == u8::MAX {
         return Err(Boost3Refusal::VoltRailTable);
     }
@@ -122,17 +141,8 @@ fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boo
         .filter(|&p| p != 0)
         .ok_or(Boost3Refusal::PowerPolicyTable)? as usize;
     let tbl = rom.get(ptr..).ok_or(Boost3Refusal::PowerPolicyTable)?;
-    if tbl.len() < 38 || tbl[0] != 0x30 || tbl[1] < 38 || tbl[2] < 46 || tbl[3] == 0 {
-        return Err(Boost3Refusal::PowerPolicyTable);
-    }
-    let hsz = usize::from(tbl[1]);
-    let esz = usize::from(tbl[2]);
-    let cnt = usize::from(tbl[3]);
-    let total = cnt
-        .checked_mul(esz)
-        .and_then(|n| hsz.checked_add(n))
-        .ok_or(Boost3Refusal::PowerPolicyTable)?;
-    let entries = tbl.get(hsz..total).ok_or(Boost3Refusal::PowerPolicyTable)?;
+    let (_, entries, esz) =
+        checked_vbios_table(tbl, 0x30, 38, 46, false, Boost3Refusal::PowerPolicyTable)?;
     for entry in entries.chunks_exact(esz) {
         if entry[0] == POWER_POLICY_TYPE_TOTAL_GPU && entry[1] == 0 {
             let min_mw = le::get::u32(entry, 2).ok_or(Boost3Refusal::PowerPolicyTable)?;
@@ -147,10 +157,11 @@ fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boo
 
 /// Parse the Thermal Policy v1.0 target temperature.
 ///
-/// Returns `Ok(None)` when the VBIOS explicitly omits a thermal policy target
-/// (`BIT 'P' +0x50 == 0`, zero entries, or `target_idx == 0xff`, as on passive datacenter
-/// Tesla P40 boards), and `Err(Boost3Refusal::ThermalPolicyTable)` on malformed headers or
-/// out-of-range active entries.
+/// Validates the full declared table extent before returning `Ok(None)` when the VBIOS
+/// explicitly omits a thermal policy target (`BIT 'P' +0x50 == 0`, zero entries, or
+/// `target_idx == 0xff`, as on passive datacenter Tesla P40 boards). Enforces the scaled
+/// S11.5 fixed-point range `[MIN_THERMAL_TARGET_C << 5, DEFAULT_THERMAL_TARGET_C << 5]`
+/// before converting to whole degrees so fractional targets above the ceiling are rejected.
 fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<Option<u32>, Boost3Refusal> {
     let Some(ptr) = le::get::u32(perf, BIT_P_THERM_POLICY_PTR).filter(|&p| p != 0) else {
         return Ok(None);
@@ -158,40 +169,29 @@ fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<Option<u32>, Boost3
     let tbl = rom
         .get(ptr as usize..)
         .ok_or(Boost3Refusal::ThermalPolicyTable)?;
-    if tbl.len() < 6 || tbl[0] != 0x10 || tbl[1] < 6 || tbl[2] < 28 {
-        return Err(Boost3Refusal::ThermalPolicyTable);
-    }
-    let cnt = usize::from(tbl[3]);
-    let target_idx_raw = tbl[4];
+    let (header, entries, esz) =
+        checked_vbios_table(tbl, 0x10, 6, 28, true, Boost3Refusal::ThermalPolicyTable)?;
+    let cnt = usize::from(header[3]);
+    let target_idx_raw = header[4];
     if cnt == 0 || target_idx_raw == u8::MAX {
         return Ok(None);
     }
-    let hsz = usize::from(tbl[1]);
-    let esz = usize::from(tbl[2]);
     let target_idx = usize::from(target_idx_raw);
     if target_idx >= cnt {
         return Err(Boost3Refusal::ThermalPolicyTable);
     }
-    let off = target_idx
-        .checked_mul(esz)
-        .and_then(|n| hsz.checked_add(n))
-        .ok_or(Boost3Refusal::ThermalPolicyTable)?;
-    let end = off
-        .checked_add(esz)
-        .ok_or(Boost3Refusal::ThermalPolicyTable)?;
-    let entry = tbl.get(off..end).ok_or(Boost3Refusal::ThermalPolicyTable)?;
+    let off = target_idx * esz;
+    let entry = &entries[off..off + esz];
     if entry[0] != 1 {
         return Err(Boost3Refusal::ThermalPolicyTable);
     }
     let raw = le::get::u16(entry, 2).ok_or(Boost3Refusal::ThermalPolicyTable)?;
-    if raw >= 0x8000 {
+    let min_raw = (MIN_THERMAL_TARGET_C << 5) as u16;
+    let max_raw = (DEFAULT_THERMAL_TARGET_C << 5) as u16;
+    if raw >= 0x8000 || !(min_raw..=max_raw).contains(&raw) {
         return Err(Boost3Refusal::ThermalPolicyTable);
     }
-    let target_c = u32::from(raw >> 5);
-    if !(MIN_THERMAL_TARGET_C..=DEFAULT_THERMAL_TARGET_C).contains(&target_c) {
-        return Err(Boost3Refusal::ThermalPolicyTable);
-    }
-    Ok(Some(target_c))
+    Ok(Some(u32::from(raw >> 5)))
 }
 
 fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3Refusal> {
@@ -229,17 +229,8 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
         .filter(|&p| p != 0)
         .ok_or(Boost3Refusal::Ina3221Vbios)? as usize;
     let ps = rom.get(ps_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
-    if ps.len() < 8 || ps[0] != 0x20 || ps[1] < 8 || ps[2] < 13 || ps[3] == 0 {
-        return Err(Boost3Refusal::Ina3221Vbios);
-    }
-    let ps_hsz = usize::from(ps[1]);
-    let ps_esz = usize::from(ps[2]);
-    let ps_cnt = usize::from(ps[3]);
-    let ps_end = ps_cnt
-        .checked_mul(ps_esz)
-        .and_then(|n| ps_hsz.checked_add(n))
-        .ok_or(Boost3Refusal::Ina3221Vbios)?;
-    let ps_entries = ps.get(ps_hsz..ps_end).ok_or(Boost3Refusal::Ina3221Vbios)?;
+    let (_, ps_entries, ps_esz) =
+        checked_vbios_table(ps, 0x20, 8, 13, false, Boost3Refusal::Ina3221Vbios)?;
 
     for entry in ps_entries.chunks_exact(ps_esz) {
         if entry[0] != 1 {
@@ -399,9 +390,10 @@ mod tests {
         rom[0x0901] = 0x23;
         rom[0x0904..0x0906].copy_from_slice(&0x0940u16.to_le_bytes());
         rom[0x0912..0x0914].copy_from_slice(&0x0980u16.to_le_bytes());
-        // DCB I2C v4.1: primary idx = 2 -> entry 2 has drive port 2.
-        rom[0x0940..0x0946].copy_from_slice(&[0x41, 6, 4, 4, 2, 0x0f]);
+        // DCB I2C v4.1: primary idx = 2 -> entry 2 has drive port 2; secondary idx = 3 -> port 4.
+        rom[0x0940..0x0946].copy_from_slice(&[0x41, 6, 4, 4, 2, 3]);
         rom[0x0946 + 2 * 4..0x0946 + 2 * 4 + 4].copy_from_slice(&[0xe2, 0x03, 0x00, 0x30]);
+        rom[0x0946 + 3 * 4..0x0946 + 3 * 4 + 4].copy_from_slice(&[0xe4, 0x03, 0x00, 0x30]);
         // DCB EXTDEV v4.0: entry 0 = INA3221 @ 0x80 (7-bit 0x40), primary bus (0).
         rom[0x0980..0x0985].copy_from_slice(&[0x40, 5, 2, 4, 1]);
         rom[0x0985..0x0989].copy_from_slice(&[0x4e, 0x80, 0x00, 0x00]);
@@ -488,7 +480,7 @@ mod tests {
                 .factory_delta_khz,
             0
         );
-        // Excessive thermal target rejected on both GTX 1080 Ti and Tesla P40.
+        // Excessive or fractional-above-ceiling thermal target rejected on all boards.
         let bad_th = make_synthetic_gp102_rom(152_000, 250_000, 92, 5);
         assert_eq!(
             Boost3VbiosConfig::from_rom(&bad_th, GP102_BOOT0, PCI_ID_GTX_1080_TI),
@@ -496,6 +488,17 @@ mod tests {
         );
         assert_eq!(
             Boost3VbiosConfig::from_rom(&bad_th, GP102_BOOT0, PCI_ID_TESLA_P40),
+            Err(Boost3Refusal::ThermalPolicyTable)
+        );
+        let mut frac_over_th = rom.clone();
+        // 84.5 C in S11.5 = (84 << 5) | 0x10 = 0x0a90 > 84.0 C ceiling.
+        frac_over_th[0x0706 + 2..0x0706 + 4].copy_from_slice(&0x0a90u16.to_le_bytes());
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&frac_over_th, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::ThermalPolicyTable)
+        );
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&frac_over_th, GP102_BOOT0, PCI_ID_TESLA_P40),
             Err(Boost3Refusal::ThermalPolicyTable)
         );
         // Zero shunts, odd 8-bit I2C addr, fractional shunt, or bad VoltRail rel_vfe rejected.
@@ -521,6 +524,100 @@ mod tests {
         assert_eq!(
             Boost3VbiosConfig::from_rom(&bad_rail, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::VoltRailTable)
+        );
+    }
+
+    #[test]
+    fn truncated_table_extents_and_corrupt_headers_fail_closed() {
+        // Truncated VoltRail table: header declares 2x11B entries at end of ROM with only 1 present.
+        let mut trunc_rail = make_synthetic_gp102_rom(152_000, 250_000, 84, 5);
+        let rail_pos = trunc_rail.len() - 16; // 5B header + 11B entry0 (missing entry1)
+        trunc_rail[0x200 + BIT_P_VOLT_RAIL_PTR..0x200 + BIT_P_VOLT_RAIL_PTR + 4]
+            .copy_from_slice(&(rail_pos as u32).to_le_bytes());
+        trunc_rail[rail_pos..rail_pos + 5].copy_from_slice(&[0x10, 5, 11, 2, 0]);
+        trunc_rail[rail_pos + 5..rail_pos + 9].copy_from_slice(&800_000u32.to_le_bytes());
+        trunc_rail[rail_pos + 9] = 0;
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&trunc_rail, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::VoltRailTable)
+        );
+
+        // Truncated Factory OC table: header declares 2x5B entries with only 1 present.
+        let mut trunc_oc = make_synthetic_gp102_rom(152_000, 250_000, 84, 5);
+        let oc_pos = trunc_oc.len() - 11; // 6B header + 5B entry0 (missing entry1)
+        trunc_oc[0x200 + BIT_P_FACTORY_OC_PTR..0x200 + BIT_P_FACTORY_OC_PTR + 4]
+            .copy_from_slice(&(oc_pos as u32).to_le_bytes());
+        trunc_oc[oc_pos..oc_pos + 6].copy_from_slice(&[0x10, 6, 5, 2, 5, 0]);
+        trunc_oc[oc_pos + 6] = 1;
+        trunc_oc[oc_pos + 7..oc_pos + 11].copy_from_slice(&152_000i32.to_le_bytes());
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&trunc_oc, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::FactoryOcTable)
+        );
+
+        // Truncated Thermal Policy header (declares 255B header at ROM tail with target_idx=0xff)
+        // must fail closed even on Tesla P40 instead of triggering the absence fallback.
+        let mut trunc_th = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        let th_pos = trunc_th.len() - 6;
+        trunc_th[0x200 + BIT_P_THERM_POLICY_PTR..0x200 + BIT_P_THERM_POLICY_PTR + 4]
+            .copy_from_slice(&(th_pos as u32).to_le_bytes());
+        trunc_th[th_pos..th_pos + 6].copy_from_slice(&[0x10, 255, 28, 0, 0xff, 0xff]);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&trunc_th, GP102_BOOT0, PCI_ID_TESLA_P40),
+            Err(Boost3Refusal::ThermalPolicyTable)
+        );
+    }
+
+    #[test]
+    fn ina3221_secondary_bus_nonzero_extdev_and_bounds_failures() {
+        // Secondary bus + nonzero EXTDEV index (entry 0 is non-INA3221, entry 1 is INA3221 @ 0x42).
+        let mut rom = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        rom[0x0985..0x0989].copy_from_slice(&[0x20, 0x80, 0x00, 0x00]); // non-INA3221
+        rom[0x0989..0x098d].copy_from_slice(&[0x4e, 0x84, 0x10, 0x00]); // INA3221 @ 0x42, secondary bus
+                                                                        // ICCSENSE entry 0 -> disabled (mode 0), entry 1 -> extdev 1, shunts [5, 10, 0].
+        rom[0x0400..0x0408].copy_from_slice(&[0x20, 8, 21, 2, 0, 0, 0, 0]);
+        rom[0x0408] = 0;
+        let e1 = 0x0408 + 21;
+        rom[e1] = 1;
+        rom[e1 + 1] = 1;
+        rom[e1 + 6] = 5;
+        rom[e1 + 8] = 10;
+        rom[e1 + 10] = 0;
+
+        let cfg = Boost3VbiosConfig::from_rom(&rom, GP102_BOOT0, PCI_ID_GTX_1080_TI).unwrap();
+        assert_eq!(
+            cfg.ina3221,
+            Ina3221Config {
+                port: 4,
+                addr_7bit: 0x42,
+                shunt_mohm: [5, 10, 0],
+            }
+        );
+
+        // Out-of-range CCB index on secondary bus rejected.
+        let mut bad_ccb = rom.clone();
+        bad_ccb[0x0945] = 0x0f;
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&bad_ccb, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::Ina3221Vbios)
+        );
+
+        // Out-of-range drive port (>= PMGR_I2C_MAX_PORTS) rejected.
+        let mut bad_port = rom.clone();
+        bad_port[0x0946 + 3 * 4] = 0xef; // 0xef & 0x1f = 15 >= PMGR_I2C_MAX_PORTS (10)
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&bad_port, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::Ina3221Vbios)
+        );
+
+        // Truncated I2C row referenced by CCB index rejected.
+        let mut trunc_i2c = rom.clone();
+        let i2c_pos = trunc_i2c.len() - 10; // 6B header + 4B (entry 0 only, missing entry 3)
+        trunc_i2c[0x0904..0x0906].copy_from_slice(&(i2c_pos as u16).to_le_bytes());
+        trunc_i2c[i2c_pos..i2c_pos + 6].copy_from_slice(&[0x41, 6, 4, 4, 2, 3]);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&trunc_i2c, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::Ina3221Vbios)
         );
     }
 
@@ -557,14 +654,12 @@ mod tests {
 
     #[test]
     fn power_policy_clamps_rated_to_max_rated_and_rejects_invalid_envelope() {
-        // Rated 270 W is capped to MAX_RATED_POWER_MW (250 W) while min/max stay 125 W / 300 W.
         let rom = make_synthetic_gp102_rom(0, 270_000, 84, 5);
         let cfg = Boost3VbiosConfig::from_rom(&rom, GP102_BOOT0, PCI_ID_GTX_1080_TI).unwrap();
         assert_eq!(cfg.min_power_mw, 125_000);
         assert_eq!(cfg.rated_power_mw, 250_000);
         assert_eq!(cfg.max_power_mw, 300_000);
 
-        // Rated above max (350 W > 300 W max) is refused.
         let bad = make_synthetic_gp102_rom(0, 350_000, 84, 5);
         assert_eq!(
             Boost3VbiosConfig::from_rom(&bad, GP102_BOOT0, PCI_ID_GTX_1080_TI),
