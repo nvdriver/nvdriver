@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Host test of kernel-open/nvidia/entry_gate.c: the file as shipped, over a mutex/condvar percpu_ref and wait queue.
  * Threads enter, leave, close and open; the test checks who sleeps, who gets in and what a timeout leaves behind. */
 #define _GNU_SOURCE
@@ -339,6 +339,11 @@ static void test_stress(void)
 }
 int main(void)
 {
+#ifdef NV_RS_GATE_TSAN
+    /* Bypass stdio buffering. From this point no error qualifies for a startup retry. */
+    static const char started[] = "entry_gate.c TSAN: entered main\n";
+    CHECK(write(STDERR_FILENO, started, sizeof(started) - 1) == (ssize_t)(sizeof(started) - 1));
+#endif
     alarm(60);
     init_result = -ENOMEM;
     CHECK(nv_rs_gate_init() == -ENOMEM);

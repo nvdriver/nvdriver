@@ -1,16 +1,13 @@
+from __future__ import annotations
+
 import re
 
 
-def extract_c_function(source: str, name: str, *, static_only: bool = True) -> str:
-    prefix = r"static[^\n;]*" if static_only else r"(?:static\s+)?[^\n;]*"
-    pattern = re.compile(
-        rf"(?m)^{prefix}\b{re.escape(name)}\s*\([^;]*?\)\s*\n\{{",
-        re.DOTALL,
-    )
-    match = pattern.search(source)
-    if match is None:
-        raise AssertionError(f"function {name} not found")
-    idx = match.end() - 1
+def c_block_end(source: str, open_brace: int) -> int:
+    """Offset just past the brace that closes the one at `open_brace`, skipping comments and literals."""
+    if source[open_brace] != "{":
+        raise AssertionError(f"expected '{{' at offset {open_brace}")
+    idx = open_brace
     depth = 0
     in_str = False
     in_chr = False
@@ -58,8 +55,20 @@ def extract_c_function(source: str, name: str, *, static_only: bool = True) -> s
             elif ch == "}":
                 depth -= 1
                 if depth == 0:
-                    return source[match.start() : idx + 1]
+                    return idx + 1
         idx += 1
-    raise AssertionError(f"unterminated function {name}")
+    raise AssertionError(f"unterminated brace block at offset {open_brace}")
 
 
+def extract_c_function(source: str, name: str, *, static_only: bool = True, prefix: str | None = None) -> str:
+    """The definition of `name`. `prefix` is a regex for the line up to the name and replaces the `static_only` rule."""
+    if prefix is None:
+        prefix = r"static[^\n;]*" if static_only else r"(?:static\s+)?[^\n;]*"
+    pattern = re.compile(
+        rf"(?m)^{prefix}\b{re.escape(name)}\s*\([^;]*?\)\s*\n\{{",
+        re.DOTALL,
+    )
+    match = pattern.search(source)
+    if match is None:
+        raise AssertionError(f"function {name} not found")
+    return source[match.start() : c_block_end(source, match.end() - 1)]

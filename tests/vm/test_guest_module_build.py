@@ -80,7 +80,11 @@ class GuestModuleBuildTests(unittest.TestCase):
             "objtree := $(CURDIR)\n"
             "include $(src)/Makefile\n"
             "modules:\n"
-            '\t@test -n "$(filter -DNV_RS_HAVE_TIMER_DELETE_SYNC,$(ccflags-y))"\n',
+            '\t@test -n "$(filter -DNV_RS_HAVE_TIMER_DELETE_SYNC,$(ccflags-y))"\n'
+            '\t@test -n "$(filter -DNV_RS_PCI_TEST_EDU,$(ccflags-y))"\n'
+            '\t@test -n "$(filter -DNV_RS_GPL_PM_RUNTIME=1,$(CFLAGS_pci_adapter.o))"\n'
+            '\t@test -n "$(filter -DNV_RS_GPL_CLASS_DEVICE=1,$(CFLAGS_rmapi_node.o))"\n'
+            '\t@test -n "$(filter -DNV_RS_GPL_IOMMU=1,$(CFLAGS_rmapi_node.o))"\n',
             encoding="utf-8",
         )
         return checkout, script, kernel, external_target
@@ -132,11 +136,11 @@ class GuestModuleBuildTests(unittest.TestCase):
                         result = subprocess.run(
                             [shutil.which("make"), "-f", "-", "RUSTC=",
                              "RUST_KERNEL_FLAGS=bad", "RUST_GUEST_FLAGS=bad"],
-                            input=f'all:\n\t@sh "{script}"\n',
+                            check=False, input=f'all:\n\t@sh "{script}"\n',
                             env=env, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT,
                         )
                     else:
-                        result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True,
+                        result = subprocess.run(["sh", str(script)], check=False, env=env, capture_output=True, text=True,
                                                 timeout=SUBPROCESS_TIMEOUT)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(make_log.read_text().splitlines(), ["rust", "kernel"])
@@ -150,7 +154,7 @@ class GuestModuleBuildTests(unittest.TestCase):
                         make_log.write_text("")
                         result = subprocess.run(
                             [shutil.which("make"), "-e", "-f", "-"],
-                            input=f'all:\n\t@sh "{script}"\n',
+                            check=False, input=f'all:\n\t@sh "{script}"\n',
                             env=dict(env, RUST_KERNEL_FLAGS="bad", RUST_GUEST_FLAGS="bad"),
                             capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT,
                         )
@@ -205,14 +209,14 @@ class GuestModuleBuildTests(unittest.TestCase):
                 args,
                 ["sh", "-c", 'exec 9>>"$1"; shift; exec "$@"', "sh", str(lock), *args],
             ):
-                result = subprocess.run(invocation, cwd=checkout, env=env, capture_output=True, text=True,
+                result = subprocess.run(invocation, check=False, cwd=checkout, env=env, capture_output=True, text=True,
                                         timeout=SUBPROCESS_TIMEOUT)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Run build_guest_test.sh", result.stderr)
                 self.assertFalse((out / "build-product").exists())
             result = subprocess.run(
                 ["sh", "-c", 'exec 9>>"$1"; flock -x 9; shift; exec "$@"',
-                 "sh", str(lock), *args], cwd=checkout, env=env, capture_output=True, text=True,
+                 "sh", str(lock), *args], check=False, cwd=checkout, env=env, capture_output=True, text=True,
                 timeout=SUBPROCESS_TIMEOUT,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -278,13 +282,13 @@ class GuestModuleBuildTests(unittest.TestCase):
             for bad in ("0", "00", "abc", "-1"):
                 with self.subTest(bad=bad):
                     env = dict(base_env, NV_RS_KBUILD_JOBS=bad)
-                    res = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True,
+                    res = subprocess.run(["sh", str(script)], check=False, env=env, capture_output=True, text=True,
                                          timeout=SUBPROCESS_TIMEOUT)
                     self.assertEqual(res.returncode, 2)
                     self.assertFalse(make_args_log.exists())
 
             env = dict(base_env, NV_RS_KBUILD_JOBS="3")
-            res = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True,
+            res = subprocess.run(["sh", str(script)], check=False, env=env, capture_output=True, text=True,
                                  timeout=SUBPROCESS_TIMEOUT)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn(f"-C {kernel} -j3 ", make_args_log.read_text(encoding="utf-8"))
@@ -383,7 +387,7 @@ class GuestModuleBuildTests(unittest.TestCase):
 
             def run_once():
                 log_file.write_text("", encoding="utf-8")
-                res = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True,
+                res = subprocess.run(["sh", str(script)], check=False, env=env, capture_output=True, text=True,
                                      timeout=SUBPROCESS_TIMEOUT)
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                 return [line for line in log_file.read_text(encoding="utf-8").splitlines() if line]
@@ -456,7 +460,7 @@ class GuestModuleBuildTests(unittest.TestCase):
                     (no_flock_bin / tool).symlink_to(resolved)
             no_flock_env = dict(env, PATH=f"{bin_dir}:{no_flock_bin}")
             log_file.write_text("", encoding="utf-8")
-            res = subprocess.run(["sh", str(script)], env=no_flock_env, capture_output=True, text=True,
+            res = subprocess.run(["sh", str(script)], check=False, env=no_flock_env, capture_output=True, text=True,
                                  timeout=SUBPROCESS_TIMEOUT)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual(
@@ -479,7 +483,7 @@ class GuestModuleBuildTests(unittest.TestCase):
             env = dict(os.environ, RUSTC="true", KERNEL_OUTPUT=str(kernel),
                        PATH=f"{bin_dir}:{os.environ['PATH']}")
             env.pop("NV_RS_KBUILD_JOBS", None)
-            result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True,
+            result = subprocess.run(["sh", str(script)], check=False, env=env, capture_output=True, text=True,
                                     timeout=SUBPROCESS_TIMEOUT)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             out = external_target / "vm-module"

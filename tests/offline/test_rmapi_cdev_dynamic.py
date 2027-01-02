@@ -24,9 +24,9 @@ import tempfile
 import unittest
 
 if __package__:
-    from .c_function import extract_c_function
+    from .c_function import c_block_end, extract_c_function
 else:
-    from c_function import extract_c_function
+    from c_function import c_block_end, extract_c_function
 
 ROOT = Path(__file__).resolve().parents[2]
 KERNEL_OPEN = ROOT / "kernel-open"
@@ -35,10 +35,9 @@ _C_LINE_CONT_RE = re.compile(r"\\\r?\n")
 _C_COMMENT_OR_LITERAL_RE = re.compile(
     r"//[^\n]*|/\*[\s\S]*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'"
 )
-_BRACE_OR_LITERAL_RE = re.compile(
-    r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[{}]"
-)
-_C_TOKEN_RE = re.compile(r"[A-Za-z_]\w*|[{}()\[\];,*=]")
+# Every other character is a token too, so no operator can vanish between two tokens.
+_C_TOKEN_RE = re.compile(r"[A-Za-z_]\w*|\d\w*|\S")
+_C_IDENTIFIER_RE = re.compile(r"[A-Za-z_]\w*")
 _C_DIRECTIVE_RE = re.compile(r"^[ \t]*#[ \t]*([A-Za-z_]\w*)(.*)$")
 
 _C_TYPE_QUALIFIERS = frozenset(
@@ -93,14 +92,31 @@ def _strip_c_comments_and_literals(source: str) -> str:
 def _has_cdev_init_call(source: str) -> bool:
     if "cdev_init" not in _C_LINE_CONT_RE.sub("", source):
         return False
-    for tokens in _tokenize_c_with_directives(source, "cdev_init"):
-        for i, tok in enumerate(tokens):
-            if tok == "cdev_init":
-                j = i + 1
-                while j < len(tokens) and tokens[j] == ")":
-                    j += 1
-                if tokens[j:j + 1] == ["("]:
-                    return True
+    return any(_scan_cdev_init_call(tokens)
+               for tokens in _tokenize_c_with_directives(source, "cdev_init"))
+
+
+def _scan_cdev_init_call(tokens):
+    # A directive can separate the name from its argument list.
+    after_name = False
+    branches = []
+    for tok in tokens:
+        if tok == _TOK_MACRO_BOUNDARY:
+            after_name = False
+            branches.clear()
+        elif tok == _TOK_IF:
+            branches.append((after_name, False, False))
+        elif tok in (_TOK_ELIF_ELSE, _TOK_ELSE) and branches:
+            previous, pending, _ = branches.pop()
+            branches.append((previous, pending or after_name, tok == _TOK_ELSE))
+            after_name = previous
+        elif tok == _TOK_ENDIF and branches:
+            previous, pending, saw_else = branches.pop()
+            after_name |= pending or (previous and not saw_else)
+        elif tok == "(" and after_name:
+            return True
+        else:
+            after_name = tok == "cdev_init" or (after_name and tok == ")")
     return False
 
 
@@ -191,6 +207,7 @@ def _tokenize_c_with_directives(source, target):
     stack = []
     relevant = {target}
     versions = {}
+    expansions = {}
     guard_keys = {}
     definitions = []
     for index, line in enumerate(lines):
@@ -199,8 +216,17 @@ def _tokenize_c_with_directives(source, target):
             continue
         directive, rest = m.groups()
         if directive in ("if", "ifdef", "ifndef"):
-            # A write can change the outcome of a later spelling of this guard.
-            dependencies = tuple(versions.get(word, 0) for word in _C_TOKEN_RE.findall(rest))
+            # A write can change the outcome of a later spelling of this guard,
+            # for #if also a write to a macro that its words expand to.
+            words = set()
+            todo = _C_IDENTIFIER_RE.findall(rest)
+            while todo:
+                word = todo.pop()
+                if word not in words:
+                    words.add(word)
+                    if directive == "if":
+                        todo.extend(expansions.get(word, ()))
+            dependencies = tuple(sorted((word, versions[word]) for word in words if word in versions))
             key = (directive, rest.strip(), dependencies)
             guard_keys[index] = key
             if key in conditions:
@@ -212,9 +238,11 @@ def _tokenize_c_with_directives(source, target):
         elif directive == "endif" and stack:
             stack.pop()
         elif directive in ("define", "undef"):
-            words = _C_TOKEN_RE.findall(rest)
+            words = _C_IDENTIFIER_RE.findall(rest)
             if words:
                 versions[words[0]] = index + 1
+                # Any earlier body may still apply: the definitions can be conditional.
+                expansions.setdefault(words[0], set()).update(words[1:])
                 definitions.append((words[0], set(words[1:]), tuple(stack)))
 
     # Limit rescanning to macros that can introduce the target, including wrappers.
@@ -281,7 +309,7 @@ def _tokenize_path(lines, relevant, guard_keys, choices):
                 macros.pop(name, None)
                 if name in relevant:
                     if params is not None:
-                        params = tuple(_C_TOKEN_RE.findall(params)[1:-1:2])
+                        params = tuple(_C_IDENTIFIER_RE.findall(params))
                     macros[name] = {(params, tuple(body))}
         elif directive == "undef":
             macros.pop(rest.strip(), None)
@@ -408,21 +436,6 @@ def _scan_declarations(tokens):
     return hits
 
 
-def _extract_braced_block(source: str, open_brace: int) -> str:
-    if source[open_brace] != "{":
-        raise AssertionError(f"expected '{{' at offset {open_brace}")
-    depth = 0
-    for match in _BRACE_OR_LITERAL_RE.finditer(source, open_brace):
-        tok = match.group(0)
-        if tok == "{":
-            depth += 1
-        elif tok == "}":
-            depth -= 1
-            if depth == 0:
-                return source[open_brace + 1 : match.start()]
-    raise AssertionError("unterminated brace block")
-
-
 class RmapiCdevDynamicTests(unittest.TestCase):
     def test_no_non_pointer_struct_cdev_or_cdev_init_in_kernel_open(self):
         cdev_hits = []
@@ -447,6 +460,8 @@ class RmapiCdevDynamicTests(unittest.TestCase):
         forbidden_cases = [
             "#ifdef A\n#define CD struct cdev *\n#else\n#define CD int\n#endif\n"
             "#undef A\n#ifdef A\nstatic CD p;\n#else\nstatic CD p, object;\n#endif",
+            "#define A B\n#define B 1\n" + conditional_type
+            + "#undef B\n#if A\nstatic CD p;\n#else\nstatic CD p, object;\n#endif",
             "#define CD struct cdev *\n#define DECL(x) x\nDECL(({ CD p, object; 0; }));",
             "#define CDP struct cdev *\n#define WRAP CDP\nstatic WRAP p, object;",
             conditional_type + "#if A\nstatic CD p, object;\n#else\nstatic CD q;\n#endif",
@@ -500,6 +515,9 @@ class RmapiCdevDynamicTests(unittest.TestCase):
 
         allowed_cases = [
             conditional_type + "#if A\nstatic CD p;\n#else\nstatic CD q;\n#endif",
+            "#define A B\n#define B 1\n" + conditional_type
+            + "#if A\nstatic CD p;\n#else\nstatic CD p, object;\n#endif",
+            "static struct cdev *p __attribute__((unused));",
             "#define CDP struct cdev *\n#define WRAP CDP\nstatic WRAP p, *q;",
             "#define CD struct cdev *\n#define DECL(x) x\nDECL(({ CD p, *q; 0; }));",
             "#if A\n#define CD struct cdev *\n#else\n#define CD int\n#endif\nstatic CD p, *object;",
@@ -547,6 +565,24 @@ class RmapiCdevDynamicTests(unittest.TestCase):
         self.assertFalse(_has_cdev_init_call('const char *s = "cdev_init(x)";'))
         self.assertFalse(_has_cdev_init_call("/* cdev_init(&c, &fops); */"))
         self.assertFalse(_has_cdev_init_call("// cdev_init(&c, &fops);"))
+
+    def test_cdev_init_detector_keeps_operators_and_follows_directives(self):
+        for call in (
+            "cdev_init\n#if ENABLED\n(p, ops);\n#endif",
+            "cdev_init\n#if ENABLED\n;\n#else\n(p, ops);\n#endif",
+            "#if ENABLED\ncdev_init\n#else\nother\n#endif\n(p, ops);",
+            "cdev_init\n#if ENABLED\n#endif\n(p, ops);",
+        ):
+            with self.subTest(call=call):
+                self.assertTrue(_has_cdev_init_call(call))
+        for no_call in (
+            "if (cdev_init && (enabled)) {}",
+            "if (cdev_init != (other)) {}",
+            "#if ENABLED\ncdev_init\n#else\n(p, ops);\n#endif",
+            "cdev_init\n#if ENABLED\n;\n#else\n;\n#endif\n(p);",
+        ):
+            with self.subTest(no_call=no_call):
+                self.assertFalse(_has_cdev_init_call(no_call))
 
     def test_fixed_major_second_allocation_failure(self):
         compiler = shutil.which("cc")
@@ -666,14 +702,15 @@ static void cdev_del(struct cdev *dev)
             fail_match,
             "nv_rs_chrdev_add() must handle cdev_add() failure after cdev_alloc()",
         )
-        fail_block = _extract_braced_block(body, fail_match.end() - 1)
+        open_brace = fail_match.end() - 1
+        fail_block = body[open_brace:c_block_end(body, open_brace)]
         self.assertRegex(
             fail_block,
             rf"\bkobject_put\s*\(\s*&\s*{re.escape(cdev_var)}\s*->\s*kobj\s*\)\s*;",
             "nv_rs_chrdev_add() must release cdev via kobject_put(&cdev->kobj) on cdev_add() failure",
         )
 
-        self.assertIn("static struct cdev *nv_rs_uvm_cdev;", uvm)
+        self.assertRegex(uvm, r"(?m)^static struct cdev \*nv_rs_uvm_cdev\b")
         uvm_create_body = extract_c_function(uvm, "nv_rs_uvm_chardev_create")
         self.assertIn("nv_rs_chrdev_add(&nv_rs_uvm_cdev,", uvm_create_body)
 
