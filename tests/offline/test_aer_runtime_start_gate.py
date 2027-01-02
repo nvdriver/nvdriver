@@ -90,6 +90,8 @@ struct nv_rs_gpu_owner {
     wait_restore_calls++; \
     if (clear_restoring_on_wait && aer_hook_owner) \
         aer_hook_owner->runtime_bar1_restoring = 0; \
+    if (gp100_stop_on_wait) \
+        gp100_stopped = -EIO; \
     assert(cond); \
 } while (0)
 #define wake_up_all(wq) do { (void)(wq); wake_restore_calls++; } while (0)
@@ -255,6 +257,7 @@ static void nv_rs_pci_power_put(struct nv_rs_pci *pci)
 }
 
 static int gp100_stopped;
+static bool gp100_stop_on_wait;
 static int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci) { (void)pci; return gp100_stopped; }
 static int signed_gr_clear_calls;
 static int signed_gr_cancel_calls;
@@ -502,6 +505,21 @@ int main(void)
     assert(wait_restore_calls == 1);
     assert(owner.runtime_bar1_restoring == 0);
     assert(!owner.runtime_lock.locked);
+
+    /* 5c. A GP100 that is stopped during that wait refuses the waiting open
+     *     and releases its references; the running session stays. */
+    reset_counters();
+    aer_hook_owner = &owner;
+    gp100_stop_on_wait = true;
+    owner.runtime_bar1_restoring = 1;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EIO);
+    assert(wait_restore_calls == 2);
+    assert(pci_get_calls == 1 && pci_put_calls == 1);
+    assert(power_get_calls == 1 && power_put_calls == 1);
+    assert(kthread_create_calls == 0);
+    assert(owner.runtime_started && !owner.runtime_lock.locked);
+    gp100_stop_on_wait = false;
+    gp100_stopped = 0;
     clear_restoring_on_wait = false;
 
     /* 7. If AER begins while startup waits for runtime_ready, startup still

@@ -2506,6 +2506,15 @@ retry_runtime_start:
         nv_rs_pci_put(pci);
         return -EAGAIN;
     }
+    /* The card may have been stopped while this open waited for the power reference,
+     * runtime_lock or another open's BAR1 restore. */
+    err = nv_rs_gp100_check_stopped(pci);
+    if (err) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return err;
+    }
     if (READ_ONCE(owner->runtime_started)) {
         u32 gpu_id = nv_rs_pci_gpu_id(pci);
         struct task_struct *stale_task = READ_ONCE(owner->runtime_task);
