@@ -61,19 +61,18 @@ def main(argv=None):
         len(recorded_hashes) == 1
         and recorded_hashes[0] == hashlib.sha256(dispatch_bytes).hexdigest()
     )
-    callbacks = [
-        (obj, stage, callback)
-        for obj in labels["engines"]
-        for stage, callback in obj["callbacks"].items()
-    ]
-    checks["all_labeled_callbacks_match_samples"] = bool(callbacks) and all(
+    engines = labels["engines"]
+    checks["all_labeled_callbacks_match_samples"] = bool(engines) and all(
+        obj["callbacks"] for obj in engines
+    ) and all(
         (e := right["events"][c["sample"]])["callback"]["name"] == c["symbol"]
         and e["callback_address"] == c["callback_address"]
         and e["engine_ordinal"] == obj["engine_ordinal0"]
         and e["engine_owner"] == obj["engine_owner"]
         and e["gpu_owner"] == obj["gpu_owner"]
         and e["stage"] == stage
-        for obj, stage, c in callbacks
+        for obj in engines
+        for stage, c in obj["callbacks"].items()
     )
     bundle = json.loads((root / "final-rea-evidence-bundle.json").read_text())
     ids = [

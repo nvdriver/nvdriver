@@ -82,6 +82,13 @@ class RelocatedLiveLabelsTests(unittest.TestCase):
         self.assertFalse(report["checks"]["all_labeled_callbacks_match_samples"])
         self.assertFalse(report["passed"])
 
+    def test_one_empty_engine_does_not_verify_labels(self):
+        self.engines.append({**self.engines[0], "engine_ordinal0": 1, "callbacks": {}})
+        status, report = self.validate({RECORDED_NAME: self.recorded_hash})
+        self.assertEqual(status, 1)
+        self.assertFalse(report["checks"]["all_labeled_callbacks_match_samples"])
+        self.assertFalse(report["passed"])
+
     def test_empty_groups_do_not_verify_capture(self):
         path = self.root / "timestamped-dispatch.json"
         capture = json.loads(path.read_text())
