@@ -2331,7 +2331,7 @@ fn apply_pcie_gen_with_upstream<R: nv_rs_core::gpu::registers::RegisterIo>(
         PcieOverrideKind::LegacyBif {
             bif_chip,
             req_gen: Some(req_gen),
-        } => nv_rs_core::gpu::pcie_bif::apply_legacy_bif_pcie_gen_override_with_upstream_and_pending(
+        } => nv_rs_core::gpu::pcie_bif::apply_legacy_bif_pcie_gen_override_with_upstream_and_pending_pex(
             bif_chip,
             req_gen,
             upstream_raw,
@@ -2339,19 +2339,21 @@ fn apply_pcie_gen_with_upstream<R: nv_rs_core::gpu::registers::RegisterIo>(
             get_target,
             set_target,
             Some(pending_restore),
+            bif_chip.is_pascal(),
             io,
             delay_us,
         ),
         PcieOverrideKind::LegacyBif {
             bif_chip,
             req_gen: None,
-        } => nv_rs_core::gpu::pcie_bif::apply_legacy_bif_link_speed_with_upstream_and_pending(
+        } => nv_rs_core::gpu::pcie_bif::apply_legacy_bif_link_speed_with_upstream_and_pending_pex(
             bif_chip,
             upstream_raw,
             upstream_port,
             get_target,
             set_target,
             Some(pending_restore),
+            bif_chip.is_pascal(),
             io,
             delay_us,
         ),
@@ -2554,7 +2556,16 @@ pub(crate) fn record_legacy_pcie_gen_outcome(
         Ok(Some((before, target, after))) => {
             let note = ((before as u32) << 16) | ((target as u32) << 8) | (after as u32);
             // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies only immediate note words.
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, note) };
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, note);
+                if after < target {
+                    nv_rs_bringup_note(
+                        pci,
+                        NOTE_LEGACY_PCIE_SHORTFALL,
+                        pcie_shortfall_note_value(target, after),
+                    );
+                }
+            }
             Ok(())
         }
         Ok(None) => Ok(()),
@@ -2798,6 +2809,18 @@ const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
 const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
 /// `0x100ce0` on a legacy board that is refused because no memory size was measured.
 const NOTE_LEGACY_NO_VRAM: u32 = 0x4c47_0020;
+/// PCIe override completed below the requested clamped generation
+/// (value: observed generation in bits 7:0, requested target in bits 15:8).
+const NOTE_LEGACY_PCIE_SHORTFALL: u32 = 0x4c47_0026;
+
+/// Packs requested and observed generation for `NOTE_LEGACY_PCIE_SHORTFALL`.
+fn pcie_shortfall_note_value(
+    target: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    observed: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+) -> u32 {
+    ((target as u32) << 8) | observed as u32
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GM107_ELCG_VALID: u32 = 0x4c47_00b4;
 #[cfg(not(nv_rs_edu_guest))]
@@ -7997,6 +8020,24 @@ mod pm_verify_tests {
             [(true, true, -5), (true, false, -19), (false, true, -5)]
         {
             let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1370_0000);
+            // SAFETY: the fixture exclusively owns this test register map. The
+            // synthetic PCIe fixture has no real link, so seed a settled Gen3
+            // link before the override runs; this test exercises interrupt
+            // cleanup, not PCIe training.
+            unsafe {
+                fixture_mmio_set(
+                    u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS),
+                    (16 << 20) | (3 << 16),
+                );
+                fixture_mmio_set(
+                    u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS_2),
+                    3,
+                );
+                fixture_mmio_set(
+                    u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_SPEED_CONTROL),
+                    0x0064_0003,
+                );
+            }
             if fail_ctx_size {
                 // SAFETY: the fixture exclusively owns this test register map.
                 unsafe {
@@ -8724,7 +8765,7 @@ mod pm_verify_tests {
             assert_eq!(module_pins() + 1, pins_before_retry, "production PMU retry must release exactly the retired record pin");
             assert_eq!(guard.retained_gv100_p0(), None, "production PMU retry must not import stale P0 state");
             assert_eq!(guard.retained_gv100_pmu_volt(), None, "production PMU retry must not import stale voltage state");
-            assert_eq!(guard.retained_gv100_idle_pcie_gen(), None, "production PMU retry must not import stale PCIe state");
+            assert_eq!(guard.retained_idle_pcie_gen(), None, "production PMU retry must not import stale PCIe state");
         }
         assert_eq!(module_pins(), 0);
 
@@ -8755,7 +8796,7 @@ mod pm_verify_tests {
             assert_eq!(module_pins(), pins_before_late_reserve, "fresh reservation must balance the retired slot pin");
             assert_eq!(guard.retained_gv100_p0(), None, "production reservation must not import stale P0 state");
             assert_eq!(guard.retained_gv100_pmu_volt(), None, "production reservation must not import stale voltage state");
-            assert_eq!(guard.retained_gv100_idle_pcie_gen(), None, "production reservation must not import stale PCIe state");
+            assert_eq!(guard.retained_idle_pcie_gen(), None, "production reservation must not import stale PCIe state");
             guard.release_clean_gv100_recovery_slot();
             assert_eq!(module_pins() + 1, pins_before_late_reserve);
         }
@@ -9891,6 +9932,19 @@ mod pm_verify_tests {
         assert_eq!(
             super::reserve_gddr5x_baseline_slot(bdf_key, 50, ident_a),
             super::Gddr5xReserve::TableFull
+        );
+    }
+}
+#[cfg(test)]
+mod pcie_gen_override_tests {
+    use super::pcie_shortfall_note_value;
+    use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+
+    #[test]
+    fn shortfall_note_packs_requested_and_observed_generation() {
+        assert_eq!(
+            pcie_shortfall_note_value(PcieSpeed::Gen3, PcieSpeed::Gen2),
+            0x0302
         );
     }
 }

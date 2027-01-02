@@ -493,7 +493,7 @@ pub struct KernelGpu {
     // could not confirm full restoration, so a subsequent session or device removal can retry.
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
     retained_gv100_pmu_volt: Cell<Option<PendingPmuVoltRestore>>,
-    retained_gv100_idle_pcie_gen: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>>,
+    retained_idle_pcie_gen: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -1935,8 +1935,8 @@ impl LockedGpuRegisters {
                 if volt.is_some() && (*gpu).retained_gv100_pmu_volt.get().is_none() {
                     (*gpu).retained_gv100_pmu_volt.set(volt);
                 }
-                if pcie.is_some() && (*gpu).retained_gv100_idle_pcie_gen.get().is_none() {
-                    (*gpu).retained_gv100_idle_pcie_gen.set(pcie);
+                if pcie.is_some() && (*gpu).retained_idle_pcie_gen.get().is_none() {
+                    (*gpu).retained_idle_pcie_gen.set(pcie);
                 }
             }
         }
@@ -1979,8 +1979,8 @@ impl LockedGpuRegisters {
                 if volt.is_some() && (*gpu).retained_gv100_pmu_volt.get().is_none() {
                     (*gpu).retained_gv100_pmu_volt.set(volt);
                 }
-                if pcie.is_some() && (*gpu).retained_gv100_idle_pcie_gen.get().is_none() {
-                    (*gpu).retained_gv100_idle_pcie_gen.set(pcie);
+                if pcie.is_some() && (*gpu).retained_idle_pcie_gen.get().is_none() {
+                    (*gpu).retained_idle_pcie_gen.set(pcie);
                 }
             }
             ok
@@ -1996,7 +1996,7 @@ impl LockedGpuRegisters {
             if !(*gpu).gv100_slot_owned.get()
                 || (*gpu).retained_gv100_p0.get().is_some()
                 || (*gpu).retained_gv100_pmu_volt.get().is_some()
-                || (*gpu).retained_gv100_idle_pcie_gen.get().is_some()
+                || (*gpu).retained_idle_pcie_gen.get().is_some()
             {
                 return;
             }
@@ -2029,7 +2029,7 @@ impl LockedGpuRegisters {
             }
             (*gpu).retained_gv100_p0.set(None);
             (*gpu).retained_gv100_pmu_volt.set(None);
-            (*gpu).retained_gv100_idle_pcie_gen.set(None);
+            (*gpu).retained_idle_pcie_gen.set(None);
             self.release_clean_gv100_recovery_slot();
         }
     }
@@ -2095,29 +2095,37 @@ impl LockedGpuRegisters {
             sync_durable_gv100_recovery(gpu);
         }
     }
-    pub(crate) fn retained_gv100_idle_pcie_gen(
+    pub(crate) fn retained_idle_pcie_gen(
         &self,
     ) -> Option<nv_rs_core::gpu::pcie_bif::PcieSpeed> {
+        // SAFETY: the locked register guard holds a live GPU lease and serializes
+        // access to the cell; `raw` remains valid for the guard's lifetime.
         unsafe {
             (*self.registers.gpu.raw.as_ptr())
-                .retained_gv100_idle_pcie_gen
+                .retained_idle_pcie_gen
                 .get()
         }
     }
-    pub(crate) fn retain_gv100_idle_pcie_gen(
+    pub(crate) fn retain_idle_pcie_gen(
         &mut self,
         speed: nv_rs_core::gpu::pcie_bif::PcieSpeed,
     ) {
+        // SAFETY: the locked register guard holds a live GPU lease and serializes
+        // this update; the cell and the durable recovery owner stay valid for the
+        // guard's lifetime.
         unsafe {
             let gpu = self.registers.gpu.raw.as_ptr();
-            (*gpu).retained_gv100_idle_pcie_gen.set(Some(speed));
+            (*gpu).retained_idle_pcie_gen.set(Some(speed));
             sync_durable_gv100_recovery(gpu);
         }
     }
-    pub(crate) fn clear_retained_gv100_idle_pcie_gen(&mut self) {
+    pub(crate) fn clear_retained_idle_pcie_gen(&mut self) {
+        // SAFETY: the locked register guard holds a live GPU lease and serializes
+        // this update; the cell and the durable recovery owner stay valid for the
+        // guard's lifetime.
         unsafe {
             let gpu = self.registers.gpu.raw.as_ptr();
-            (*gpu).retained_gv100_idle_pcie_gen.set(None);
+            (*gpu).retained_idle_pcie_gen.set(None);
             sync_durable_gv100_recovery(gpu);
         }
     }
@@ -2339,7 +2347,7 @@ impl KernelGpu {
                 retained_gv100_hbm: Cell::new(None),
                 retained_gv100_p0: Cell::new(None),
                 retained_gv100_pmu_volt: Cell::new(None),
-                retained_gv100_idle_pcie_gen: Cell::new(None),
+                retained_idle_pcie_gen: Cell::new(None),
             })
         }
     }
@@ -2409,7 +2417,7 @@ impl KernelGpu {
         if self.gv100_slot_owned.replace(false) {
             let pending_p0 = self.retained_gv100_p0.take();
             let pending_volt = self.retained_gv100_pmu_volt.take();
-            let pending_pcie = self.retained_gv100_idle_pcie_gen.take();
+            let pending_pcie = self.retained_idle_pcie_gen.take();
             handoff_gv100_recovery_at_removal(
                 self.gv100_owner_gen,
                 pending_p0,
@@ -2605,8 +2613,8 @@ impl KernelGpu {
                 self.retained_gv100_pmu_volt,
             );
             ptr::write(
-                ptr::addr_of_mut!((*storage).retained_gv100_idle_pcie_gen),
-                self.retained_gv100_idle_pcie_gen,
+                ptr::addr_of_mut!((*storage).retained_idle_pcie_gen),
+                self.retained_idle_pcie_gen,
             );
         }
     }
@@ -2714,7 +2722,7 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
                         (*storage).retained_gv100_pmu_volt.set(retained_volt);
                     }
                     if retained_pcie.is_some() {
-                        (*storage).retained_gv100_idle_pcie_gen.set(retained_pcie);
+                        (*storage).retained_idle_pcie_gen.set(retained_pcie);
                     }
                 }
             }
@@ -3090,6 +3098,34 @@ static NEXT_GV100_OWNER_GEN: AtomicU64 = AtomicU64::new(1);
 static CLOCK_RETENTION_LOCK: AtomicBool = AtomicBool::new(false);
 static RETAINED_GV100_RECOVERY: RetainedGv100Table =
     RetainedGv100Table(UnsafeCell::new([EMPTY_RETAINED_GV100; 32]));
+
+/// `nv_rs_gpu_retry_gv100_p0_restore` status when only a per-GPU (non-GV100)
+/// idle PCIe link restore remained unconfirmed. There is no durable record for
+/// that target, so removal must not report a retained GV100 recovery slot.
+const PCIE_RESTORE_INCOMPLETE: i32 = -121;
+
+/// Return code for `nv_rs_gpu_retry_gv100_p0_restore` from the remaining
+/// recovery state. A durable GV100 handoff (`rem_pcie`) keeps the historic
+/// `-5` code; `-121` is only for a per-GPU target that was not retained.
+/// The only caller (`kernel-open/nvidia/gpu_owner.c`) checks only for a
+/// nonzero code and logs it, so the `-5`/`-11`/`-121` precedence does not
+/// select different recovery actions there.
+fn removal_recovery_status(
+    rem_p0: bool,
+    rem_volt: bool,
+    rem_pcie: bool,
+    pcie_pending: bool,
+) -> i32 {
+    if rem_p0 || rem_pcie {
+        -5
+    } else if rem_volt {
+        -11
+    } else if pcie_pending {
+        PCIE_RESTORE_INCOMPLETE
+    } else {
+        0
+    }
+}
 
 fn real_gv100_module_get() -> bool {
     // Refuse GV100 tuning/recovery pins until nvidia_rs_init has committed past its
@@ -3615,7 +3651,7 @@ unsafe fn sync_durable_gv100_recovery(gpu: *mut KernelGpu) -> bool {
         }
         let p0 = (*gpu).retained_gv100_p0.get();
         let volt = (*gpu).retained_gv100_pmu_volt.get();
-        let pcie = (*gpu).retained_gv100_idle_pcie_gen.get();
+        let pcie = (*gpu).retained_idle_pcie_gen.get();
         update_gv100_recovery_payload_for_owner((*gpu).gv100_owner_gen, p0, volt, pcie)
     }
 }
@@ -4068,10 +4104,13 @@ fn retire_waiting_gp104_recovery_after_verified_reset_with_hooks(
 /// stale state after a re-probe) or frees the reservation when completely clean.
 ///
 /// Returns:
-/// - `0` when no GV100 P0 or PMU VOLT recovery remains pending;
-/// - `-5` (`-EIO`) when GV100 P0 restoration remained `Incomplete` (baseline handed off);
+/// - `0` when no GV100 P0, PMU VOLT, or idle PCIe recovery remains pending;
+/// - `-5` (`-EIO`) when GV100 P0 restoration remained `Incomplete` or a GV100 PCIe
+///   target was handed off to the durable recovery table;
 /// - `-11` (`-EAGAIN`) when P0 clocks are restored but a raised PMU VOLT override still
-///   awaits a live PMU session to step voltage back down (rollback record handed off).
+///   awaits a live PMU session to step voltage back down (rollback record handed off);
+/// - `-121` (`-EREMOTEIO`) when only a per-GPU idle PCIe link restore remained
+///   unconfirmed on a non-GV100 chip; the target is not retained after removal.
 /// # Safety
 /// `storage` is a live `KernelGpu` whose owner holds the serialized operation lock
 /// before `nv_rs_pci_mark_removed` tears down register access.
@@ -4095,27 +4134,50 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
                 (*storage).retained_gv100_p0.set(None);
             }
         }
-        if let Some(orig_speed) = (*storage).retained_gv100_idle_pcie_gen.get() {
+        let mut pcie_pending = false;
+        if let Some(orig_speed) = (*storage).retained_idle_pcie_gen.get() {
             let mut io = DirectPciRegIo((*storage).pci.as_ptr());
             let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
             );
-            if matches!(
-                bif.transition_link_speed_with_retrain_tracked(
+            let (mut restored, clean_shortfall) = match bif
+                .transition_link_speed_with_retrain_tracked(
                     &mut io,
                     orig_speed,
                     orig_speed,
+                    (*storage).architecture == 0x13,
                     |us| nv_rs_os_busy_us(us),
-                ),
-                Ok((_, after)) if after >= orig_speed
-            ) {
-                (*storage).retained_gv100_idle_pcie_gen.set(None);
+                ) {
+                Ok((_, after)) => (after >= orig_speed, after < orig_speed),
+                Err(_) => (false, false),
+            };
+            // Retry the same link-change command through the bounded PEX sequence
+            // only after a clean config-mirror shortfall. A failed rollback or any
+            // other transition error must not start another link change.
+            if clean_shortfall && (*storage).architecture == 0x13 {
+                restored = matches!(
+                    bif.force_link_speed_with_pex(&mut io, orig_speed, |us| nv_rs_os_busy_us(us)),
+                    Ok(after) if after >= orig_speed
+                );
+            }
+            if restored {
+                (*storage).retained_idle_pcie_gen.set(None);
+            } else {
+                pcie_pending = true;
             }
         }
         let rem_p0 = (*storage).retained_gv100_p0.take();
         let rem_volt = (*storage).retained_gv100_pmu_volt.take();
-        let rem_pcie = (*storage).retained_gv100_idle_pcie_gen.take();
-        if (*storage).gv100_slot_owned.replace(false) {
+        let slot_owned = (*storage).gv100_slot_owned.replace(false);
+        // Only a GV100 recovery slot can hand its pending target off to the
+        // durable table; a per-GPU target stays on the storage until removal
+        // releases it and is reported separately below.
+        let rem_pcie = if slot_owned {
+            (*storage).retained_idle_pcie_gen.take()
+        } else {
+            None
+        };
+        if slot_owned {
             handoff_gv100_recovery_at_removal(
                 (*storage).gv100_owner_gen,
                 rem_p0,
@@ -4123,13 +4185,12 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
                 rem_pcie,
             );
         }
-        if rem_p0.is_some() || rem_pcie.is_some() {
-            -5
-        } else if rem_volt.is_some() {
-            -11
-        } else {
-            0
-        }
+        removal_recovery_status(
+            rem_p0.is_some(),
+            rem_volt.is_some(),
+            rem_pcie.is_some(),
+            pcie_pending,
+        )
     }
 }
 
@@ -4606,6 +4667,9 @@ const EMPTY_PENDING_LEGACY_PCIE: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRes
         generic_retrain_to: None,
         prereq_mask: 0,
         prereq_vals: [0; 9],
+        pex_fallback: false,
+        pex_hold_written: false,
+        hold_only: false,
     };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5139,6 +5203,9 @@ pub(crate) fn copy_pending_legacy_pcie(
     dst.prereq_cfg0_rate = src.prereq_cfg0_rate;
     dst.generic_retrain_to = src.generic_retrain_to;
     dst.prereq_mask = src.prereq_mask;
+    dst.pex_fallback = src.pex_fallback;
+    dst.pex_hold_written = src.pex_hold_written;
+    dst.hold_only = src.hold_only;
     let mut i = 0;
     while i < dst.prereq_vals.len() {
         dst.prereq_vals[i] = src.prereq_vals[i];
@@ -6401,6 +6468,85 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_legacy_pcie_restore(storage: *mut Kerne
 #[cfg(test)]
 mod pm_tests {
     use super::*;
+
+    #[test]
+    fn removal_status_preserves_gv100_handoff_and_reserves_121_for_per_gpu_pcie() {
+        assert_eq!(removal_recovery_status(true, false, false, false), -5);
+        assert_eq!(removal_recovery_status(false, false, true, true), -5);
+        assert_eq!(removal_recovery_status(false, true, true, true), -5);
+        assert_eq!(removal_recovery_status(false, true, false, false), -11);
+        assert_eq!(removal_recovery_status(false, false, false, true), -121);
+        assert_eq!(removal_recovery_status(false, false, false, false), 0);
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn gp102_removal_keeps_the_idle_pcie_target_until_restore_is_confirmed() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+            fn fixture_mmio_enable();
+            fn fixture_mmio_disable();
+            fn fixture_mmio_set(offset: u64, value: u32);
+        }
+        // SAFETY: the fixture owns a fresh PCI object and this test owns the
+        // pinned GPU storage, enabling and disabling its isolated MMIO map
+        // around the fixture GPU preparation/close lifecycle.
+        unsafe {
+            let pci = fixture_pci_create();
+            assert!(!pci.is_null());
+            fixture_mmio_enable();
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS),
+                (16 << 20) | (1 << 16),
+            );
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_SPEED_CONTROL),
+                0x0064_0003,
+            );
+            let info = ProbeInfo {
+                vendor: 0x10de,
+                device: 0x1b06,
+                subvendor: 0x10de,
+                subdevice: 0,
+                boot0: 0x1340_00a1,
+                boot1: 0,
+                boot42: 0x1340_0000,
+            };
+            let storage = Box::into_raw(Box::new(core::mem::MaybeUninit::<KernelGpu>::uninit()));
+            assert_eq!(nv_rs_gpu_prepare(pci, &info, storage.cast()), 0);
+            let raw = storage.cast::<KernelGpu>();
+            (*raw)
+                .retained_idle_pcie_gen
+                .set(Some(nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3));
+
+            assert_eq!(nv_rs_gpu_retry_gv100_p0_restore(raw), PCIE_RESTORE_INCOMPLETE);
+            assert_eq!(
+                (*raw).retained_idle_pcie_gen.get(),
+                Some(nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3),
+                "an unconfirmed restore keeps the per-GPU target for a retry"
+            );
+            assert_eq!(nv_rs_gpu_retry_gv100_p0_restore(raw), PCIE_RESTORE_INCOMPLETE);
+
+            // Once the link reads back at the saved target and the PEX command
+            // has completed, the retry clears it.
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS),
+                (16 << 20) | (3 << 16),
+            );
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_PEX_LINK_CONTROL),
+                0,
+            );
+            assert_eq!(nv_rs_gpu_retry_gv100_p0_restore(raw), 0);
+            assert_eq!((*raw).retained_idle_pcie_gen.get(), None);
+
+            assert_eq!(nv_rs_gpu_close(raw), 0);
+            drop(Box::from_raw(storage));
+            fixture_mmio_disable();
+            assert_eq!(fixture_pci_close(pci), 0);
+        }
+    }
 
     #[test]
     fn s3_standby_resume_and_nested_count() {
