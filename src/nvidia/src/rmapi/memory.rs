@@ -4308,31 +4308,21 @@ pub struct Object {
     pub duped: bool,
 }
 
-impl Object {
-    /// User pages are read-only to the GPU if either CPU or device writes are
-    /// prohibited (os_desc_mem.c).
-    pub fn user_pages_read_only(&self, writable: bool) -> bool {
-        !writable || self.device_read_only
-    }
-}
-
 /// Whether a GPU map of `backing` with `flags` gets read-only PTEs. `flags` are NVOS46 flags
 /// (`NV_ESC_RM_MAP_MEMORY_DMA`, and the `0x00fe` MAP op `dmaFlags`, ctrl00fe.h:47); ACCESS is
 /// bits 1:0 (0 READ_WRITE, 1 READ_ONLY, 2 WRITE_ONLY). Pinned user pages without write access
 /// (NVOS02 USER_READ_ONLY) are DEVICE_READ_ONLY (stock `os_desc_mem.c:75-86`): any ACCESS but
 /// READ_ONLY is INVALID_ARGUMENT (`mapping.c:177`).
-pub fn dma_map_read_only(backing: &Backing, flags: u32) -> Result<bool, NvStatus> {
+pub fn dma_map_read_only(
+    backing: &Backing,
+    device_read_only: bool,
+    flags: u32,
+) -> Result<bool, NvStatus> {
     let read_only = flags & 3 == 1;
-    if !read_only
-        && matches!(
-            backing,
-            Backing::UserPages {
-                writable: false,
-                ..
-            }
-        )
-    {
-        return Err(status::INVALID_ARGUMENT);
+    if let Backing::UserPages { writable, .. } = backing {
+        if !read_only && (device_read_only || !writable) {
+            return Err(status::INVALID_ARGUMENT);
+        }
     }
     Ok(read_only)
 }

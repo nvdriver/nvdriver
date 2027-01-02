@@ -2682,7 +2682,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INVALID_ARGUMENT;
             }
         }
-        if let Err(st) = memory::dma_map_read_only(&mem.backing, flags) {
+        if let Err(st) = memory::dma_map_read_only(&mem.backing, mem.device_read_only, flags) {
             return st;
         }
         let req_map = if let Some(range) = virt_range {
@@ -3526,7 +3526,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 pages,
                 gpu_cacheable,
                 pte_kind,
-                writable,
                 ..
             } => {
                 if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
@@ -3546,7 +3545,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         plan.mem_off_aligned / 0x1000,
                         plan.map_len.div_ceil(0x1000),
                         pte_kind,
-                        read_only || plan.mem.user_pages_read_only(writable),
+                        read_only,
                         volatile,
                         plan.dma_sparse,
                     )

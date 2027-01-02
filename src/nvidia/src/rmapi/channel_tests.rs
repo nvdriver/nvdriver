@@ -4844,7 +4844,7 @@ fn read_only_user_pages_never_get_a_writable_dma_map() {
     let log = world.engine.take();
     assert_eq!(log.len(), 1);
     assert!(log[0].ends_with(" ro=0"));
-    // Device read-only memory maps read-only although the CPU may write it and the map asks READ_WRITE.
+    // Device protection also applies to writable CPU pages.
     world
         .node
         .classes
@@ -4852,7 +4852,10 @@ fn read_only_user_pages_never_get_a_writable_dma_map() {
         .find_mut(world.client, RW_PAGES)
         .unwrap()
         .device_read_only = true;
-    assert_eq!(map(&mut world, RW_PAGES, 0), 0);
+    assert_eq!(map(&mut world, RW_PAGES, 0), status::INVALID_ARGUMENT.0);
+    assert_eq!(map(&mut world, RW_PAGES, 2), status::INVALID_ARGUMENT.0);
+    assert!(world.engine.take().is_empty());
+    assert_eq!(map(&mut world, RW_PAGES, 1), 0);
     let log = world.engine.take();
     assert_eq!(log.len(), 1);
     assert!(log[0].ends_with(" ro=1"));
@@ -4878,13 +4881,13 @@ fn dma_map_read_only_decision() {
     };
     for flags in [0u32, 2, 3, 0x8_0000] {
         assert_eq!(
-            memory::dma_map_read_only(&ro, flags),
+            memory::dma_map_read_only(&ro, false, flags),
             Err(status::INVALID_ARGUMENT)
         );
-        assert_eq!(memory::dma_map_read_only(&rw, flags), Ok(false));
+        assert_eq!(memory::dma_map_read_only(&rw, false, flags), Ok(false));
     }
-    assert_eq!(memory::dma_map_read_only(&ro, 0x8_0001), Ok(true));
-    assert_eq!(memory::dma_map_read_only(&rw, 1), Ok(true));
+    assert_eq!(memory::dma_map_read_only(&ro, false, 0x8_0001), Ok(true));
+    assert_eq!(memory::dma_map_read_only(&rw, false, 1), Ok(true));
 }
 
 /// The body of `fn name(` in `src` (text up to the first line that is a lone `}`).
@@ -4940,7 +4943,7 @@ fn modeset_video_uses_pre_turing_allocation_settings() {
 fn ga10x_dma_map_call_sites_use_the_read_only_decision() {
     let route = include_str!("../../kernel/gsp_route.rs");
     let prepare = fn_body(route, "prepare_ga10x_dma_map");
-    assert!(prepare.contains("memory::dma_map_read_only(&mem.backing, flags)"));
+    assert!(prepare.contains("memory::dma_map_read_only(&mem.backing, mem.device_read_only, flags)"));
     let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     // The decision travels in `Ga10xDmaMap` from the checks to the PTE writes.
     assert!(flat(prepare).contains("space, access_ro, }))"));
