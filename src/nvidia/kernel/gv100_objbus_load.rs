@@ -56,8 +56,9 @@
 //! Declared differences from the traced run:
 //! - The provider reads each register's original value once before writing
 //!   it, so teardown can restore it (the save mechanism of `gm107_cg`
-//!   (#2999)); the stock sequence itself reads nothing. The write sequence
-//!   stays the exact oracle.
+//!   (#2999)); the stock sequence reads none of the registers it writes
+//!   (its six reads, `0x1100` and the rest, are of other registers and come
+//!   after the eleven writes). The write sequence stays the exact oracle.
 //! - The feature words the table loads consult are zero (the state of a new
 //!   GPU object before any registry read). With zero words the default
 //!   feature state is 0, so both tables load as enabled, which reproduces

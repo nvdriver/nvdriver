@@ -101,7 +101,7 @@ fn objbus_load_matches_the_traced_first_open() {
          w:1910:0 w:1914:0 w:1918:0 w:191c:0"
     );
     // The only reads are the baselines, one per written register, in write
-    // order — the stock sequence itself reads nothing.
+    // order; the stock sequence reads none of the registers it writes.
     assert_eq!(fixture.reads, TRACED_REGS);
     // Every baseline is recorded before its write, so the teardown can
     // restore it: 11 entries, in write order, holding the pre-write values.
