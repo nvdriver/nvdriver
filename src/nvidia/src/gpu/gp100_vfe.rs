@@ -148,7 +148,7 @@ impl Rows for Vfe<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     extern crate std;
 
     use super::super::gp100_perf_tables::Thermal;
@@ -365,7 +365,7 @@ mod tests {
         image.perf_pointer(0x70, at);
     }
 
-    fn fixture_image() -> Image {
+    pub(crate) fn fixture_image() -> Image {
         let mut image = Image::new();
         super::super::gp100_perf_tables::tests::install(&mut image, 0x10);
         install_voltage(&mut image);
@@ -382,13 +382,16 @@ mod tests {
         vfe_pointer(image) + 7 + index * VARIABLE_BYTES
     }
 
-    fn equation_at(image: &Image, index: usize) -> usize {
+    pub(crate) fn equation_at(image: &Image, index: usize) -> usize {
         let base = vfe_pointer(image);
         let count = usize::from(image.rom[base + 3]);
         base + 7 + count * VARIABLE_BYTES + index * EQUATION_BYTES
     }
 
-    fn with_tables<R>(image: &Image, f: impl FnOnce(&Vfe<'_>, &VoltageTables) -> R) -> R {
+    pub(crate) fn with_tables<R>(
+        image: &Image,
+        f: impl FnOnce(&Vfe<'_>, &VoltageTables) -> R,
+    ) -> R {
         let rom = Gp100Rom::new(&image.rom).unwrap();
         let thermal = Thermal::from_rom(&rom).unwrap();
         let vfe = Vfe::from_rom(&rom, &thermal).unwrap();
