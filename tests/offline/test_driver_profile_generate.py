@@ -29,6 +29,36 @@ def aliases(files):
         return profile.alias_equal_tables(files)
 
 
+class ReportTests(unittest.TestCase):
+    def test_review_refreshes_markdown_only_for_current_evidence(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        item = dict(section="controls", id="control", text="change", blocking=True, detail="", evidence="abc")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "2.0"
+            data.mkdir()
+            saved = root / "2.0.json"
+            saved.write_text(json.dumps(dict(base="1.0", items=[item])))
+            md = saved.with_suffix(".md")
+            with patch.object(profile, "DATA", root), patch.object(profile, "REPORTS", root), \
+                    patch.object(profile, "report_items", return_value=[item]) as evidence:
+                md.write_text(profile.render_report("2.0", "1.0", [item]))
+                self.assertIn("- [ ] change", md.read_text())
+                (data / "reviewed.json").write_text(json.dumps({"control": dict(evidence="abc", note="done")}))
+                outputs, stale = {}, []
+                profile.refresh_reports(["2.0"], outputs, stale)
+                self.assertEqual(stale, [md])
+                self.assertIn("- [x] change", outputs[md])
+                self.assertIn("0 item(s) need porting", outputs[md])
+                evidence.return_value = []
+                outputs, stale = {}, []
+                profile.refresh_reports(["2.0"], outputs, stale)
+                self.assertIn(saved, stale)
+                self.assertFalse(outputs)
+
+
 class AliasTests(unittest.TestCase):
     def test_equal_tables_alias_the_oldest_owner(self):
         out = aliases([("1.0", "keys", rendered("1.0")), ("2.0", "keys", rendered("2.0")),

@@ -1403,17 +1403,7 @@ def generate_locked(check: bool) -> int:
         rendered = {path: s.read_text() for path, s in staged.items()}
     rendered[MODINFO_H] = render_modinfo_header(versions)  # C, not through rustfmt
     stale = [p for p, c in rendered.items() if not p.is_file() or p.read_text() != c]
-    for v in versions:
-        path = REPORTS / f"{v}.json"
-        if path.is_file():
-            saved = json.loads(path.read_text())
-            if saved["items"] != report_items(v, saved["base"]):
-                # the report no longer says what open_items counts: regenerate it with `report`
-                stale.append(path)
-            md = REPORTS / f"{v}.md"
-            if not md.is_file() or md.read_text() != render_report(v, saved["base"], saved["items"]):
-                # the reviewers' copy does not say what the JSON says (a `report` run stopped between the two)
-                stale.append(md)
+    refresh_reports(versions, rendered, stale)
     if check:
         for p in stale:
             print(f"stale: {p.relative_to(ROOT)}")
@@ -1426,13 +1416,33 @@ def generate_locked(check: bool) -> int:
                   f"{p.stem} --base {saved_base}")
             continue
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(rendered[p])
+        if p.suffix == ".md":
+            write_whole(p, rendered[p])
+        else:
+            p.write_text(rendered[p])
         print(f"  wrote {p.relative_to(ROOT)}")
     print(f"driver profiles: {', '.join(versions)}")
     return 0
 
 
 # ------------------------------------------------------------------------------------------------ report
+
+def refresh_reports(versions, rendered, stale):
+    for v in versions:
+        path = REPORTS / f"{v}.json"
+        if path.is_file():
+            saved = json.loads(path.read_text())
+            current = saved["items"] == report_items(v, saved["base"])
+            if not current:
+                # Only `report` can replace stale evidence.
+                stale.append(path)
+            md = REPORTS / f"{v}.md"
+            text = render_report(v, saved["base"], saved["items"])
+            if not md.is_file() or md.read_text() != text:
+                stale.append(md)
+                if current:
+                    rendered[md] = text
+
 
 def write_report(version: str, base: str) -> None:
     check_base(version, base)
