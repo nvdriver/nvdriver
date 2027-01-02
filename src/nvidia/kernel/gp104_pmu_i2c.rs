@@ -1119,7 +1119,8 @@ fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     }
     for _ in 0..10_000 {
         let word = io.read32(pmu_ls_start::DMACTL)?;
-        if word & 6 == 0 {
+        // A fault word (`0xbad*`) can have both scrub bits clear without being read.
+        if legacy_hal::readable_u32(word) && word & 6 == 0 {
             return Ok(());
         }
         // All ones is a GPU that is gone only if NV_PMC_BOOT_0 is too (_nv031155rm,
@@ -1135,12 +1136,13 @@ fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
 
 /// The PMU with its engine reset locked (`0x10a3c4` bit 4 clear): a Tesla P4 whose LS PMU stopped
 /// during CUDA reads `CPUCTL 0x60`, `0x10a3c4 = 0x67` (p4-fecs-start-9cd1ec702 run 2), and the
-/// engine reset is refused. This is the reset of a GM200-style PMU instead, as Nouveau's
-/// `gm200_flcn_disable` does with `reset_pmc` (`gp102_pmu_flcn`) and as `gp100_secure_boot::pmu::reset`
-/// does on the P100, whose signed code is stopped the same way: interface and interrupts off,
-/// its `NV_PMC_ENABLE` bit off, checked, and the register written back as it was. A PMU whose bit
-/// is already off is not ours to turn on: `RESET_NOT_ALLOWED`, as for a locked engine reset (stock
-/// divergence SD-5619).
+/// engine reset is refused, by stock too (its GP102..GV100 reset, `_nv052194rm`). This is the reset
+/// of a GM200-style PMU instead, as stock (`_nv052193rm`) and Nouveau (`gm200_pmu_flcn`,
+/// `reset_pmc`) do on GM20x, and as `gp100_secure_boot::pmu::reset` does on the P100, whose signed
+/// code is stopped the same way (Nouveau's `gp102_pmu_flcn` has only the engine reset): interface
+/// and interrupts off, its `NV_PMC_ENABLE` bit off, checked, and the register written back as it
+/// was. A PMU whose bit is already off is not ours to turn on: `RESET_NOT_ALLOWED`, as for a locked
+/// engine reset (stock divergence SD-5619).
 fn pmu_reset_through_pmc(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     use legacy_hal::pre_gsp_boot::{NV_PMC_ENABLE, NV_PMC_ENABLE_PMU_BIT};
     let pmc = io.read32(NV_PMC_ENABLE)?;
@@ -3359,6 +3361,9 @@ mod tests {
             (std::vec![u32::MAX, 0], 0x1340_00a1, Ok(()), 2, 1),
             (std::vec![u32::MAX], u32::MAX, timeout, 1, 1),
             (std::vec![6], u32::MAX, timeout, 10_000, 0),
+            // A PRI fault word with the scrub bits clear is not a finished scrub.
+            (std::vec![0xbadf_1200, 0], 0x1340_00a1, Ok(()), 2, 0),
+            (std::vec![0xbadf_1200], 0x1340_00a1, timeout, 10_000, 0),
         ] {
             let mut io = Io { dmactl, boot0, polls: 0, boot0_reads: 0, writes: std::vec![] };
             assert_eq!(pmu_reset_hold_release(&mut io), expected);

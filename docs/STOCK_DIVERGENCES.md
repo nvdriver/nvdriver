@@ -4884,23 +4884,29 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 ### SD-5619: a GP104 PMU whose engine reset is locked is reset through its `NV_PMC_ENABLE` bit
 - **Stock:** the PMU reset of the GV100 class, which `gp104_pmu_i2c` reuses (`_nv052194rm` / `_nv052252rm`, 580.178.04
   `nv-kernel.o_binary`; `src/nvidia/src/gpu/pmu_unload.rs`, `acr_unload.rs` `reset_register`), writes the engine reset
-  `0x10a3c0` only if `0x10a3c4` bit 4 allows it, and returns `RESET_NOT_ALLOWED` (0x1b) otherwise (#5609). What stock
-  does on GP104 is not traced.
+  `0x10a3c0` only if `0x10a3c4` bit 4 allows it, and returns `RESET_NOT_ALLOWED` (0x1b) otherwise (#5609). Stock
+  uses that reset on GP104 too: the function that selects the PMU reset (`_nv006032rm`) picks `_nv052193rm` (bit 13
+  of `NV_PMC_ENABLE`) for GM107 to GM206 and GP100, and `_nv052194rm` (the locked `0x10a3c0` reset) for GP102 to
+  GP108 and GV100 (traced offline by h4rm0n1c in #5619). So stock refuses this reset on a GP104 with bit 4 clear.
 - **nvdriver:** `gp104_pmu_i2c::pmu_reset_hold_release` keeps that reset when bit 4 is set. When it is clear, it resets
   the PMU as a GM200-style Falcon instead (`pmu_reset_through_pmc`): `ITFEN` bits 1:0 off, all interrupts cleared,
   the PMU bit (13) of `NV_PMC_ENABLE` off, checked off, the register written back as it was and checked, then the
   memory-scrub wait as before. An unreadable status word (all ones or `0xbad*`), a PMU bit that is already off, or an
   unreadable `NV_PMC_ENABLE` word still returns `RESET_NOT_ALLOWED` (0x1b); a register access that fails returns its
   own error. An unreadable word after the off write is not taken as "off": the register is written back and the reset
-  fails.
+  fails. On both reset paths a PRI fault word (`0xbad*`) from `DMACTL` does not count as a finished memory scrub, so
+  a lasting one ends in the 0x65 timeout. Stock's scrub wait (`_nv028785rm` on `_nv055400rm`, `DMACTL & 6`, modelled
+  in `nvdec_hs_run::scrub_readback`) tests the two bits only, so it takes such a word as a finished scrub.
 - **Why:** on a Tesla P4 the LS PMU stopped during CUDA (`CPUCTL 0x60`, `MAILBOX0 0`, `0x10a3c4 = 0x67`, run
   `p4-fecs-start-9cd1ec702` r2). The detach got no reply, the reset was refused, `Session::stop` kept the PMU
   unresolved, skipped the ACR unload and kept the GP104 recovery record with its module pin, and `reconcile_recovery`
-  was refused in the same way: `rmmod` returned `EAGAIN` until a reboot. Nouveau resets this PMU both ways
-  (`gp102_pmu_flcn`: `reset_pmc` and `gp102_flcn_reset_eng`, `gm200_flcn_disable`), and master's GP100 signed path
-  stops its PMU with the same `NV_PMC_ENABLE` cycle (`gp100_secure_boot::pmu::reset`).
-- **Stock's likely reason:** guess: stock's PMU does not stop with its reset locked, or stock resets it through the
-  ACR unload's own launcher (`_nv052043rm`) without checking this path.
+  was refused in the same way: `rmmod` returned `EAGAIN` until a reboot. The `NV_PMC_ENABLE` cycle is the PMU reset
+  that stock (`_nv052193rm`) and Nouveau (`gm200_pmu_flcn`, `.reset_pmc = true`) use on GM20x, and the one master's
+  GP100 signed path uses (`gp100_secure_boot::pmu::reset`). Nouveau's GP102 PMU (`gp102_pmu_flcn`) has only the
+  engine reset `gp102_flcn_reset_eng`, which writes `0x3c0` without reading `0x3c4` (Linux 6.12 and current master).
+- **Stock's likely reason:** guess: stock's PMU does not stop with its reset locked. Stock has no other reset for it:
+  the ACR unload's launcher (`_nv052043rm`) resets the PMU through `_nv052192rm`, which calls the same locked
+  `_nv052194rm` (`src/nvidia/src/gpu/acr_unload.rs`).
 - **Suspect it when:** a GP104 stop or reopen resets a PMU that should have kept running, or PMU-dependent units
   (I2C telemetry, fan) stop after a failed detach; bring-up notes `50490003` with a `0x10a3c4` word that has bit 4 clear.
 - **Code:** `src/nvidia/kernel/gp104_pmu_i2c.rs` (`pmu_reset_hold_release`, `pmu_reset_through_pmc`, comment
