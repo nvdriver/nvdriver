@@ -827,6 +827,32 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`prepare_video_request`) and `node.rs` (`dup_object`).
 - **Status:** open. The host tests cover placement in a simulated heap. No hardware EGM result.
 
+### SD-3756: a scattered video-memory mapping is refused on Pascal in the legacy runtime
+
+- **Stock:** `memMap_IMPL` maps video memory through `kbusMapFbAperture_GM107` (580.178.04 `kern_bus_gm107.c:3018`),
+  which lets a user mapping be discontiguous and places it in RM's own BAR1 address space.
+- **nvdriver:** with `runtime_engines=1` on a GP100, GP104, GP106 or GP107, `nv_rs_rmapi_os_map_video_scatter` returns
+  `NV_ERR_NOT_SUPPORTED` (0x56) and attaches no mapping, whether or not an engine is live.
+- **Why:** the scatter path maps through the BAR1 identity window. The legacy runtime replaces that window with a
+  dedicated BAR1 root, so a mapping made before or after the takeover could reach the wrong memory.
+- **Stock's likely reason:** Guess: RM owns every BAR1 mapping, so it has no identity window to lose.
+- **Suspect it when:** a CPU mapping of noncontiguous video memory fails with 0x56 on one of these GPUs with
+  `runtime_engines=1`, and works without it.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_map_video_scatter`, comment `stock divergence SD-3756`).
+- **Status:** open. Covered by a host fixture, not run on hardware.
+
+### SD-3756b: a kernel mapping of external-DMA memory is refused
+
+- **Stock:** `nv_alloc_kernel_mapping` maps system memory from the allocation's page table (580.178.04
+  `nv.c:3722-3737`). What it does for an imported scatterlist has not been checked.
+- **nvdriver:** `nv_rs_rmapi_os_kernel_map_va` returns `NV_ERR_INVALID_ARGUMENT` (0x1f) for a record made by
+  `nv_rs_rmapi_register_external_sgt`, as `nv_rs_rmapi_os_kernel_map` does.
+- **Why:** the record holds only DMA addresses. It has no page array, so a `vmap` of it would read invalid pages.
+- **Stock's likely reason:** Guess: stock keeps a page table entry for each page of an allocation.
+- **Suspect it when:** a kernel client's `NvRmMapMemory` of an imported dma-buf fails with 0x1f.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_kernel_map_va`, comment `stock divergence SD-3756b`).
+- **Status:** open. Covered by a host fixture, not run on hardware.
+
 ### SD-5029 — Saved static BAR1 length in PCI sysfs
 
 - **Stock:** The 580.178.04 Linux PCI driver does not publish a per-binding sysfs field for the verified

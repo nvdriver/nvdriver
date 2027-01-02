@@ -11123,6 +11123,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
     if (nv_rs_rmapi_pascal_runtime(context->gpu)) {
+        /* No identity-window mapping before or after BAR1 takeover (stock divergence SD-3756). */
         fput(target);
         return 0x56; /* NV_ERR_NOT_SUPPORTED */
     }
@@ -11329,6 +11330,7 @@ u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
     if (!alloc || alloc->external_dma) {
+        /* An external-DMA record has no page array to map (stock divergence SD-3756b). */
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
     } else {
         total = alloc->count << PAGE_SHIFT;
