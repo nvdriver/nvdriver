@@ -1618,8 +1618,8 @@ def semantic_diff(old: dict, new: dict) -> dict:
     location fields is location drift. Rows that share a masked key (several loops in one file)
     are paired in file order, but the ledger cannot tell whether a pair describes the same
     loop: a line-only pair there is "uncertain_correspondence", not location drift, and a
-    changed pair there is marked "uncertain_pairing". When such a group changes size, the
-    added or removed rows are marked "ambiguous". Added or removed rows are inventory changes;
+    changed pair there is marked "uncertain_pairing". If the group exists on both sides but
+    changes size, extra rows are marked "ambiguous". Additions and removals change inventory;
     any other field difference (status, verification, evidence, note, ...) is a verification
     change, whether or not the lines also moved.
     """
@@ -1655,9 +1655,8 @@ def semantic_diff(old: dict, new: dict) -> dict:
                 location_drift.append(pair)
             else:
                 uncertain.append(pair)
-        # A group of rows that differ only by source line cannot be matched row by row when
-        # its size changes: say so instead of naming one row as the added or removed one.
-        ambiguous = len(before) != len(after) and max(len(before), len(after)) > 1
+        # Only a partial match leaves doubt about which rows were added or removed.
+        ambiguous = bool(before and after) and len(before) != len(after)
         removed += [{"domain": key[0], "id": e.get("id"), "status": e.get("status"),
                      **({"ambiguous": True} if ambiguous else {})}
                     for e in before[len(after):]]

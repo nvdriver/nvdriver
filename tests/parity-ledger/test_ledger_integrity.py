@@ -876,16 +876,31 @@ class SemanticDiffTest(unittest.TestCase):
         self.assertEqual(list(result["summary_changed"]), ["subsystem_owners"])
 
     def test_rows_of_a_resized_same_file_group_are_marked_ambiguous(self) -> None:
+        one = self.report([self.guard(10)])
         two = self.report([self.guard(10), self.guard(20)])
         three = self.report([self.guard(10), self.guard(15), self.guard(20)])
-        added = self.mod.semantic_diff(two, three)["inventory_added"]
-        self.assertEqual(len(added), 1)
-        self.assertTrue(added[0]["ambiguous"])
-        removed = self.mod.semantic_diff(three, two)["inventory_removed"]
-        self.assertTrue(removed[0]["ambiguous"])
+        for smaller, larger in ((one, two), (two, three)):
+            with self.subTest(size=len(smaller["entries"])):
+                added = self.mod.semantic_diff(smaller, larger)["inventory_added"]
+                self.assertEqual(len(added), 1)
+                self.assertTrue(added[0]["ambiguous"])
+                removed = self.mod.semantic_diff(larger, smaller)["inventory_removed"]
+                self.assertEqual(len(removed), 1)
+                self.assertTrue(removed[0]["ambiguous"])
         # A single row that is added or removed is not ambiguous.
-        single = self.mod.semantic_diff(self.report([]), self.report([self.guard(10)]))
+        single = self.mod.semantic_diff(self.report([]), one)
         self.assertNotIn("ambiguous", single["inventory_added"][0])
+
+    def test_whole_group_added_or_removed_has_no_pairing_ambiguity(self) -> None:
+        empty = self.report([])
+        two = self.report([self.guard(10), self.guard(20)])
+        for old, new, field in ((empty, two, "inventory_added"), (two, empty, "inventory_removed")):
+            with self.subTest(field=field):
+                result = self.mod.semantic_diff(old, new)
+                self.assertEqual(result["verdict"], "semantic")
+                self.assertEqual(len(result[field]), 2)
+                for row in result[field]:
+                    self.assertNotIn("ambiguous", row)
 
     def test_semantic_diff_refuses_check_and_strict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
