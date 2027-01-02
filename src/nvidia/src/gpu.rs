@@ -124,6 +124,7 @@ pub mod gp100_cold_fb;
 pub mod gp100_cold_post;
 pub mod gp100_gr_init;
 pub mod gp100_gr_reset;
+pub mod gp100_host_clock_prep;
 pub mod gp100_inforom;
 pub mod gp100_nonstall;
 pub mod gp100_operating_point;
