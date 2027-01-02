@@ -1,5 +1,6 @@
 """Exercise kernel-open/nvidia/nano_timer_adapter.c across legacy and 6.15+ timer APIs."""
 
+import itertools
 import subprocess
 import sys
 import tempfile
@@ -9,7 +10,7 @@ from pathlib import Path
 _VM_TESTS = str(Path(__file__).resolve().parents[2] / "tests/vm")
 if _VM_TESTS not in sys.path:
     sys.path.insert(0, _VM_TESTS)
-from cc_helper import cc_cmd  # noqa: E402
+from cc_helper import available_cc_cmds, cc_cmd  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -34,6 +35,9 @@ typedef s64 ktime_t;
 #define HRTIMER_MODE_REL 1
 
 #define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
+/* For mocks that only one kernel-API or config branch calls: Clang reports an unused
+ * static inline function in the main source file, GCC does not. */
+#define __maybe_unused __attribute__((unused))
 #define container_of(ptr, type, member) \
     ((type *)((char *)(ptr) - offsetof(type, member)))
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
@@ -128,7 +132,7 @@ static inline int mod_timer(struct timer_list *t, unsigned long expires)
     return was;
 }
 
-static inline int timer_delete_sync(struct timer_list *t)
+static inline __maybe_unused int timer_delete_sync(struct timer_list *t)
 {
     ++timer_delete_calls;
     if (on_cancel_hook)
@@ -138,7 +142,7 @@ static inline int timer_delete_sync(struct timer_list *t)
     return was;
 }
 
-static inline int del_timer_sync(struct timer_list *t)
+static inline __maybe_unused int del_timer_sync(struct timer_list *t)
 {
     ++del_timer_calls;
     if (on_cancel_hook)
@@ -148,9 +152,9 @@ static inline int del_timer_sync(struct timer_list *t)
     return was;
 }
 
-static inline void hrtimer_setup(struct hrtimer *t,
-                                 enum hrtimer_restart (*fn)(struct hrtimer *),
-                                 int clock_id, int mode)
+static inline __maybe_unused void hrtimer_setup(struct hrtimer *t,
+                                                enum hrtimer_restart (*fn)(struct hrtimer *),
+                                                int clock_id, int mode)
 {
     assert(clock_id == CLOCK_MONOTONIC && mode == HRTIMER_MODE_REL);
     t->function = fn;
@@ -159,7 +163,7 @@ static inline void hrtimer_setup(struct hrtimer *t,
     t->init_used = false;
 }
 
-static inline void hrtimer_init(struct hrtimer *t, int clock_id, int mode)
+static inline __maybe_unused void hrtimer_init(struct hrtimer *t, int clock_id, int mode)
 {
     assert(clock_id == CLOCK_MONOTONIC && mode == HRTIMER_MODE_REL);
     t->function = NULL;
@@ -371,7 +375,8 @@ class NanoTimerAdapterTests(unittest.TestCase):
         source_path = ROOT / "kernel-open/nvidia/nano_timer_adapter.c"
         source = source_path.read_text(encoding="utf-8")
         source = source[source.index("struct nv_rs_nano_timer {"):]
-        cc = cc_cmd()
+        # The configured compiler, then every installed one of gcc and clang.
+        compilers = (cc_cmd(), *available_cc_cmds())
         # Exercise both legacy (< 6.2: del_timer_sync + hrtimer_init) and
         # modern (>= 6.15: timer_delete_sync + hrtimer_setup) kernel compat paths.
         versions = (
@@ -381,8 +386,8 @@ class NanoTimerAdapterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)
             (p / "fixture.c").write_text(PRELUDE + source + MAIN, encoding="utf-8")
-            for label, ver in versions:
-                with self.subTest(kernel_api=label):
+            for cc, (label, ver) in itertools.product(compilers, versions):
+                with self.subTest(cc=cc, kernel_api=label):
                     exe = p / f"fixture_{label}"
                     subprocess.run(
                         [

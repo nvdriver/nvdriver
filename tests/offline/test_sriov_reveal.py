@@ -1,5 +1,6 @@
 """Exercise kernel-open/nvidia/sriov_reveal.c under ftrace-enabled and fallback builds."""
 
+import itertools
 import subprocess
 import sys
 import tempfile
@@ -9,7 +10,7 @@ from pathlib import Path
 _VM_TESTS = str(Path(__file__).resolve().parents[2] / "tests/vm")
 if _VM_TESTS not in sys.path:
     sys.path.insert(0, _VM_TESTS)
-from cc_helper import cc_cmd  # noqa: E402
+from cc_helper import available_cc_cmds, cc_cmd  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -31,6 +32,9 @@ typedef uint32_t u32;
 #define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define notrace
+/* For mocks that only one kernel-API or config branch calls: Clang reports an unused
+ * static inline function in the main source file, GCC does not. */
+#define __maybe_unused __attribute__((unused))
 
 #define PCI_VENDOR_ID_NVIDIA        0x10deU
 #define PCI_ANY_ID                  (~0U)
@@ -151,7 +155,7 @@ static inline int pci_bus_read_config_word(struct pci_bus *bus, unsigned int dev
     return PCIBIOS_SUCCESSFUL;
 }
 
-static inline int pci_bus_write_config_word(struct pci_bus *bus, unsigned int devfn, int where, u16 val)
+static inline __maybe_unused int pci_bus_write_config_word(struct pci_bus *bus, unsigned int devfn, int where, u16 val)
 {
     (void)devfn;
     if (!bus || !bus->owner || where < 0 || where + 2 > 0x1000 || (where & 1))
@@ -186,7 +190,7 @@ static inline int pci_write_config_dword(struct pci_dev *dev, int where, u32 val
     return PCIBIOS_SUCCESSFUL;
 }
 
-static inline u16 pci_find_next_ext_capability(struct pci_dev *dev, u16 start, int cap)
+static inline __maybe_unused u16 pci_find_next_ext_capability(struct pci_dev *dev, u16 start, int cap)
 {
     (void)start;
     if (!dev)
@@ -199,14 +203,14 @@ static inline u16 pci_find_next_ext_capability(struct pci_dev *dev, u16 start, i
 }
 
 /* Stub target functions whose addresses are registered with ftrace. */
-static inline int pci_read_config_word(const struct pci_dev *d, int w, u16 *v) { (void)d; (void)w; (void)v; return 0; }
-static inline int pci_write_config_word(const struct pci_dev *d, int w, u16 v) { (void)d; (void)w; (void)v; return 0; }
-static inline u16 pci_find_ext_capability(struct pci_dev *d, int c) { (void)d; (void)c; return 0; }
+static inline __maybe_unused int pci_read_config_word(const struct pci_dev *d, int w, u16 *v) { (void)d; (void)w; (void)v; return 0; }
+static inline __maybe_unused int pci_write_config_word(const struct pci_dev *d, int w, u16 v) { (void)d; (void)w; (void)v; return 0; }
+static inline __maybe_unused u16 pci_find_ext_capability(struct pci_dev *d, int c) { (void)d; (void)c; return 0; }
 
 static struct pci_dev *enum_devs[4];
 static int enum_dev_count = 0;
 
-static inline struct pci_dev *pci_get_device(unsigned int vendor, unsigned int device, struct pci_dev *from)
+static inline __maybe_unused struct pci_dev *pci_get_device(unsigned int vendor, unsigned int device, struct pci_dev *from)
 {
     (void)device;
     int start = 0;
@@ -225,8 +229,8 @@ static inline struct pci_dev *pci_get_device(unsigned int vendor, unsigned int d
     return NULL;
 }
 
-static inline bool ftrace_regs_has_args(struct ftrace_regs *fregs) { return fregs && fregs->has_args; }
-static inline void ftrace_regs_set_instruction_pointer(struct ftrace_regs *fregs, unsigned long ip)
+static inline __maybe_unused bool ftrace_regs_has_args(struct ftrace_regs *fregs) { return fregs && fregs->has_args; }
+static inline __maybe_unused void ftrace_regs_set_instruction_pointer(struct ftrace_regs *fregs, unsigned long ip)
 {
     fregs->ip = ip;
 }
@@ -240,7 +244,7 @@ static int fail_reg_on_call = 0;
 static struct ftrace_ops *unreg_order[8];
 static int unreg_order_count = 0;
 
-static inline int ftrace_set_filter_ip(struct ftrace_ops *ops, unsigned long ip, int remove, int reset)
+static inline __maybe_unused int ftrace_set_filter_ip(struct ftrace_ops *ops, unsigned long ip, int remove, int reset)
 {
     (void)remove; (void)reset;
     ++ftrace_filter_calls;
@@ -253,7 +257,7 @@ static inline int ftrace_set_filter_ip(struct ftrace_ops *ops, unsigned long ip,
     return 0;
 }
 
-static inline void ftrace_free_filter(struct ftrace_ops *ops)
+static inline __maybe_unused void ftrace_free_filter(struct ftrace_ops *ops)
 {
     assert(ops->filter_active);
     ops->filter_active = false;
@@ -261,7 +265,7 @@ static inline void ftrace_free_filter(struct ftrace_ops *ops)
     --ftrace_filter_count;
 }
 
-static inline int register_ftrace_function(struct ftrace_ops *ops)
+static inline __maybe_unused int register_ftrace_function(struct ftrace_ops *ops)
 {
     ++ftrace_reg_calls;
     if (fail_reg_on_call > 0 && ftrace_reg_calls == fail_reg_on_call)
@@ -272,7 +276,7 @@ static inline int register_ftrace_function(struct ftrace_ops *ops)
     return 0;
 }
 
-static inline int unregister_ftrace_function(struct ftrace_ops *ops)
+static inline __maybe_unused int unregister_ftrace_function(struct ftrace_ops *ops)
 {
     assert(ops->reg_active);
     ops->reg_active = false;
@@ -527,7 +531,7 @@ static void test_fallback_without_ftrace_helpers(void)
     sriov_bdfs = "0000:01:00.0";
     assert(nv_rs_sriov_reveal_init() == -EOPNOTSUPP && !nv_rs_sriov_is_armed());
     nv_rs_sriov_reveal_exit();
-    assert(!nv_rs_sriov_is_armed());
+    assert(!nv_rs_sriov_is_armed() && ftrace_filter_count == 0 && ftrace_reg_count == 0);
 }
 
 #endif
@@ -553,7 +557,8 @@ class SriovRevealAdapterTests(unittest.TestCase):
         source_path = ROOT / "kernel-open/nvidia/sriov_reveal.c"
         source = source_path.read_text(encoding="utf-8")
         source = source[source.index("#if defined(NV_RS_KBUILD_PROBED)"):]
-        cc = cc_cmd()
+        # The configured compiler, then every installed one of gcc and clang.
+        compilers = (cc_cmd(), *available_cc_cmds())
         configs = (
             (
                 "ftrace_x86_64_ibt",
@@ -576,8 +581,8 @@ class SriovRevealAdapterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)
             (p / "fixture.c").write_text(PRELUDE + source + MAIN, encoding="utf-8")
-            for label, defines in configs:
-                with self.subTest(config=label):
+            for cc, (label, defines) in itertools.product(compilers, configs):
+                with self.subTest(cc=cc, config=label):
                     exe = p / f"fixture_{label}"
                     subprocess.run(
                         [
