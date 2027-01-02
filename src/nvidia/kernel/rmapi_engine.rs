@@ -49381,9 +49381,8 @@ mod tests {
             pool.clear_test_engine();
         }
     }
-}
 
-/// Only Pascal paths read the per-unit MMU fault records; GP100 is one of them, Volta is not,
+    /// Only Pascal paths read the per-unit MMU fault records; GP100 is one of them, Volta is not,
     /// and the flag follows the servicer through `LiveIrqContext`.
     #[test]
     fn pascal_mmu_records_follow_the_live_servicer_on_pascal_including_gp100() {
