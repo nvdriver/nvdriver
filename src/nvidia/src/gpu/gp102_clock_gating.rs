@@ -1,16 +1,18 @@
 //! GP102 (GTX 1080 Ti `10de:1b06` / Tesla P40 `10de:1b38`) post-GR BLCG/SLCG and PEX pad
 //! clock-gating register tables (`gp102_clock_gating`).
 //!
-//! Standalone `no_std` core module decoupled from runtime firmware wiring so the stock
-//! 580.178.04 GP102 broadcast BLCG/SLCG tables and engine-gated dispatch helper can be
-//! verified independently ahead of Pascal runtime integration.
+//! Register tables and an engine-gated dispatch helper for the stock 580.178.04 GP102
+//! broadcast BLCG/SLCG writes. It is a module of the crate (it uses `crate::gpu::bar0_poll`)
+//! with no runtime caller yet, so it can be checked by its unit tests ahead of Pascal runtime
+//! integration.
 //!
 //! Evidence classes:
 //! - Stock 580.178.04 GP102 Tesla P40 (`10de:1b38`, VBIOS `86.02.4E.00.01`) BAR0 trace
 //!   (`p40-mclk-mmiotrace-20261227/mmiotrace.txt`, post-GR-init BLCG/SLCG writes) [O]:
 //!   every register in [`GP102_BLCG_SLCG`] is a broadcast offset invariant across floorswept
 //!   GP102 SKUs (GTX 1080 Ti 11-FBPA/28-SM and Tesla P40 12-FBPA/30-SM).
-//! - Live silicon verification on both GTX 1080 Ti (`10de:1b06`, two boards) and Tesla P40
+//! - Author-reported silicon observation, not reproduced by this change or its tests: the
+//!   same tables ran on both GTX 1080 Ti (`10de:1b06`, two boards) and Tesla P40
 //!   (`10de:1b38`) across Stage B v3.6-v3.6.8 (reduced P40 empty idle from ~23 W to ~18 W with
 //!   0 Xid and stock-matching inference throughput).
 
