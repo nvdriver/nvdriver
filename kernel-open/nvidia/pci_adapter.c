@@ -371,6 +371,16 @@ struct nv_rs_pci {
     bool suspend_dma_revoked;
     bool aer_recovering;
     bool aer_mmio_blocked;
+    bool signed_gr_cancel;
+    bool signed_gr_active;
+    /* Set with signed_gr_active by signed_gr_begin and cleared once the open that
+     * started the firmware reaches runtime readiness (or returns), so a shutdown
+     * quiesce also waits for the activation after the firmware phase. */
+    bool signed_gr_handoff;
+    /* Set when the signed start reaches runtime readiness and cleared once the
+     * runtime worker's open returns, so shutdown can retire a session that became
+     * ready after its bounded stop timed out. */
+    bool signed_gr_live;
     u64 suspend_dma_gen;
     struct nv_rs_pci *next_retained;
     bool retained_dma;
@@ -2265,6 +2275,114 @@ void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *p, bool recovering)
 bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p)
 {
     return p && smp_load_acquire(&p->aer_recovering);
+}
+static void nv_rs_pci_publish_signed_gr_cancel_state(struct nv_rs_pci *p, bool cancel)
+{
+    if (!p) return;
+    smp_store_release(&p->signed_gr_cancel, cancel);
+}
+void nv_rs_pci_publish_signed_gr_cancel(struct nv_rs_pci *p)
+{
+    nv_rs_pci_publish_signed_gr_cancel_state(p, true);
+}
+void nv_rs_pci_publish_signed_gr_clear_cancel(struct nv_rs_pci *p)
+{
+    nv_rs_pci_publish_signed_gr_cancel_state(p, false);
+}
+/* The shutdown cancellation does not take p->access either: a GPU access can
+ * hold it across MMIO or BAR1 clearing, and shutdown must not wait for that on a
+ * GPU that never starts signed GR. The full barrier pairs with the one in
+ * nv_rs_pci_signed_gr_begin: either the start sees the cancellation and backs
+ * out, or the caller's following nv_rs_pci_signed_gr_busy() sees the start. */
+void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *p)
+{
+    if (!p) return;
+    nv_rs_pci_publish_signed_gr_cancel(p);
+    smp_mb();
+}
+void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *p)
+{
+    if (!p) return;
+    mutex_lock(&p->access);
+    nv_rs_pci_publish_signed_gr_clear_cancel(p);
+    mutex_unlock(&p->access);
+}
+int nv_rs_pci_signed_gr_step(struct nv_rs_pci *p)
+{
+    int error = 0;
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+    else if (smp_load_acquire(&p->signed_gr_cancel))
+        error = -ESHUTDOWN;
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_signed_gr_begin(struct nv_rs_pci *p)
+{
+    int error = 0;
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+    else if (smp_load_acquire(&p->signed_gr_cancel))
+        error = -ESHUTDOWN;
+    else if (READ_ONCE(p->signed_gr_active) || READ_ONCE(p->signed_gr_handoff) ||
+             smp_load_acquire(&p->signed_gr_live))
+        error = -EBUSY;
+    else {
+        WRITE_ONCE(p->signed_gr_active, true);
+        WRITE_ONCE(p->signed_gr_handoff, true);
+        /* Pairs with nv_rs_pci_cancel_signed_gr, which takes no lock. */
+        smp_mb();
+        if (smp_load_acquire(&p->signed_gr_cancel)) {
+            WRITE_ONCE(p->signed_gr_handoff, false);
+            WRITE_ONCE(p->signed_gr_active, false);
+            error = -ESHUTDOWN;
+        }
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+void nv_rs_pci_signed_gr_end(struct nv_rs_pci *p)
+{
+    if (!p) return;
+    mutex_lock(&p->access);
+    WRITE_ONCE(p->signed_gr_active, false);
+    mutex_unlock(&p->access);
+}
+void nv_rs_pci_signed_gr_handoff_done(struct nv_rs_pci *p, bool ready)
+{
+    if (!p) return;
+    mutex_lock(&p->access);
+    if (READ_ONCE(p->signed_gr_handoff)) {
+        smp_store_release(&p->signed_gr_live, ready);
+        smp_store_release(&p->signed_gr_handoff, false);
+    }
+    mutex_unlock(&p->access);
+}
+void nv_rs_pci_signed_gr_session_done(struct nv_rs_pci *p)
+{
+    if (!p) return;
+    mutex_lock(&p->access);
+    smp_store_release(&p->signed_gr_live, false);
+    mutex_unlock(&p->access);
+}
+bool nv_rs_pci_signed_gr_active(struct nv_rs_pci *p)
+{
+    return p && READ_ONCE(p->signed_gr_active);
+}
+bool nv_rs_pci_signed_gr_busy(struct nv_rs_pci *p)
+{
+    return p && (smp_load_acquire(&p->signed_gr_active) ||
+                 smp_load_acquire(&p->signed_gr_handoff));
+}
+bool nv_rs_pci_signed_gr_live(struct nv_rs_pci *p)
+{
+    return p && smp_load_acquire(&p->signed_gr_live);
 }
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p)
 {

@@ -52,8 +52,9 @@ class FlashInfoRomActivationTests(unittest.TestCase):
         )
 
     def test_pascal_reads_it_once_before_the_flat_scan(self):
+        # The activation is split at the InfoROM read; `finish_legacy_activation` is its second half.
         self.assertEqual(
-            self.calls("activate_legacy_runtime"),
+            self.calls("activate_legacy_runtime") + self.calls("finish_legacy_activation"),
             [
                 "facts.video",
                 "seed_legacy_inforom",
@@ -78,7 +79,7 @@ class FlashInfoRomActivationTests(unittest.TestCase):
 
     def test_both_paths_clear_the_logs_of_the_live_telemetry(self):
         source = (KERNEL / "rmapi_node.rs").read_text(encoding="utf-8")
-        for name in ("finish_runtime_activation", "activate_legacy_runtime"):
+        for name in ("finish_runtime_activation", "finish_legacy_activation"):
             body = re.search(rf"unsafe fn {name}\(.*?^}}$", source, re.M | re.S)[0]
             for log in ("clock_log_mut", "util_log_mut"):
                 self.assertRegex(body, log + r"\(gpu_id\) \{\n +log\.clear\(\);", name)

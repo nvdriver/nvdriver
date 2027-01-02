@@ -54,6 +54,20 @@ const PGRAPH_WARP_REPORT_1528: u32 = 0x04c5_eb76;
 const PGRAPH_SUBCHANNEL_CLASS: u32 = 0x0040_4200;
 const PGRAPH_INTR_SW_METHOD: u32 = 0x0000_0010;
 const PGRAPH_INTR_EXCEPTION: u32 = 0x0020_0000;
+/// `NV_PGRAPH_INTR_FECS_ERROR`: the summary bit of the FECS host interrupts. It stays set while
+/// [`FECS_HOST_INT_STATUS`] is non-zero, so acknowledging it alone does not clear it.
+const PGRAPH_INTR_FECS_ERROR: u32 = 0x0008_0000;
+/// `NV_PGRAPH_PRI_FECS_HOST_INT_STATUS`. Stock 580.178.04 `_nv032475rm` (Graphics slot +0x1e0 on
+/// GP100 and GV100) reads it and clears its bits through [`FECS_HOST_INT_CLEAR`]
+/// (see `pascal_cilp.rs`); nvgpu `gk20a_gr_handle_fecs_error` does the same for every bit.
+const FECS_HOST_INT_STATUS: u32 = 0x0040_9c18;
+/// `NV_PGRAPH_PRI_FECS_HOST_INT_CLEAR`, write one to clear.
+const FECS_HOST_INT_CLEAR: u32 = 0x0040_9c20;
+/// `CTXSW_INTR1`, "CILP save done": the only FECS host bit that is not an error.
+const FECS_HOST_INT_CTXSW_INTR1: u32 = 1 << 1;
+/// `NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX(6)`: the FECS ucode's error code for `CTXSW_INTR0`
+/// (nvgpu `gk20a_gr_handle_fecs_error`).
+const FECS_CTXSW_MAILBOX6: u32 = 0x0040_9818;
 const PGRAPH_EX_FE: u32 = 1 << 0;
 const PGRAPH_EX_MEMFMT: u32 = 1 << 1;
 const PGRAPH_EX_PD: u32 = 1 << 2;
@@ -214,7 +228,7 @@ const TPC_EX_MPC: u32 = 1 << 4;
 const TPC_EX_UNITS: u32 = TPC_EX_PE | TPC_EX_MPC;
 /// Additional TPC units (`TPC + 0x508`) handled on Maxwell and Pascal (`boot0_arch`
 /// `0x110 | 0x120 | 0x130`): TEX (bit 0, `_nv032540rm`) and bit 3 (`_nv032522rm`). GV100 has stubs
-/// for both (`_nv032538rm` is Turing+); startup enable on non-GP104 Pascal remains open under
+/// for both (`_nv032538rm` is Turing+); remaining startup enable gaps are tracked under
 /// SD-5265.
 const TPC_EX_GP10X_UNITS: u32 = TPC_EX_TEX | TPC_EX_BIT3;
 /// Maxwell/Pascal TEX pipe-select register (`TPC + 0x2c4`, bits 0/1 choose pipe 0/1).
@@ -371,6 +385,9 @@ pub struct PgraphExceptionSummary {
     /// The first register that could not be read, 0 if there is none: an error in it is not in this
     /// summary.
     pub unread: u32,
+    /// The TPCs whose TEX and L1C error registers the sweep reset (Maxwell and Pascal):
+    /// `(gpc << 28) | (tpc << 24)` of the first one, and their number in the low byte. 0 if none.
+    pub tex_l1c_reset: u32,
 }
 
 /// Updates `(detail, valid, fatal)` with a candidate TPC detail without using `0`
@@ -1221,6 +1238,15 @@ pub fn clear_pgraph_exceptions_capturing(
                 let detail = (gpc << 28) | (tpc << 24);
                 let place = || HwwUnit::Gpc(detail);
                 let base = tpc_base(gpc, tpc);
+                if gp10x && (tex | tex3 | unread_tpcs) & bit != 0 {
+                    let count = (out.tex_l1c_reset & 0xff).saturating_add(1).min(0xff);
+                    let first = if out.tex_l1c_reset == 0 {
+                        (gpc << 28) | (tpc << 24)
+                    } else {
+                        out.tex_l1c_reset & !0xff
+                    };
+                    out.tex_l1c_reset = first | count;
+                }
                 if (pe | unread_tpcs) & bit != 0 {
                     let exists = (pe | has) & bit != 0;
                     reset_hww(io, out, place(), (base + 0x84, HWW_ENABLE), exists)
@@ -1409,6 +1435,15 @@ pub const PFIFO_INTR_PBDMA_ID: u32 = 0x0000_25a0;
 pub const PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
 /// `NV_PFIFO_INTR_0_RUNLIST_EVENT` (bit 30, level-triggered from `NV_PFIFO_INTR_RUNLIST`).
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
+/// `NV_PFIFO_INTR_EN_0`.
+pub const PFIFO_INTR_EN_0: u32 = 0x0000_2140;
+/// Pascal: follows the units in [`PFIFO_INTR_MMU_FAULT_ID`]; a write does not clear it.
+pub const PFIFO_INTR_0_MMU_FAULT: u32 = 0x1000_0000;
+pub const PFIFO_INTR_MMU_FAULT_ID: u32 = 0x0000_259c;
+/// Pascal's MMU fault record of unit `n` (`+ n * 0x10`): the instance block (bits 27:0, 4 KiB
+/// units), the address (low, high) and the fault information word.
+pub const PFIFO_INTR_MMU_FAULT_RECORD: u32 = 0x0000_2800;
+const PFIFO_INTR_MMU_FAULT_STRIDE: u32 = 0x10;
 /// `NV_PFIFO_INTR_0_CHANNEL_INTR`: a channel ran its non-stall interrupt method (`0x20`).
 pub const PFIFO_INTR_0_CHANNEL_INTR: u32 = 0x8000_0000;
 /// `NV_PPBDMA_INTR_0(0)` (`0x040108`, stride `0x2000`, `_nv027911rm` / `_nv028348rm`).
@@ -1694,6 +1729,10 @@ pub struct ServiceOutcome {
     pub pgraph_exception_detail_fatal: bool,
     pub pgraph_warp_esr: u32,
     pub pgraph_sm_global_esr: u32,
+    /// [`PgraphExceptionSummary::tex_l1c_reset`] of the first pass that reset a TEX or L1C error register, as
+    /// `(gpc << 12) | (tpc << 8) | count`. A `u16`, so that the outcome stays within the size that its zeroing
+    /// needs no `memset` in the kernel object.
+    pub pgraph_tex_l1c_reset: u16,
     pub hub_intr_serviced: u32,
     pub non_replayable_mmu_fault: Option<NonReplayableMmuFault>,
     pub hub_paused_for_capacity: bool,
@@ -1709,6 +1748,13 @@ pub struct ServiceOutcome {
     pub fatal_inst_ptr: u64,
     pub stuck_mask: u32,
     pub rearmed_mask: u32,
+    /// An MMU fault that the service leaves ([`StormGuardedServicer::pfifo_left`]) was pending. Its enable in
+    /// [`PFIFO_INTR_EN_0`] is now off: the caller starts the poll, which reports the fault and turns it on again.
+    pub mmu_fault_left: bool,
+    /// The FECS host interrupt bits ([`FECS_HOST_INT_STATUS`]) this pass cleared.
+    pub fecs_host_status: u32,
+    /// [`FECS_CTXSW_MAILBOX6`] read with the first FECS host interrupt of this pass.
+    pub fecs_mailbox6: u32,
 }
 
 impl ServiceOutcome {
@@ -1744,6 +1790,7 @@ impl ServiceOutcome {
             || self.non_replayable_mmu_fault.is_some()
             || self.fatal_xid != 0
             || self.stuck_mask != 0
+            || self.fecs_host_status != 0
     }
 }
 
@@ -2227,12 +2274,59 @@ fn update_word(io: &mut impl RegisterIo, reg: u32, mask: u32, bits: u32) -> Resu
     Ok(true)
 }
 
+/// Forwards the MMU fault record of every unit set in `units` (`PFIFO_INTR_MMU_FAULT_ID`) as
+/// Xid 31, the address as `exception:gpc_detail` and the information word as `warp_esr` (the
+/// runtime's polled route queues them the same way), and clears each unit once its record is
+/// with the sink. False when the sink had no room: that unit and the rest stay pending. A unit
+/// whose instance word does not read stays pending too, for the storm breaker, and so does
+/// every unit when `units` itself does not read; one that names no instance block has no
+/// channel to recover and is only cleared.
+fn forward_pascal_mmu_faults(
+    io: &mut impl RegisterIo,
+    units: u32,
+    sink: &mut impl FatalFaultSink,
+) -> Result<bool, NvStatus> {
+    if is_pri_fault_word(units) {
+        return Ok(true);
+    }
+    for unit in 0..32 {
+        if units & (1 << unit) == 0 {
+            continue;
+        }
+        let record = PFIFO_INTR_MMU_FAULT_RECORD + unit * PFIFO_INTR_MMU_FAULT_STRIDE;
+        let inst = io.read32(record)?;
+        if is_pri_fault_word(inst) {
+            continue;
+        }
+        if inst & 0x0fff_ffff != 0 {
+            if !sink.can_accept() {
+                return Ok(false);
+            }
+            // An address may look like a PRI error; it is data.
+            let summary = PgraphExceptionSummary {
+                gpc_detail: io.read32(record + 4)?,
+                exception: io.read32(record + 8)?,
+                warp_esr: io.read32(record + 0xc)?,
+                current_ctx: 0x8000_0000 | inst & 0x0fff_ffff,
+                ..PgraphExceptionSummary::default()
+            };
+            sink.record(summary, crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT);
+        }
+        io.write32(PFIFO_INTR_MMU_FAULT_ID, 1 << unit)?;
+    }
+    Ok(true)
+}
+
 /// Stateful storm-guarded GV100 stall interrupt servicer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StormGuardedServicer {
     pub active_mask: u32,
     pub stuck_mask: u32,
     pub total_serviced: u32,
+    /// MMU faults come as on Pascal: `PFIFO_INTR_0_MMU_FAULT` follows one bit per unit in
+    /// `PFIFO_INTR_MMU_FAULT_ID`, with a record per unit. Off (Volta has fault buffers), that
+    /// interrupt bit is acknowledged like the others.
+    pub pascal_mmu_records: bool,
     /// Bits of [`PFIFO_INTR_0`] that this service leaves alone, because another interrupt acknowledges them.
     pub pfifo_left: u32,
     /// True when `PGRAPH_INTR` was acknowledged but restoring `NV_PGRAPH_FIFO` (`0x400500`)
@@ -2269,6 +2363,7 @@ impl StormGuardedServicer {
             active_mask: initial_mask,
             stuck_mask: 0,
             total_serviced: 0,
+            pascal_mmu_records: false,
             pfifo_left: 0,
             pgraph_fifo_restore_pending: false,
             hub_paused_for_capacity: false,
@@ -2417,6 +2512,13 @@ impl StormGuardedServicer {
         }
     }
 
+    pub const fn with_pascal_mmu_records(self, on: bool) -> Self {
+        Self {
+            pascal_mmu_records: on,
+            ..self
+        }
+    }
+
     /// The same service without `pfifo_left`. On a GV100 the non-stall interrupt acknowledges
     /// [`PFIFO_INTR_0_CHANNEL_INTR`] and posts its event. Stock's stall service (`_nv028265rm`) leaves that bit only
     /// because `0x2140` does not enable it.
@@ -2560,6 +2662,33 @@ impl StormGuardedServicer {
         Ok(())
     }
 
+    /// Clears the FECS host interrupt behind `PGRAPH_INTR_FECS_ERROR`, as stock's `_nv032475rm`
+    /// and nvgpu's `gk20a_gr_handle_fecs_error` do: read [`FECS_HOST_INT_STATUS`], keep it and
+    /// the ucode's error code (mailbox 6) for the log, write the bits to [`FECS_HOST_INT_CLEAR`].
+    /// Without this the summary bit comes back after its acknowledge and the storm breaker turns
+    /// PGRAPH off. Any bit but `CTXSW_INTR1` is an error of the context switch: the pass is
+    /// marked incomplete. An unreadable status clears nothing. The bits are logged, not reported
+    /// (stock divergence SD-5265d).
+    fn service_fecs_host_intr(
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+    ) -> Result<bool, NvStatus> {
+        let status = io.read32(FECS_HOST_INT_STATUS)?;
+        if status == 0 {
+            return Ok(true);
+        }
+        if is_pri_fault_word(status) {
+            return Ok(false);
+        }
+        if outcome.fecs_host_status == 0 {
+            let mailbox6 = io.read32(FECS_CTXSW_MAILBOX6)?;
+            outcome.fecs_mailbox6 = mailbox6;
+        }
+        outcome.fecs_host_status |= status;
+        io.write32(FECS_HOST_INT_CLEAR, status)?;
+        Ok(status & !FECS_HOST_INT_CTXSW_INTR1 == 0)
+    }
+
     /// Drains pending `PGRAPH_INTR` bits using at most `*budget` passes. Returns
     /// `Ok((drained, deferred, last_real_ex))` where `drained` is `true` when `PGRAPH_INTR`
     /// read `0` before exhausting budget, `deferred` is `true` when draining stopped BEFORE
@@ -2683,6 +2812,11 @@ impl StormGuardedServicer {
                 if summary.exception != 0 {
                     last_serviced_real_exception = true;
                 }
+                if outcome.pgraph_tex_l1c_reset == 0 {
+                    let reset = summary.tex_l1c_reset;
+                    outcome.pgraph_tex_l1c_reset =
+                        (((reset >> 16) & 0xff00) | (reset & 0xff)) as u16;
+                }
                 if let Some(xid) = summary.fatal_xid_code() {
                     if outcome.fatal_xid == 0 {
                         outcome.fatal_xid = xid;
@@ -2695,6 +2829,10 @@ impl StormGuardedServicer {
                     sink.record(summary, xid);
                 }
                 clear_res.map_err(PgraphClearPhaseError::status)?;
+            }
+            if (gr_intr & PGRAPH_INTR_FECS_ERROR) != 0 {
+                self.pgraph_fifo_restore_pending = true;
+                incomplete |= !Self::service_fecs_host_intr(io, outcome)?;
             }
             let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
             if other != 0 {
@@ -2796,6 +2934,15 @@ impl StormGuardedServicer {
                     unserviced_fifo |= PFIFO_INTR_0_PBDMA_INTR;
                 }
             }
+            let mut defer_mmu = false;
+            if self.pascal_mmu_records && (fifo & PFIFO_INTR_0_MMU_FAULT) != 0 {
+                let units = io.read32(PFIFO_INTR_MMU_FAULT_ID)?;
+                if !forward_pascal_mmu_faults(io, units, sink)? {
+                    defer_mmu = true;
+                    unserviced_fifo |= PFIFO_INTR_0_MMU_FAULT;
+                    deferred_for_batch = true;
+                }
+            }
             if (fifo & 0x0000_0001) != 0
                 && read_pfifo_detail(io, PFIFO_INTR_BIND_ERROR, &mut outcome.pfifo_bind_error)?
             {
@@ -2833,8 +2980,11 @@ impl StormGuardedServicer {
             {
                 unserviced_fifo |= 0x0100_0000;
             }
-            let other_fifo =
+            let mut other_fifo =
                 fifo & !(PFIFO_INTR_0_RUNLIST_EVENT | PFIFO_INTR_0_PBDMA_INTR | unserviced_fifo);
+            if self.pascal_mmu_records {
+                other_fifo &= !PFIFO_INTR_0_MMU_FAULT;
+            }
             if other_fifo != 0 {
                 io.write32(PFIFO_INTR_0, other_fifo)?;
             }
@@ -2859,7 +3009,7 @@ impl StormGuardedServicer {
                 // enclosing servicer still continues independent PGRAPH work.
                 return Err(NvStatus(0x40));
             }
-            if defer_sched_bit || defer_pbdma || unserviced_fifo != 0 {
+            if defer_sched_bit || defer_pbdma || defer_mmu || unserviced_fifo != 0 {
                 break;
             }
         }
@@ -2918,6 +3068,28 @@ impl StormGuardedServicer {
                 break;
             };
             let fresh_fifo = raw_fresh & !self.pfifo_left;
+            if fresh_fifo == 0 && raw_fresh & self.pfifo_left & PFIFO_INTR_0_MMU_FAULT != 0 {
+                let en = Self::tag_err(io.read32(PFIFO_INTR_EN_0), outcome, PMC_BIT_PFIFO)?;
+                if is_pri_fault_word(en) || en & PFIFO_INTR_0_MMU_FAULT == 0 {
+                    break;
+                }
+                if outcome.mmu_fault_left {
+                    // The mask was posted once already this pass and the enable still shows the
+                    // bit: the write did not take effect. Leave PFIFO in `remaining` for the
+                    // isolated quarantine (SD-80) instead of retrying the mask forever; a
+                    // misbehaving device that ignores the write must not wedge the IRQ service.
+                    break;
+                }
+                let masked = io.write32(PFIFO_INTR_EN_0, en & !PFIFO_INTR_0_MMU_FAULT);
+                Self::tag_err(masked, outcome, PMC_BIT_PFIFO)?;
+                outcome.mmu_fault_left = true;
+                *remaining = Self::tag_err(
+                    Self::read_remaining_pmc(io, self.active_mask),
+                    outcome,
+                    self.active_mask,
+                )?;
+                continue;
+            }
             if fresh_fifo == 0 || *pfifo_budget == 0 {
                 break;
             }
@@ -3444,6 +3616,11 @@ mod tests {
                 PFIFO_INTR_0 | PFIFO_INTR_RUNLIST | PGRAPH_INTR | MMU_FAULT_STATUS => {
                     let cur = self.get(offset);
                     self.regs.insert(offset, cur & !value);
+                    // The FECS summary bit follows the FECS host status, as on the chip.
+                    if offset == PGRAPH_INTR && self.get(FECS_HOST_INT_STATUS) != 0 {
+                        let cur = self.get(PGRAPH_INTR);
+                        self.set(PGRAPH_INTR, cur | PGRAPH_INTR_FECS_ERROR);
+                    }
                     if offset == PGRAPH_INTR
                         && value == PGRAPH_INTR_SW_METHOD
                         && let Some((intr, addr)) = self.after_sw.pop_front()
@@ -3460,12 +3637,80 @@ mod tests {
                     let cur = self.get(PMC_INTR_EN_0);
                     self.regs.insert(PMC_INTR_EN_0, cur & !value);
                 }
+                FECS_HOST_INT_CLEAR => {
+                    let cur = self.get(FECS_HOST_INT_STATUS);
+                    if !is_pri_fault_word(cur) {
+                        self.regs.insert(FECS_HOST_INT_STATUS, cur & !value);
+                    }
+                    self.regs.insert(offset, value);
+                }
                 _ => {
                     self.regs.insert(offset, value);
                 }
             }
             Ok(())
         }
+    }
+
+    /// A FECS host interrupt at the first context (Tesla P4, p4-fecs-start-9cd1ec702 run 2:
+    /// `PGRAPH_INTR = 0x80000`, then the storm breaker turned PGRAPH off). The service clears it
+    /// at `FECS_HOST_INT_STATUS`, so PGRAPH stays on and the status and mailbox 6 are reported.
+    #[test]
+    fn fecs_host_interrupt_is_cleared_at_its_source() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+        gpu.set(FECS_HOST_INT_STATUS, 0x0002_0000);
+        gpu.set(FECS_CTXSW_MAILBOX6, 0x0000_1234);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
+        assert_eq!(out.pgraph_serviced, PGRAPH_INTR_FECS_ERROR);
+        assert_eq!(
+            (out.fecs_host_status, out.fecs_mailbox6),
+            (0x0002_0000, 0x1234)
+        );
+        assert!(out.pgraph_incomplete);
+        assert!(out.should_note_irq_serviced(true));
+        assert_eq!(gpu.get(FECS_HOST_INT_CLEAR), 0x0002_0000);
+        assert_eq!(gpu.get(FECS_HOST_INT_STATUS), 0);
+        assert_eq!(gpu.get(PGRAPH_INTR), 0);
+        assert_eq!(gpu.get(PMC_INTR_EN_0), PMC_BIT_PGRAPH);
+    }
+
+    /// `CTXSW_INTR1` (CILP save done) is cleared the same way and is not an error.
+    #[test]
+    fn fecs_ctxsw_intr1_alone_is_not_an_error() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+        gpu.set(FECS_HOST_INT_STATUS, FECS_HOST_INT_CTXSW_INTR1);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.fecs_host_status, FECS_HOST_INT_CTXSW_INTR1);
+        assert!(!out.pgraph_incomplete);
+        assert_eq!(gpu.get(FECS_HOST_INT_STATUS), 0);
+        assert_eq!(gpu.get(PGRAPH_INTR), 0);
+    }
+
+    /// An unreadable FECS host status is not written back: the bit stays and the storm breaker
+    /// still turns PGRAPH off, as before.
+    #[test]
+    fn unreadable_fecs_host_status_clears_nothing() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+        gpu.set(FECS_HOST_INT_STATUS, 0xbadf_1201);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.fecs_host_status, 0);
+        assert!(!gpu.regs.contains_key(&FECS_HOST_INT_CLEAR));
+        assert_eq!(out.stuck_mask, PMC_BIT_PGRAPH);
     }
 
     #[test]
@@ -3971,14 +4216,19 @@ mod tests {
                     .any(|&(warp, global)| {
                         summary.unread == TPC3 + warp && gpu.regs.get(&(TPC3 + global)) == Some(&4)
                     });
+                // Only the last attempt resets TEX and L1C behind an unread TPC word.
+                let same = PgraphExceptionSummary {
+                    tex_l1c_reset: first.tex_l1c_reset,
+                    ..summary
+                };
                 let expected = PgraphExceptionSummary {
                     sm_global_esr: 0,
                     sm_global_esr_fatal: 0,
                     gpc_detail_fatal: false,
-                    ..summary
+                    ..same
                 };
                 if summary.unread != FECS_CURRENT_CTX {
-                    assert_eq!(first, if held { expected } else { summary });
+                    assert_eq!(first, if held { expected } else { same });
                 }
                 (once, summary, first_gpu)
             };
@@ -10326,5 +10576,160 @@ mod tests {
         assert_eq!(hub_sink.records.len(), 1);
         assert_eq!(hub_sink.mmu_faults.len(), 1);
         assert_eq!(hub_sink.mmu_faults[0].1, XID_MMU_FAULT);
+    }
+
+    /// GP100 with an MMU fault record of units 1 and 17; the interrupt follows `units`.
+    struct PascalFaults {
+        units: u32,
+        records: [[u32; 4]; 32],
+    }
+
+    impl RegisterIo for PascalFaults {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match offset {
+                PMC_INTR_0 if self.units != 0 => PMC_BIT_PFIFO,
+                PFIFO_INTR_0 if self.units != 0 => PFIFO_INTR_0_MMU_FAULT,
+                PFIFO_INTR_MMU_FAULT_ID => self.units,
+                0x2800..=0x29ff => {
+                    self.records[(offset as usize - 0x2800) / 16][offset as usize / 4 % 4]
+                }
+                _ => 0,
+            })
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == PFIFO_INTR_MMU_FAULT_ID {
+                self.units &= !value;
+            }
+            Ok(())
+        }
+    }
+
+    /// Takes `room` faults: `(xid, instance, address high, low, information)`.
+    struct PfifoFaults {
+        room: usize,
+        seen: std::vec::Vec<(u32, u64, u32, u32, u32)>,
+    }
+
+    impl FatalFaultSink for PfifoFaults {
+        fn can_accept(&mut self) -> bool {
+            self.seen.len() < self.room
+        }
+        fn record(&mut self, summary: PgraphExceptionSummary, xid: u32) {
+            let inst = summary.faulting_inst_ptr().unwrap_or(0);
+            let (hi, lo) = (summary.exception, summary.gpc_detail);
+            self.seen.push((xid, inst, hi, lo, summary.warp_esr));
+        }
+    }
+
+    /// One service of a servicer that arms PFIFO; returns it.
+    fn service_faults(
+        gpu: &mut PascalFaults,
+        sink: &mut PfifoFaults,
+        on: bool,
+    ) -> StormGuardedServicer {
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(on);
+        svc.thread_service_into_with_sink(gpu, &mut ServiceOutcome::default(), sink)
+            .unwrap();
+        svc
+    }
+
+    #[test]
+    fn pascal_mmu_faults_reach_the_sink_before_they_are_cleared() {
+        let mut records = [[0; 4]; 32];
+        records[1] = [0x0012_3456, 0xbad0_0000, 0x1, 0x8000_0102];
+        records[17] = [0x4000_0abc, 0x0000_2000, 0x0, 0x0000_1f03];
+        let units = 1 << 1 | 1 << 17;
+        let mut gpu = PascalFaults { units, records };
+        let mut sink = PfifoFaults {
+            room: 1,
+            seen: std::vec::Vec::new(),
+        };
+        // Room for one: the second stays pending, and the interrupt stays armed for it.
+        let svc = service_faults(&mut gpu, &mut sink, true);
+        assert_eq!((gpu.units, svc.active_mask), (1 << 17, PMC_BIT_PFIFO));
+        sink.room = 2;
+        let svc = service_faults(&mut gpu, &mut sink, true);
+        assert_eq!((gpu.units, svc.active_mask), (0, PMC_BIT_PFIFO));
+        assert_eq!(
+            sink.seen,
+            [
+                (31, 0x1_2345_6000, 0x1, 0xbad0_0000, 0x8000_0102),
+                (31, 0xabc_000, 0x0, 0x0000_2000, 0x0000_1f03),
+            ]
+        );
+        // No instance block: nothing to recover, cleared.
+        gpu.units = 1 << 2;
+        let svc = service_faults(&mut gpu, &mut sink, true);
+        assert_eq!((gpu.units, svc.stuck_mask), (0, 0));
+        // The record does not read: left alone, and PFIFO goes out of the armed set.
+        gpu.units = 1 << 1;
+        gpu.records[1][0] = 0xbadf_1100;
+        let svc = service_faults(&mut gpu, &mut sink, true);
+        assert_eq!((gpu.units, svc.stuck_mask), (1 << 1, PMC_BIT_PFIFO));
+        // Other chips do not touch the units.
+        gpu.units = units;
+        let svc = service_faults(&mut gpu, &mut sink, false);
+        assert_eq!((gpu.units, svc.stuck_mask), (units, PMC_BIT_PFIFO));
+        assert_eq!(sink.seen.len(), 2);
+    }
+
+    /// A read error inside the record is reported as a PFIFO source error; the unit stays pending.
+    #[test]
+    fn pascal_mmu_record_read_error_keeps_the_unit_pending() {
+        struct FailingRecord {
+            inner: PascalFaults,
+        }
+        impl RegisterIo for FailingRecord {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PFIFO_INTR_MMU_FAULT_RECORD + 2 * PFIFO_INTR_MMU_FAULT_STRIDE + 4 {
+                    return Err(NvStatus(0x65));
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut records = [[0; 4]; 32];
+        records[2] = [0x0001_0000, 0x0000_1000, 0, 0x100];
+        let mut gpu = FailingRecord {
+            inner: PascalFaults {
+                units: 1 << 2,
+                records,
+            },
+        };
+        let mut sink = PfifoFaults {
+            room: 1,
+            seen: std::vec::Vec::new(),
+        };
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(true);
+        let mut out = ServiceOutcome::default();
+        assert_eq!(
+            svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink),
+            Err(NvStatus(0x65))
+        );
+        assert_eq!(gpu.inner.units, 1 << 2);
+        assert_eq!(out.error_source_mask, PMC_BIT_PFIFO);
+        assert!(sink.seen.is_empty());
+    }
+
+    /// A units word that does not read takes no record and clears no unit: they all stay
+    /// pending, and PFIFO goes out of the armed set for the storm breaker.
+    #[test]
+    fn pascal_mmu_units_word_that_does_not_read_leaves_every_unit_pending() {
+        let mut records = [[0; 4]; 32];
+        records[1] = [0x0012_3456, 0xbad0_0000, 0x1, 0x8000_0102];
+        let mut gpu = PascalFaults {
+            units: 0xbadf_1100,
+            records,
+        };
+        let mut sink = PfifoFaults {
+            room: 2,
+            seen: std::vec::Vec::new(),
+        };
+        let svc = service_faults(&mut gpu, &mut sink, true);
+        assert_eq!((gpu.units, svc.stuck_mask), (0xbadf_1100, PMC_BIT_PFIFO));
+        assert!(sink.seen.is_empty());
     }
 }
