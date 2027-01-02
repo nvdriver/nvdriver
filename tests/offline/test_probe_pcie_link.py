@@ -169,9 +169,11 @@ class LinkTests(unittest.TestCase):
             self.registers = iter([raw])
             with self.subTest(raw=raw), self.assertRaises(RuntimeError):
                 probe.sample(10, 77, 99, probe.MIXED)
+        self.assertEqual(self.events, ["read"] * 4)
+        self.events.clear()
         self.pci.side_effect = subprocess.TimeoutExpired("setpci", 2)
         self.cli(success=False)
-        self.assertEqual(self.events, ["read"] * 4 + ["free"])
+        self.assertEqual(self.events, ["free"])
         self.sleep.assert_not_called()
 
     def test_invalid_rm_reply_stops_before_next_access(self):
