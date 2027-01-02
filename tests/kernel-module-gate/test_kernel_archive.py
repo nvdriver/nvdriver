@@ -2,12 +2,15 @@
 """Exercise the production archive preparer with real assembler/ar/linker inputs."""
 import importlib.util
 from pathlib import Path
-import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from make_fixture import stage_make_inputs  # noqa: E402
+
 SUBPROCESS_TIMEOUT = 30
 spec = importlib.util.spec_from_file_location("kernel_archive", ROOT / "tools/prepare_kernel_archive.py")
 module = importlib.util.module_from_spec(spec)
@@ -102,12 +105,8 @@ class KernelArchiveTest(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), original)
 
     def test_failed_objcopy_retries_the_kernel_link_recipe(self):
-        for name in ("utils.mk", "src/nvidia/Makefile", "tools/timer-timeout-build-product.py"):
-            copy = self.root / name
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, copy)
+        stage_make_inputs(self.root, "src/nvidia/Makefile")
         build = self.root / "src/nvidia"
-        (build / "src").mkdir()
         (build / "kernel").mkdir()
         self.archive([("entry.o", ".text\n.globl nv_rs_protocol_version\nnv_rs_protocol_version: ret\n")])
         archive = self.root / "libnv_rs_kernel.kernel.a"

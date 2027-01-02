@@ -4,11 +4,15 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from make_fixture import stage_make_inputs  # noqa: E402
+
 SUBPROCESS_TIMEOUT = 60
 
 
@@ -17,12 +21,8 @@ class KernelMakeFlagsTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = root = Path(tmp.name)
-        for name in ("utils.mk", "src/nvidia/Makefile", "tools/timer-timeout-build-product.py",
-                     "src/common/abi/src/lib.rs"):
-            destination = root / name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, destination)
-        for name in ("src/nvidia/src", "src/nvidia/kernel", "kernel-open/nvidia", "headers"):
+        stage_make_inputs(root, "src/nvidia/Makefile", "src/common/abi/src/lib.rs")
+        for name in ("src/nvidia/kernel", "kernel-open/nvidia", "headers"):
             (root / name).mkdir(parents=True)
         self.library = root / "kernel-open/nvidia/libnv_rs_abi.rlib"
         self.compiler = root / "record arguments"
@@ -134,8 +134,6 @@ Path(sys.argv[-1]).touch()
         self.assertEqual(self.compile_count(), before)
 
     def test_target_stock_abi_selects_the_uvm_layouts(self):
-        shutil.copyfile(ROOT / "tools/stock_abi.py", self.root / "tools/stock_abi.py")
-        shutil.copytree(ROOT / "src/nvidia/src/profile", self.root / "src/nvidia/src/profile")
         probe = self.root / "probe.mk"
         probe.write_text(f"ROOT := {self.root}\ninclude $(ROOT)/utils.mk\n"
                          "word:;@echo $(NV_RS_UVM_ABI_620)\n")
@@ -149,6 +147,7 @@ Path(sys.argv[-1]).touch()
 
         # 615 and 621 are driver profiles only the modeset bridge serves: no UVM layouts, no parse error.
         for target, expected in (("", "0"), ("580", "0"), ("620", "1"), ("620.73.04", "1"),
+                                 ("620.85.02", "1"),
                                  ("615", "none"), ("615.71.09", "none"), ("621.73.03", "none")):
             for name in ("TARGET_STOCK_ABI", "NV_RS_TARGET_STOCK_ABI"):
                 with self.subTest(target=target, name=name):
