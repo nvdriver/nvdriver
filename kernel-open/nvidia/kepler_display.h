@@ -39,6 +39,11 @@ static_assert(sizeof(struct nv_rs_kepler_monitor) == 140);
 /* From the next nv_rs_kepler_init_display on: whether screen copies may go through BAR1. */
 void nv_rs_kepler_display_set_bar1_copy(bool enabled);
 int nv_rs_kepler_display_set_rom(u32 gpu_id, const u8 *rom, size_t len);
+/* Brings up the display of `gpu_id` on its PCI lease, which must stay valid until nv_rs_kepler_fini_display
+ * has returned other than -16. Any out pointer may be NULL. */
+int nv_rs_kepler_init_display(u32 gpu_id, void *lease, u32 *out_conns, u32 *out_connected_mask,
+                              u32 *out_edid_len);
+int nv_rs_kepler_fini_display(u32 gpu_id);
 /* kind: which output, NV_RS_KEPLER_OUTPUT_DP or NV_RS_KEPLER_OUTPUT_DVI. */
 int nv_rs_kepler_display_detect(u32 gpu_id, u32 kind, struct nv_rs_kepler_monitor *out);
 int nv_rs_kepler_display_enable(u32 gpu_id, u32 kind, struct nv_rs_kepler_modeset_result *out);

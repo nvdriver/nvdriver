@@ -40,6 +40,10 @@ static struct pci_driver nv_rs_driver;
 #include "gsp_log_adapter.h"
 #include "hwmon_adapter.h"
 #include "acpi_power_adapter.h"
+#include "gpu_bridge.h"
+#include "gsp_dma_adapter.h"
+#include "kepler_display.h"
+#include "rom_buffer.h"
 #include "modeset_iface_exports.h"
 #include "uvm_node.h"
 #include "dmabuf_p2p.h"
@@ -257,6 +261,60 @@ static bool nv_rs_sriov_teardown_pending(const struct pci_dev *pdev)
 }
 #endif
 
+/* Kepler display (experimental_kepler=1 only, Kepler architecture only): the VBIOS goes to the display
+ * runner, the display is initialized on the GPU's lease, and only then is the auxiliary device offered
+ * to the DRM driver, which probes at once. */
+#define NV_RS_KEPLER_ARCH 0x0e
+#define NV_RS_KEPLER_ROM_BYTES 0x10000
+static void nv_rs_kepler_display_up(struct pci_dev *pdev, struct nv_rs_pci *lease, u32 boot42)
+{
+    u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+    size_t rom_len = 0;
+    u8 *rom;
+    int rc;
+
+    if (!nv_rs_experimental_kepler() || (boot42 >> 24) != NV_RS_KEPLER_ARCH)
+        return;
+    rom = nv_rs_rom_buffer_alloc(NV_RS_KEPLER_ROM_BYTES);
+    if (!rom) {
+        dev_warn(&pdev->dev, "no Kepler display: VBIOS buffer not allocated\n");
+        return;
+    }
+    rc = nv_rs_gsp_read_vbios(lease, rom, NV_RS_KEPLER_ROM_BYTES, &rom_len);
+    if (rc == 0)
+        rc = nv_rs_kepler_display_set_rom(gpu_id, rom, rom_len);
+    nv_rs_rom_buffer_free(rom);
+    if (rc == 0)
+        rc = nv_rs_kepler_init_display(gpu_id, lease, NULL, NULL, NULL);
+    if (rc) {
+        dev_warn(&pdev->dev, "no Kepler display (%d)\n", rc);
+        return;
+    }
+    nv_rs_kepler_aux_add(&pdev->dev, gpu_id);
+}
+
+/* Remove: the DRM device goes first (its unbind turns the output off), then the display is finished
+ * while the GPU's lease is still held. */
+static void nv_rs_kepler_display_down(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+{
+    u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+    struct nv_rs_pci *lease;
+    int rc;
+
+    nv_rs_kepler_aux_remove(gpu_id);
+    if (!nv_rs_experimental_kepler())
+        return;
+    lease = nv_rs_gpu_owner_pci_get(owner);
+    if (!lease)
+        return;
+    rc = nv_rs_kepler_fini_display(gpu_id);
+    nv_rs_pci_put(lease);
+    if (rc == -16)
+        dev_warn(&pdev->dev, "Kepler display teardown pending; lease released anyway\n");
+    else if (rc < 0 && rc != -19)
+        dev_warn(&pdev->dev, "Kepler display teardown reported error (%d)\n", rc);
+}
+
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct nv_rs_gpu_owner *owner;
@@ -363,6 +421,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (hwmon_error < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
     nv_rs_gsp_log_register(pdev, nv_rs_pdev_gpu_id(pdev));
+    nv_rs_kepler_display_up(pdev, lease, info.boot42);
     dev_info(&pdev->dev,
              nv_rs_runtime_engines()
                  ? "Rust PCI/DMA preparation complete; runtime engines armed for first open\n"
@@ -493,6 +552,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     nv_rs_acpi_power_unregister(pdev);
     nv_rs_hwmon_unregister(pdev);
     nv_rs_gsp_log_unregister(pdev);
+    nv_rs_kepler_display_down(pdev, owner);
     /* Block new diagnostic /dev/nvidia-rs-<bdf> opens and join any in-flight
      * diagnostic open before tearing down RMAPI/GA10x state so a diagnostic
      * open in BOOTING cannot publish ACTIVE via LeaveActive after ga10x::end. */
