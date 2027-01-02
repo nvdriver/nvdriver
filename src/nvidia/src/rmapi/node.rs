@@ -7556,7 +7556,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let exports_pending = self.exports.slots.iter().flatten().any(|slot| {
             slot.fd_owner == owner
-                && (slot.mem.is_some_and(|obj| needs_writeback(obj.gpu, obj.backing))
+                && (slot
+                    .mem
+                    .is_some_and(|obj| needs_writeback(obj.gpu, obj.backing))
                     || slot
                         .sem_surf
                         .is_some_and(|sem| sem.has_pending_pages(&mut needs_writeback)))
