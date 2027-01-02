@@ -2911,6 +2911,10 @@ void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
 int nv_rs_runtime_park_wait(void *) { abort(); }
 void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
 void nv_rs_runtime_hshub_complete(void *, int) { abort(); }
+static u32 fixture_gm200_cg, fixture_gm200_elcg;
+void fixture_gm200_cg_set(u32 cg, u32 elcg) { fixture_gm200_cg = cg; fixture_gm200_elcg = elcg; }
+u32 nv_rs_gm200_cg(void) { return fixture_gm200_cg; }
+u32 nv_rs_gm200_elcg(void) { return fixture_gm200_elcg; }
 u32 nv_rs_os_context(void) { return 0; }
 void nv_rs_os_busy_ms(u32 ms) { (void)ms; }
 /* Defaults match production `registry_adapter.c`: `NVreg_EnableMSI=1`, no registry strings. */

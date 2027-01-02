@@ -36,8 +36,7 @@ pub mod clock_cache;
 pub mod clock_factory;
 pub mod clock_gating;
 pub mod clock_gating_feature_tables;
-#[cfg(test)]
-mod clock_gating_gm200_tables;
+pub mod clock_gating_gm200_tables;
 #[cfg(test)]
 mod clock_gating_gm200_tests;
 pub mod clock_gating_gp104_tables;
@@ -111,6 +110,7 @@ pub mod gm107_clock;
 pub mod gm107_clock_gating;
 pub mod gm107_gddr5_timings;
 pub mod gm107_p0_boost;
+pub mod gm200_clock_gating;
 pub mod gmmu_fault_buffer_size;
 pub mod gp100_acr;
 pub mod gp100_app_clock;

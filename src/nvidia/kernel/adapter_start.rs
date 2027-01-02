@@ -76,6 +76,10 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_cg() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm200_cg() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm200_elcg() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gv100_cg() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_gddr5_profile() -> u32;
@@ -2696,6 +2700,37 @@ fn validated_gv100_cg() -> Result<u32, i32> {
     Ok(value)
 }
 
+/// Reads the opt-in `gm200_cg` and `gm200_elcg` module parameters for a GM200 runtime start and
+/// rejects values out of range with -EINVAL. Every other chip or start leaves both off. The
+/// first-open caller runs it before the register inventory, so an inventory error cannot hide
+/// an invalid value.
+#[cfg(not(nv_rs_edu_guest))]
+fn validated_gm200_cg(
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    level: u32,
+    runtime: bool,
+) -> Result<
+    (
+        nv_rs_core::gpu::gm200_clock_gating::CgMode,
+        nv_rs_core::gpu::maxwell_elcg::ElcgMode,
+    ),
+    i32,
+> {
+    use nv_rs_core::gpu::{
+        gm200_clock_gating::{elcg_mode_from_param, CgMode},
+        maxwell_elcg::ElcgMode,
+    };
+    if level == 0 || !runtime || chip != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200 {
+        return Ok((CgMode::Off, ElcgMode::Off));
+    }
+    // SAFETY: both take no arguments and only return a read-only module parameter.
+    let (cg, elcg) = unsafe { (nv_rs_gm200_cg(), nv_rs_gm200_elcg()) };
+    Ok((
+        CgMode::from_param(cg).ok_or(-22)?,
+        elcg_mode_from_param(elcg).ok_or(-22)?,
+    ))
+}
+
 #[inline(never)]
 fn run_first_open_stages(
     lease: &GpuLease,
@@ -2816,6 +2851,14 @@ const NOTE_GM107_GDDR5_APPLIED: u32 = 0x4c47_00bc;
 const NOTE_GM107_GDDR5_CONFIG0: u32 = 0x4c47_00bd;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GM107_GDDR5_RESTORE: u32 = 0x4c47_00be;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM200_CG_APPLIED: u32 = 0x4c47_0710;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM200_CG_RESTORE: u32 = 0x4c47_0711;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM200_ELCG_VALID: u32 = 0x4c47_0740;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM200_ELCG_RESTORE: u32 = 0x4c47_0742;
 /// `gp104_mclk_p0=1`: `gp104_mclk_check::Preflight::note_word`, or `u32::MAX` when the
 /// snapshot read failed.
 #[cfg(not(nv_rs_edu_guest))]
@@ -4352,6 +4395,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let pci = lease.pci_token();
     #[cfg(not(nv_rs_edu_guest))]
+    let (gm200_cg_mode, gm200_elcg_mode) = validated_gm200_cg(profile.id, level, runtime)?;
+    #[cfg(not(nv_rs_edu_guest))]
     let gm107_elcg_mode = if level != 0 && runtime && profile.id == ChipId::Gm107 {
         nv_rs_core::gpu::maxwell_elcg::ElcgMode::from_param(unsafe { nv_rs_gm107_elcg() })
             .ok_or(-22)?
@@ -5079,12 +5124,25 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 };
                 #[cfg(nv_rs_edu_guest)]
                 let gm107_gddr5_err: Option<i32> = None;
+                #[cfg(not(nv_rs_edu_guest))]
+                let (gm200_cg_slot, gm200_cg_err) = if profile.id == ChipId::Gm200 {
+                    match start_gm200_cg(pci, lease, pci_device, gm200_cg_mode, gm200_elcg_mode) {
+                        Ok(slot) => (slot, None),
+                        Err(err) => (None, Some(err)),
+                    }
+                } else {
+                    (None, None)
+                };
+                #[cfg(nv_rs_edu_guest)]
+                let gm200_cg_err: Option<i32> = None;
                 // The controller starts only with the GP104 PMU session up (its start leaves
                 // PGRAPH running, which the load signal reads); an earlier unfinished restore is
                 // finished either way.
                 #[cfg(not(nv_rs_edu_guest))]
                 let mut p4_clock = P4ClockSlot::start(lease, profile.id, pmu_i2c.is_some());
-                if let Some(err) = gm107_elcg_err.or(gm107_cg_err).or(gm107_gddr5_err) {
+                if let Some(err) =
+                    gm107_elcg_err.or(gm107_cg_err).or(gm107_gddr5_err).or(gm200_cg_err)
+                {
                     park_err = Some(err);
                 } else {
                     loop {
@@ -5171,6 +5229,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some(slot_idx) = gm107_elcg_saved {
                     if let Err(err) = restore_gm107_elcg(pci, lease, slot_idx) {
+                        park_err = park_err.or(Some(err));
+                    }
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(slot_idx) = gm200_cg_slot {
+                    if let Err(err) = restore_gm200_cg_slot(pci, lease, slot_idx) {
                         park_err = park_err.or(Some(err));
                     }
                 }
@@ -5310,6 +5374,258 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         Ok(())
     } else {
         Err(-95)
+    }
+}
+
+/// Clock-gating state of one GM200 die, kept until its registers are restored. An occupied slot
+/// owns one `THIS_MODULE` pin. `pending` without `saved` is a restore in progress.
+#[cfg(not(nv_rs_edu_guest))]
+struct Gm200CgRecoverySlot {
+    occupied: bool,
+    pending: bool,
+    ident: Gm107DieIdentity,
+    saved: Option<crate::ga10x_gsp::Heap<nv_rs_core::gpu::gm200_clock_gating::Gm200CgState>>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const EMPTY_GM200_CG_SLOT: Gm200CgRecoverySlot = Gm200CgRecoverySlot {
+    occupied: false,
+    pending: false,
+    ident: EMPTY_GM107_DIE_IDENTITY,
+    saved: None,
+};
+
+#[cfg(not(nv_rs_edu_guest))]
+struct Gm200CgRecoveryTable(core::cell::UnsafeCell<[Gm200CgRecoverySlot; 32]>);
+// SAFETY: `with_gm200_cg_slots` is the only access to the inner array and holds `GM107_CG_LOCK`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe impl Sync for Gm200CgRecoveryTable {}
+
+#[cfg(not(nv_rs_edu_guest))]
+static GM200_CG_RECOVERY: Gm200CgRecoveryTable =
+    Gm200CgRecoveryTable(core::cell::UnsafeCell::new([EMPTY_GM200_CG_SLOT; 32]));
+
+/// Runs `f` on the recovery slots under the clock-gating recovery lock that GM107 uses too.
+/// `f` must not sleep, free memory or take that lock.
+#[cfg(not(nv_rs_edu_guest))]
+fn with_gm200_cg_slots<R>(f: impl FnOnce(&mut [Gm200CgRecoverySlot; 32]) -> R) -> R {
+    let _lock = Gm107CgLockGuard::lock();
+    // SAFETY: `GM107_CG_LOCK` is held until return, so this is the only reference to the slots.
+    f(unsafe { &mut *GM200_CG_RECOVERY.0.get() })
+}
+
+/// Empties a slot whose registers hold their baseline and drops its module pin.
+#[cfg(not(nv_rs_edu_guest))]
+fn release_gm200_cg_slot(slot_idx: usize) {
+    let saved = with_gm200_cg_slots(|slots| {
+        let slot = &mut slots[slot_idx];
+        slot.occupied = false;
+        slot.pending = false;
+        slot.ident = EMPTY_GM107_DIE_IDENTITY;
+        slot.saved.take()
+    });
+    drop(saved);
+    gm107_cg_module_put();
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+type Gm200CgBaseline = crate::ga10x_gsp::Heap<nv_rs_core::gpu::gm200_clock_gating::Gm200CgState>;
+
+/// Claim the matching baseline under the lookup lock. The occupied, pending slot stays
+/// reserved for this restore until it releases the pin or puts the baseline back.
+#[cfg(not(nv_rs_edu_guest))]
+fn claim_gm200_cg_pending(
+    slots: &mut [Gm200CgRecoverySlot; 32],
+    ident: &Gm107DieIdentity,
+) -> Result<Option<(usize, Gm200CgBaseline)>, i32> {
+    let mut ambiguous = false;
+    for (idx, slot) in slots.iter_mut().enumerate() {
+        if !slot.occupied {
+            continue;
+        }
+        if gm107_die_matches(&slot.ident, ident) {
+            if !slot.pending {
+                return Err(-16);
+            }
+            return slot.saved.take().map(|saved| Some((idx, saved))).ok_or(-16);
+        }
+        ambiguous |= slot.pending && gm107_die_may_match_ambiguous(&slot.ident, ident);
+    }
+    if ambiguous {
+        Err(-5)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Starts opt-in GM200 clock gating once after runtime activation (stock divergence SD-2886).
+/// First restores what an earlier session of this die could not; while that fails, the start
+/// fails, so gated values are never saved as a baseline. Returns the recovery slot that
+/// [`restore_gm200_cg_slot`] takes at teardown, or `None` when no register was changed.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn start_gm200_cg(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    pci_device: u16,
+    cg_mode: nv_rs_core::gpu::gm200_clock_gating::CgMode,
+    elcg_mode: nv_rs_core::gpu::maxwell_elcg::ElcgMode,
+) -> Result<Option<usize>, i32> {
+    use nv_rs_core::gpu::gm200_clock_gating::{CgMode, Gm200CgState};
+    let enabled = cg_mode != CgMode::Off || elcg_mode.writes_hardware();
+    let any_pending = with_gm200_cg_slots(|slots| slots.iter().any(|slot| slot.pending));
+    if !enabled && !any_pending {
+        return Ok(None);
+    }
+    // SAFETY: `lease` is a live GPU lease owned by this active bring-up thread.
+    let ident = unsafe { lease.lock_register_io() }
+        .and_then(|mut guard| read_gm107_die_identity(pci, lease, &mut guard, pci_device));
+    let ident = match ident {
+        Ok(ident) => ident,
+        Err(err) => return if any_pending { Err(err) } else { Ok(None) },
+    };
+    let pending = with_gm200_cg_slots(|slots| claim_gm200_cg_pending(slots, &ident))?;
+    if let Some((slot_idx, saved)) = pending {
+        finish_gm200_cg_restore(pci, lease, slot_idx, saved)?;
+    }
+    // Without a unique identity a failed restore could not be matched to this die later.
+    if !enabled || !gm107_die_has_unique_id(&ident) {
+        return Ok(None);
+    }
+    // Get the save buffer, the module pin and the slot before touching any CG register, so a
+    // failure here leaves the hardware unchanged.
+    // SAFETY: all-zero is a valid `Gm200CgState`: integers, and an `ElcgSaved` as in
+    // `init_elcg_saved_zero`.
+    let Some(mut saved) = (unsafe { crate::ga10x_gsp::Heap::<Gm200CgState>::zeroed() }) else {
+        return Ok(None);
+    };
+    if !gm107_cg_module_get() {
+        return Ok(None);
+    }
+    let slot_idx = with_gm200_cg_slots(|slots| {
+        let idx = slots.iter().position(|slot| !slot.occupied)?;
+        slots[idx].occupied = true;
+        slots[idx].ident = ident;
+        Some(idx)
+    });
+    let Some(slot_idx) = slot_idx else {
+        gm107_cg_module_put();
+        return Ok(None);
+    };
+    if !apply_gm200_cg_session(pci, lease, cg_mode, elcg_mode, saved.get()) {
+        release_gm200_cg_slot(slot_idx);
+        return Ok(None);
+    }
+    with_gm200_cg_slots(|slots| slots[slot_idx].saved = Some(saved));
+    Ok(Some(slot_idx))
+}
+
+/// Writes the GM200 clock-gating registers and records them in `saved`. Returns whether any
+/// register was changed.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn apply_gm200_cg_session(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    cg_mode: nv_rs_core::gpu::gm200_clock_gating::CgMode,
+    elcg_mode: nv_rs_core::gpu::maxwell_elcg::ElcgMode,
+    saved: &mut nv_rs_core::gpu::gm200_clock_gating::Gm200CgState,
+) -> bool {
+    use nv_rs_core::gpu::gm200_clock_gating::{apply_blcg_slcg, CgMode};
+    // SAFETY: `lease` is a live GPU lease owned by this active bring-up thread.
+    let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
+        return false;
+    };
+    let cg_writes = apply_blcg_slcg(&mut g, cg_mode, &mut saved.cg);
+    if cg_mode != CgMode::Off {
+        // SAFETY: `pci` is the live `nv_rs_pci` token for this device.
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                NOTE_GM200_CG_APPLIED,
+                ((cg_mode as u32) << 16) | cg_writes,
+            );
+        }
+    }
+    let elcg = nv_rs_core::gpu::maxwell_elcg::apply_maxwell_elcg(&mut g, elcg_mode);
+    copy_elcg_saved(&mut saved.elcg, &elcg);
+    if elcg_mode.writes_hardware() {
+        // SAFETY: `pci` is the live `nv_rs_pci` token for this device.
+        unsafe { nv_rs_bringup_note(pci, NOTE_GM200_ELCG_VALID, elcg.valid_mask) };
+    }
+    cg_writes != 0 || elcg.valid_mask != 0 || elcg.idle0.is_some() || elcg.idle1.is_some()
+}
+
+/// Restores the registers recorded in a slot, at runtime teardown or at the next start of the
+/// same die (stock divergence SD-2886). If that fails, the slot keeps the baseline and its
+/// module pin for the next start.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_gm200_cg_slot(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    slot_idx: usize,
+) -> Result<(), i32> {
+    let saved = with_gm200_cg_slots(|slots| {
+        slots[slot_idx].pending = true;
+        slots[slot_idx].saved.take()
+    });
+    let Some(saved) = saved else {
+        return Err(-16);
+    };
+    finish_gm200_cg_restore(pci, lease, slot_idx, saved)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn finish_gm200_cg_restore(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    slot_idx: usize,
+    saved: Gm200CgBaseline,
+) -> Result<(), i32> {
+    let result = restore_gm200_cg_session(pci, lease, saved.as_ref());
+    if result.is_ok() {
+        drop(saved);
+        release_gm200_cg_slot(slot_idx);
+    } else {
+        with_gm200_cg_slots(|slots| slots[slot_idx].saved = Some(saved));
+    }
+    result
+}
+
+/// Writes back the saved GM200 ELCG and BLCG/SLCG values. Bit 31 of a note is a failure.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_gm200_cg_session(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    saved: &nv_rs_core::gpu::gm200_clock_gating::Gm200CgState,
+) -> Result<(), i32> {
+    // SAFETY: `lease` is a live GPU lease owned by this thread.
+    let mut g = unsafe { lease.lock_register_io() }?;
+    let (elcg_writes, elcg_failed) =
+        nv_rs_core::gpu::maxwell_elcg::restore_maxwell_elcg(&mut g, &saved.elcg);
+    let (cg_writes, cg_failed) =
+        nv_rs_core::gpu::gm200_clock_gating::restore_blcg_slcg(&mut g, &saved.cg);
+    drop(g);
+    // SAFETY: `pci` is the live `nv_rs_pci` token for this device.
+    unsafe {
+        nv_rs_bringup_note(
+            pci,
+            NOTE_GM200_ELCG_RESTORE,
+            elcg_writes | (u32::from(elcg_failed) << 31),
+        );
+        nv_rs_bringup_note(
+            pci,
+            NOTE_GM200_CG_RESTORE,
+            cg_writes | (u32::from(cg_failed) << 31),
+        );
+    }
+    if elcg_failed || cg_failed {
+        Err(-5)
+    } else {
+        Ok(())
     }
 }
 
@@ -7578,6 +7894,8 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     {
                         return Err(-22);
                     }
+                    #[cfg(not(nv_rs_edu_guest))]
+                    validated_gm200_cg(legacy_profile.id, level, runtime)?;
                     // The legacy pre-GSP path never reaches `run_first_open_stages`,
                     // so this is its only cold-open caller of the inventory. Without it
                     // `hardware_inventory=1` logs nothing on Maxwell or Pascal and
@@ -8793,6 +9111,131 @@ mod pm_verify_tests {
             assert_eq!(validated_gv100_cg(), Ok(value), "gv100_cg={value}");
         }
         fixture_gv100_cg_set(0);
+    }
+
+    /// Invalid `gm200_cg` / `gm200_elcg` values end a GM200 runtime start before any register
+    /// access; every other chip or start ignores the parameters.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gm200_cg_rejects_invalid_values_only_for_a_gm200_runtime_start() {
+        use super::validated_gm200_cg;
+        use nv_rs_core::gpu::{
+            gm200_clock_gating::CgMode, legacy_hal::chip::profile_for_chip, maxwell_elcg::ElcgMode,
+        };
+
+        unsafe extern "C" {
+            safe fn fixture_gm200_cg_set(cg: u32, elcg: u32);
+        }
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1200_0000, 0x17fd);
+        let lease = gpu.lease();
+        for (cg, elcg) in [(5, 0), (0, 5), (u32::MAX, u32::MAX)] {
+            fixture_gm200_cg_set(cg, elcg);
+            assert_eq!(validated_gm200_cg(ChipId::Gm200, 9, true), Err(-22));
+            for (chip, level, runtime) in [
+                (ChipId::Gm200, 0, true),
+                (ChipId::Gm200, 9, false),
+                (ChipId::Gm204, 9, true),
+            ] {
+                assert_eq!(
+                    validated_gm200_cg(chip, level, runtime),
+                    Ok((CgMode::Off, ElcgMode::Off))
+                );
+            }
+            // SAFETY: the fixture reads its isolated register access counter.
+            let before = unsafe { fixture_register_accesses() };
+            let started = super::boot_maxwell_pascal_pre_gsp_inner(
+                &lease,
+                profile_for_chip(ChipId::Gm200),
+                9,
+                true,
+                None,
+            );
+            assert_eq!(started, Err(-22));
+            // SAFETY: as above.
+            assert_eq!(unsafe { fixture_register_accesses() }, before);
+        }
+        fixture_gm200_cg_set(4, 4);
+        assert_eq!(
+            validated_gm200_cg(ChipId::Gm200, 9, true),
+            Ok((CgMode::AllPoweredBoth, ElcgMode::StockFirstEight))
+        );
+        fixture_gm200_cg_set(0, 0);
+    }
+
+    /// A teardown that cannot lock the registers, or restores them only in part, keeps the
+    /// baseline. The next start of the same die replays it before it saves a new one.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gm200_cg_keeps_the_baseline_until_a_restore_succeeds() {
+        use super::{restore_gm200_cg_slot, start_gm200_cg};
+        use nv_rs_core::gpu::{gm200_clock_gating::CgMode, maxwell_elcg::ElcgMode};
+
+        const DEVICE: u16 = 0x17fd;
+        const BLCG: u64 = 0x1c00;
+        const ELCG: u64 = 0x2_0200;
+        const ELCG_BASELINE: u32 = 0x2200_2254;
+        // SAFETY (both): the fixture exclusively owns this test's register map and counters.
+        let reg = |offset| unsafe { fixture_mmio_get(offset) };
+        let pins = || unsafe { fixture_module_pins() };
+        let board = || {
+            let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1200_0000, DEVICE);
+            // SAFETY: configure only this fixture's isolated MMIO map.
+            unsafe {
+                fixture_mmio_set(BLCG, 0x77);
+                fixture_mmio_set(ELCG, ELCG_BASELINE);
+            }
+            gpu
+        };
+
+        // The GPU goes away before teardown: the registers cannot be locked.
+        {
+            let gpu = board();
+            let lease = gpu.lease();
+            let before = pins();
+            let slot = start_gm200_cg(gpu.pci, &lease, DEVICE, CgMode::ActiveBlcg, ElcgMode::Off)
+                .unwrap()
+                .unwrap();
+            assert_eq!((reg(BLCG), pins()), (0x42, before + 1));
+            // SAFETY: the fixture owns this live GPU storage; marking it twice is harmless.
+            unsafe { gpu::nv_rs_gpu_mark_removed(gpu.raw) };
+            assert!(restore_gm200_cg_slot(gpu.pci, &lease, slot).is_err());
+            assert_eq!((reg(BLCG), pins()), (0x42, before + 1));
+        }
+
+        // The same die comes back still gated. A start with gating off restores it.
+        let gpu = board();
+        let lease = gpu.lease();
+        // SAFETY: configure only this fixture's isolated MMIO map.
+        unsafe { fixture_mmio_set(BLCG, 0x42) };
+        let pinned = pins();
+        let start = |cg, elcg| start_gm200_cg(gpu.pci, &lease, DEVICE, cg, elcg);
+        assert_eq!(start(CgMode::Off, ElcgMode::Off), Ok(None));
+        assert_eq!((reg(BLCG), pins() + 1), (0x77, pinned));
+
+        // A restore that fails in part stays pending, and no start gets past it.
+        let slot = start(CgMode::ActiveBlcg, ElcgMode::EnableAll).unwrap().unwrap();
+        assert_ne!(reg(ELCG), ELCG_BASELINE);
+        // SAFETY: configure only this fixture's isolated MMIO map.
+        unsafe { fixture_mmio_halt_on_write(ELCG, 0x100) };
+        assert_eq!(restore_gm200_cg_slot(gpu.pci, &lease, slot), Err(-5));
+        assert_eq!(pins(), pinned);
+
+        // Pause after lookup. A competing start cannot recover this die and free its
+        // slot for another GPU while the first caller holds the baseline.
+        let (claimed, saved) = super::with_gm200_cg_slots(|slots| {
+            let ident = slots[slot].ident;
+            super::claim_gm200_cg_pending(slots, &ident).unwrap().unwrap()
+        });
+        assert_eq!(claimed, slot);
+        assert_eq!(start(CgMode::Off, ElcgMode::Off), Err(-16));
+        assert!(super::with_gm200_cg_slots(|slots| slots[slot].occupied));
+        assert_eq!(pins(), pinned);
+        assert_eq!(super::finish_gm200_cg_restore(gpu.pci, &lease, claimed, saved), Err(-5));
+        // SAFETY: as above.
+        unsafe { fixture_mmio_halt_on_write(ELCG, 0) };
+        assert_eq!(start(CgMode::Off, ElcgMode::Off), Ok(None));
+        assert_eq!((reg(BLCG), reg(ELCG)), (0x77, ELCG_BASELINE));
+        assert_eq!(pins() + 1, pinned);
     }
 
     #[test]

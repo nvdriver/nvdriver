@@ -7196,6 +7196,16 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_detect_caller_lib_version` exported), `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_open`, `nv_rs_uvm_file_init(file, caller_version, len)`), `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_file_init`, `nv_rs_uvm_file_open_module`), `src/nvidia/kernel/rmapi_node.rs` (`negotiated_major_for_pid`), `src/nvidia/src/rmapi/node.rs` (`caller_lib_version_major`, `hint_caller_build_version`), `src/nvidia/src/rmapi/client.rs` (`caller_hint_major_supported`).
 - **Status:** open.
 
+### SD-2886: GM200 opt-in BLCG/SLCG/ELCG slot list, single-pass apply, PRI-fault skip, and baseline restore
+
+- **Stock:** 580.178.04 `nv-kernel.o_binary` (`_nv019186rm`, `_nv019184rm`, and GM200 BLCG/SLCG tables in `clock_gating_gm200_tables.rs`). Stock discovers active ELCG engine slots from the chip's `NV_PTOP_DEVICE_INFO` (`0x22700`, bits 29:26) table, applies ELCG in two passes (`_nv019186rm` init on all 24 slots, then `_nv019184rm` enable per discovered engine), writes registers unconditionally without PRI-fault filtering, disables ELCG around copy/graphics engine resets, and turns ELCG off (`_nv019184rm` disable / init state) on unload.
+- **nvdriver:** Opt-in `gm200_cg` / `gm200_elcg` (default `0`, no register I/O) applies the GM200 BLCG/SLCG tables and ELCG once after runtime activation. `gm200_elcg=4` enables a fixed leading list of 8 slots (`0..8`) and writes the init value to slots `8..24` in a single pass; BLCG and ELCG registers that read back a PRI fault word are skipped rather than overwritten; and teardown restores the registers the session wrote, in reverse order (saved ELCG originals, then SLCG `second` values, then saved BLCG originals). If a restore fails, the baseline and a module pin are kept, and the next start of the same die restores it first or fails. Gating stays off on a card with neither a PCI serial number nor readable UUID fuses, because a kept baseline could not be matched to it.
+- **Why:** Keeps the opt-in GM200 clock-gating path minimal, self-contained, and reversible on teardown before `NV_PTOP_DEVICE_INFO` engine-slot parsing and GM200 runtime engine resets exist in `master`.
+- **Stock's likely reason:** Guess: stock shares the ELCG enable/disable path across chips with differing engine layouts via `NV_PTOP_DEVICE_INFO` and toggles ELCG off around live engine resets so an idle-gated engine does not wedge during reset.
+- **Suspect it when:** A GM200 board with a different engine slot mask than `0..8` leaves an engine ungated under `gm200_elcg=4`, or a future GM200 runtime GR/CE reset path is added without disabling ELCG around the reset. Also when `rmmod` reports the module in use, or a GM200 start fails, after a clock-gating restore error.
+- **Code:** `src/nvidia/src/gpu/gm200_clock_gating.rs` (`elcg_mode_from_param`, comment `stock divergence SD-2886`), `src/nvidia/src/gpu/maxwell_elcg.rs` (`apply_maxwell_elcg`, `restore_maxwell_elcg`), `src/nvidia/kernel/adapter_start.rs` (`start_gm200_cg`, `restore_gm200_cg_slot`).
+- **Status:** open.
+
 ## FIFO method event on pre-GSP GPUs
 
 ### SD-221: `0x20800301` for `FIFO_EVENT_MTHD` records nothing on pre-GSP GPUs
