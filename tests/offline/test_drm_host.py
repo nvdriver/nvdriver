@@ -308,10 +308,10 @@ MOCK_HEADERS: dict[str, str] = {
         static inline void complete_all(struct completion *c) { c->done = 1; }
         static inline bool completion_done(struct completion *c) { return c->done != 0; }
         static inline void wait_for_completion(struct completion *c) { assert(c->done != 0); }
-        void mock_pump_zero_delay_dworks(void);
+        void mock_pump_for_completion(const struct completion *c);
         static inline unsigned long wait_for_completion_timeout(struct completion *c, unsigned long t) {
             if (!c->done)
-                mock_pump_zero_delay_dworks();
+                mock_pump_for_completion(c);
             return c->done ? (t ? t : 1UL) : 0UL;
         }
         static inline long wait_for_completion_interruptible_timeout(struct completion *c, unsigned long t) {
@@ -1150,6 +1150,8 @@ MOCK_HEADERS: dict[str, str] = {
             /* Workqueues */
             struct work_struct *last_queued_work;
             struct delayed_work *last_delayed_work;
+            struct delayed_work *held_dwork; /* its worker is blocked: the pump skips it */
+            bool pump_until_done; /* a completion wait runs works only until it is completed */
             bool run_work_inline;
 
             /* Pages */
@@ -1728,11 +1730,13 @@ MOCK_SUPPORT_C = textwrap.dedent(
         }
         return false;
     }
-    void mock_pump_zero_delay_dworks(void) {
+    static void pump_zero_delay_dworks_until(const struct completion *until) {
         for (int guard = 0; guard < 64; guard++) {
             struct delayed_work *run = NULL;
+            if (until && until->done)
+                break;
             for (int i = 0; i < g_pending_dwork_count; i++) {
-                if (g_pending_dwork_delays[i] == 0) {
+                if (g_pending_dwork_delays[i] == 0 && g_pending_dworks[i] != M.held_dwork) {
                     run = g_pending_dworks[i];
                     break;
                 }
@@ -1741,6 +1745,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
                 break;
             mock_run_delayed_work(run);
         }
+    }
+    void mock_pump_zero_delay_dworks(void) { pump_zero_delay_dworks_until(NULL); }
+    void mock_pump_for_completion(const struct completion *c) {
+        pump_zero_delay_dworks_until(M.pump_until_done ? c : NULL);
     }
     void mock_run_delayed_work(struct delayed_work *dwork) {
         assert(dwork != NULL && dwork->work.func != NULL);
@@ -4429,22 +4437,31 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(find_ioctl(drv, 0x16)(dev, &wait_a, &fp) == 0);
         assert(find_ioctl(drv, 0x16)(dev, &wait_b, &fp) == 0);
 
-        /* Fail context A with -ENOMEM once, queue both A and B on the shared drainer. */
+        /* RM stays busy (-EAGAIN) for context A, queue both A and B on the shared drainer. */
         M.semsurf_fail_index = 0;
-        M.semsurf_fail_rc = -ENOMEM;
-        M.semsurf_fail_remaining = 1;
+        M.semsurf_fail_rc = -EAGAIN;
+        M.semsurf_fail_remaining = 1000;
         M.usleep_calls = 0;
+        M.semsurf_advance_calls = 0;
         assert(dma_fence_signal(fence_a) == 0);
         assert(dma_fence_signal(fence_b) == 0);
         mock_pump_zero_delay_dworks();
 
-        /* B finished immediately with zero sleeps; A backed off onto its own delayed work. */
-        assert(M.usleep_calls == 0);
+        /* One try each and zero sleeps: B finished, A backed off onto its own delayed work. */
+        assert(M.usleep_calls == 0 && M.semsurf_advance_calls == 2);
         assert(M.last_semsurf_signaled_val == 31);
         assert(mock_pending_dwork_count() == 1);
         assert(mock_pending_dwork_delay(0) > 0);
 
+        /* Still busy: every run of A's retry work tries once and arms the next one. */
+        for (int i = 0; i < 30; i++) {
+            mock_run_delayed_work(M.last_delayed_work);
+            assert(M.usleep_calls == 0 && M.semsurf_advance_calls == 3 + i);
+            assert(mock_pending_dwork_count() == 1 && mock_pending_dwork_delay(0) > 0);
+        }
+
         /* Trigger A's delayed retry work: succeeds now and clears pending work. */
+        M.semsurf_fail_remaining = 0;
         mock_run_delayed_work(M.last_delayed_work);
         assert(M.last_semsurf_signaled_val == 11);
         assert(mock_pending_dwork_count() == 0);
@@ -4549,6 +4566,60 @@ TEST_HARNESS_C = textwrap.dedent(
         mock_drm_assert_clean();
     }
 
+    /* The put of a zapped object can be its last and then wait for a GPU removal. It runs on its own work: while
+     * that one is blocked, the bounded BAR1 revoke of another object still completes. Module exit runs the puts. */
+    static void test_gem_zap_put_does_not_block_revoke(void)
+    {
+        mock_drm_reset();
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x307u;
+        M.run_work_inline = false;
+        assert(mock_drm_module_init() == 0);
+        struct drm_device *dev = M.registered_devs[0];
+        struct drm_driver *drv = M.captured_driver;
+
+        struct file f1 = { .refs = 1 };
+        struct drm_file fp;
+        memset(&fp, 0, sizeof(fp));
+        fp.filp = &f1;
+        assert(drv->open(dev, &fp) == 0);
+
+        M.alloc_vidmem = true;
+        M.alloc_bar1_phys = 0xe3000000ULL;
+        struct uapi_alloc_nvkms ap_a = { .memory_size = PAGE_SIZE, .block_linear = 0 };
+        struct uapi_alloc_nvkms ap_b = { .memory_size = PAGE_SIZE, .block_linear = 0 };
+        assert(find_ioctl(drv, 0x0b)(dev, &ap_a, &fp) == 0 && ap_a.handle > 0);
+        struct nv_rs_kms_memory *mem_a = M.last_alloc_mem;
+        assert(find_ioctl(drv, 0x0b)(dev, &ap_b, &fp) == 0 && ap_b.handle > 0);
+        struct nv_rs_kms_memory *mem_b = M.last_alloc_mem;
+
+        /* A's revoke returns with the put still queued; block the worker that would run it. */
+        int pending_before = mock_pending_dwork_count();
+        int frees_before = M.free_mem_calls;
+        M.pump_until_done = true;
+        zap_mem_bar1_revokers(mem_a);
+        assert(mock_pending_dwork_count() == pending_before + 1);
+        M.held_dwork = M.last_delayed_work;
+
+        /* The queued put now holds A's last reference. */
+        close_handle(&fp, ap_a.handle);
+        assert(M.free_mem_calls == frees_before);
+
+        /* B's bounded revoke completes (zap_mem_bar1_revokers asserts its result) without A's put. */
+        int zaps_before = M.unmap_range_calls;
+        zap_mem_bar1_revokers(mem_b);
+        assert(M.unmap_range_calls > zaps_before);
+        assert(M.free_mem_calls == frees_before);
+        assert(mock_pending_dwork_count() == pending_before + 1);
+        close_handle(&fp, ap_b.handle);
+        assert(M.free_mem_calls == frees_before);
+
+        drv->postclose(dev, &fp);
+        mock_drm_module_exit();
+        assert(mock_pending_dwork_count() == 0);
+        mock_drm_assert_clean();
+    }
+
     int main(int argc, char **argv)
     {
         char buf[64] = { 0 };
@@ -4579,6 +4650,8 @@ TEST_HARNESS_C = textwrap.dedent(
             test_semsurf_retry_isolated_per_context();
         else if (strcmp(name, "vidmem_put_exit") == 0)
             test_vidmem_deferred_put_drained_on_exit();
+        else if (strcmp(name, "zap_put_isolated") == 0)
+            test_gem_zap_put_does_not_block_revoke();
         else {
             fprintf(stderr, "unknown test case: %s\n", name);
             return 2;
@@ -4681,6 +4754,9 @@ class DrmHostTests(unittest.TestCase):
 
     def test_vidmem_deferred_put_drained_on_exit(self) -> None:
         self._run_case("vidmem_put_exit")
+
+    def test_gem_zap_put_does_not_block_revoke(self) -> None:
+        self._run_case("zap_put_isolated")
 
 
 if __name__ == "__main__":

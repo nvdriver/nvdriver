@@ -59,6 +59,7 @@ class TestDrmSemsurfRefcount(unittest.TestCase):
         source = DRM_SOURCE.read_text(encoding="utf-8")
         funcs = "\n".join(
             [
+                extract_function(source, "static void nv_rs_take_work_list("),
                 extract_function(source, "static void nv_rs_semsurf_put_wcb("),
                 extract_function(source, "static void nv_rs_semsurf_queue_signal_wcb("),
                 extract_function(source, "static void nv_rs_semsurf_schedule_ctx_retry_locked("),
@@ -96,6 +97,7 @@ struct completion { bool done; };
 #define WRITE_ONCE(x, v) (__atomic_store_n(&(x), (v), __ATOMIC_RELAXED))
 #define lockdep_assert_held(m) ((void)(m))
 #define mutex_lock(m) ((void)(m))
+#define mutex_trylock(m) ((void)(m), !mock_mutex_busy)
 #define mutex_unlock(m) ((void)(m))
 #define spin_lock(l) do { *(l) = 1; } while (0)
 #define spin_unlock(l) do { *(l) = 0; } while (0)
@@ -121,6 +123,7 @@ static inline bool list_empty(const struct list_head *h) { return h->next == h; 
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
     n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n;
 }
+static inline void list_add(struct list_head *n, struct list_head *h) { list_add_tail(n, h->next); }
 static inline void list_del_init(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev; INIT_LIST_HEAD(e);
 }
@@ -209,6 +212,7 @@ static int mock_signal_calls = 0;
 static int mock_eagain_budget = 0;
 static int mock_signal_rc = 0;
 static int mock_fail_once_rc = 0;
+static bool mock_mutex_busy = false; /* fence_signal_mutex is held by an ioctl */
 static u64 signaled_log[8];
 static int signaled_log_n = 0;
 
@@ -329,10 +333,18 @@ int main(void) {
     assert(!list_empty(&wcb->signal_work_link) && wcb->refs.refs == 2);
     assert(mock_signal_calls == 0 && gem.base.refs == 2 && mod_refs == 1 && fence.refs == 1);
 
-    /* 2. Transient -EAGAIN retries in the drainer and succeeds; all refs drop cleanly. */
+    /* 2. Transient -EAGAIN: the drainer tries once and leaves the rest to the context's retry work, which
+     *    tries once per run; all refs drop cleanly. */
     mock_eagain_budget = 2;
     run_dwork(&nv_rs_semsurf_signal_dwork);
+    assert(mock_signal_calls == 1 && signaled_log_n == 0);
+    assert(gem.fence_signal_retry_armed && gem.fence_signal_retry_dwork.delay == 1);
+    assert(wcb->refs.refs == 1 && gem.base.refs == 3);
+    run_dwork(&gem.fence_signal_retry_dwork);
+    assert(mock_signal_calls == 2 && signaled_log_n == 0 && gem.fence_signal_retry_armed);
+    run_dwork(&gem.fence_signal_retry_dwork);
     assert(mock_signal_calls == 3 && signaled_log_n == 1 && signaled_log[0] == 99);
+    assert(!gem.fence_signal_retry_armed && !gem.fence_signal_retry_dwork.pending);
     assert(list_empty(&gem.fence_signal_list) && list_empty(&nv_rs_signal_work_list));
     assert(!nv_rs_semsurf_signal_dwork.pending);
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
@@ -367,8 +379,10 @@ int main(void) {
     nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
     in_atomic_ctx = false;
     assert(nv_rs_semsurf_signal_dwork.pending);
-    /* Inline -ENOENT path drains pending first, then signals val=1. */
-    nv_rs_semsurf_drain_pending(&gem);
+    /* Inline -ENOENT path drains pending first, waiting for a busy RM in place, then signals val=1. */
+    mock_eagain_budget = 2;
+    nv_rs_semsurf_drain_pending(&gem, true);
+    assert(!gem.fence_signal_retry_armed);
     assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 0, 1) == 0);
     assert(signaled_log_n == 2 && signaled_log[0] == 5 && signaled_log[1] == 1);
     /* The drainer runs later on an empty FIFO and drops its link ref cleanly. */
@@ -460,9 +474,9 @@ int main(void) {
     assert(mock_signal_calls == 0);
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
-    /* 10. One context backing off does not hold up another: ctx A's -ENOMEM arms only A's retry
-     *     work, and the same drainer run still signals ctx B. */
-    {
+    /* 10. One context backing off does not hold up another: ctx A's -ENOMEM or -EAGAIN arms only A's
+     *     retry work after one try, and the same drainer run still signals ctx B. */
+    for (int i = 0; i < 2; i++) {
         struct nv_rs_gem_object gem_b;
         struct nv_rs_semsurf_wait_cb *wa, *wb;
 
@@ -479,9 +493,10 @@ int main(void) {
         wb = alloc_wcb(&gem_b, &ss, &fence, 602);
         nv_rs_semsurf_wait_cb_fn(&fence, &wa->cb);
         nv_rs_semsurf_wait_cb_fn(&fence, &wb->cb);
-        mock_fail_once_rc = -ENOMEM; /* Only ctx A's advance fails. */
+        mock_signal_calls = 0;
+        mock_fail_once_rc = i ? -EAGAIN : -ENOMEM; /* Only ctx A's advance fails. */
         run_dwork(&nv_rs_semsurf_signal_dwork);
-        assert(signaled_log_n == 1 && signaled_log[0] == 602);
+        assert(mock_signal_calls == 2 && signaled_log_n == 1 && signaled_log[0] == 602);
         assert(gem.fence_signal_retry_armed && !gem_b.fence_signal_retry_armed);
         assert(!gem_b.fence_signal_retry_dwork.pending && gem_b.base.refs == 1);
         run_dwork(&gem.fence_signal_retry_dwork);
@@ -489,6 +504,37 @@ int main(void) {
         assert(gem.base.refs == 1 && gem_b.base.refs == 1);
         assert(mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
     }
+
+    /* 11. A deferred advance stays ahead of the later ones of its context. */
+    {
+        struct nv_rs_semsurf_wait_cb *w1, *w2;
+
+        signaled_log_n = 0;
+        w1 = alloc_wcb(&gem, &ss, &fence, 701);
+        w2 = alloc_wcb(&gem, &ss, &fence, 702);
+        nv_rs_semsurf_wait_cb_fn(&fence, &w1->cb);
+        nv_rs_semsurf_wait_cb_fn(&fence, &w2->cb);
+        mock_fail_once_rc = -EAGAIN;
+        run_dwork(&nv_rs_semsurf_signal_dwork);
+        assert(signaled_log_n == 2 && signaled_log[0] == 701 && signaled_log[1] == 702);
+        run_dwork(&gem.fence_signal_retry_dwork); /* Armed by the first try, finds an empty FIFO. */
+        assert(signaled_log_n == 2 && !gem.fence_signal_retry_armed);
+        assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
+    }
+
+    /* 12. An ioctl that holds fence_signal_mutex does not block the shared drainer: the context's retry
+     *     work signals instead. */
+    signaled_log_n = 0;
+    wcb = alloc_wcb(&gem, &ss, &fence, 801);
+    nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
+    mock_mutex_busy = true;
+    run_dwork(&nv_rs_semsurf_signal_dwork);
+    mock_mutex_busy = false;
+    assert(signaled_log_n == 0 && !list_empty(&gem.fence_signal_list) && wcb->refs.refs == 1);
+    assert(gem.fence_signal_retry_armed && gem.fence_signal_retry_dwork.delay == 1);
+    run_dwork(&gem.fence_signal_retry_dwork);
+    assert(signaled_log_n == 1 && signaled_log[0] == 801 && !gem.fence_signal_retry_armed);
+    assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
     return 0;
 }
 """
@@ -510,6 +556,7 @@ int main(void) {
                 "static bool nv_rs_cancel_pending_waits(struct nv_rs_gem_object *match_ctx);",
                 "static void nv_rs_semsurf_drop_queued(struct nv_rs_gem_object *ctx_gem);",
                 "static void nv_rs_drain_semsurf_signal_work_for_ctx(struct nv_rs_gem_object *ctx_gem);",
+                extract_function(source, "static void nv_rs_take_work_list("),
                 extract_function(source, "static int nv_rs_gem_open_object("),
                 extract_function(source, "static void nv_rs_gem_close_object("),
                 extract_function(source, "static void nv_rs_fence_release_drain_fn("),
@@ -593,6 +640,7 @@ struct completion { bool done; };
 #define spin_unlock_irqrestore(l, f) do { *(l) = 0; (void)(f); } while (0)
 #define lockdep_assert_held(m) ((void)(m))
 #define mutex_lock(m) ((void)(m))
+#define mutex_trylock(m) ((void)(m), true)
 #define mutex_unlock(m) ((void)(m))
 #define atomic_read(p) (*(p))
 #define atomic_set(p, v) do { *(p) = (v); } while (0)
@@ -618,6 +666,7 @@ static inline bool list_empty(const struct list_head *h) { return h->next == h; 
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
     n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n;
 }
+static inline void list_add(struct list_head *n, struct list_head *h) { list_add_tail(n, h->next); }
 static inline void list_del_init(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev; INIT_LIST_HEAD(e);
 }
@@ -1621,6 +1670,7 @@ int main(void) {
                 "static bool nv_rs_cancel_pending_waits(struct nv_rs_gem_object *match_ctx);",
                 "static void nv_rs_semsurf_drop_queued(struct nv_rs_gem_object *ctx_gem);",
                 "static void nv_rs_drain_semsurf_signal_work_for_ctx(struct nv_rs_gem_object *ctx_gem);",
+                extract_function(source, "static void nv_rs_take_work_list("),
                 extract_function(source, "static int nv_rs_gem_open_object("),
                 extract_function(source, "static void nv_rs_gem_close_object("),
                 extract_function(source, "static void nv_rs_fence_release_drain_fn("),
@@ -1707,6 +1757,7 @@ static inline void mutex_lock(struct mutex *mx) {
         g_on_mutex_lock(mx);
     pthread_mutex_lock(&mx->m);
 }
+#define mutex_trylock(mx) (pthread_mutex_trylock(&(mx)->m) == 0)
 #define mutex_unlock(mx) pthread_mutex_unlock(&(mx)->m)
 #define atomic_read(p) atomic_load(p)
 #define atomic_set(p, v) atomic_store((p), (v))
@@ -1755,6 +1806,7 @@ static inline bool list_empty(const struct list_head *h) { return h->next == h; 
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
     n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n;
 }
+static inline void list_add(struct list_head *n, struct list_head *h) { list_add_tail(n, h->next); }
 static inline void list_del_init(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev; INIT_LIST_HEAD(e);
 }

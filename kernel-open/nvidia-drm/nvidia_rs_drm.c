@@ -652,6 +652,19 @@ static void nv_rs_semsurf_ctx_retry_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_semsurf_signal_dwork, nv_rs_semsurf_signal_drain_fn);
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_fbdev_vmap_wq);
 
+/* Moves everything queued on a shared drainer's list to `batch`. Producers add an item and queue the drainer's
+ * delayed_work under `lock`, and the work is no longer pending once it runs, so an item added after this splice
+ * queues another run by itself: a drainer never has to look at its list again. */
+static void nv_rs_take_work_list(spinlock_t *lock, struct list_head *list,
+				 struct list_head *batch)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(lock, flags);
+	list_splice_init(list, batch);
+	spin_unlock_irqrestore(lock, flags);
+}
+
 struct nv_rs_semsurf_wait_cb {
 	struct dma_fence_cb cb;
 	struct list_head node;
@@ -896,6 +909,10 @@ static LIST_HEAD(nv_rs_gem_zap_list);
 static bool nv_rs_gem_zap_ready;
 static void nv_rs_gem_zap_drain_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_gem_zap_dwork, nv_rs_gem_zap_drain_fn);
+/* Finished zaps whose GEM reference is still to be dropped (protected by nv_rs_gem_zap_lock). */
+static LIST_HEAD(nv_rs_gem_zap_put_list);
+static void nv_rs_gem_zap_put_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_gem_zap_put_dwork, nv_rs_gem_zap_put_fn);
 
 struct nv_rs_gem_zap_work {
 	struct list_head link;
@@ -914,32 +931,41 @@ static void nv_rs_gem_zap_drain_fn(struct work_struct *work)
 	LIST_HEAD(batch);
 	struct nv_rs_gem_zap_work *zw, *tmp;
 	unsigned long flags;
-	bool requeue;
 
 	(void)work;
-	spin_lock_irqsave(&nv_rs_gem_zap_lock, flags);
-	list_splice_init(&nv_rs_gem_zap_list, &batch);
-	spin_unlock_irqrestore(&nv_rs_gem_zap_lock, flags);
+	nv_rs_take_work_list(&nv_rs_gem_zap_lock, &nv_rs_gem_zap_list, &batch);
 
 	list_for_each_entry_safe(zw, tmp, &batch, link) {
 		struct nv_rs_gem_object *nv_gem = to_nv_gem(zw->obj);
 
-		list_del_init(&zw->link);
 		spin_lock_irqsave(&nv_rs_gem_zap_lock, flags);
 		if (nv_gem->pending_zap == zw)
 			nv_gem->pending_zap = NULL;
 		spin_unlock_irqrestore(&nv_rs_gem_zap_lock, flags);
 		nv_rs_gem_zap_mappings(zw->obj);
 		complete(&zw->done);
+		/* The last put can wait for the GPU's removal (nv_rs_gem_free_object), so it must not run
+		 * here, where the bounded revoke of another object may be waiting for its turn. */
+		spin_lock_irqsave(&nv_rs_gem_zap_lock, flags);
+		list_move_tail(&zw->link, &nv_rs_gem_zap_put_list);
+		queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_gem_zap_put_dwork, 0);
+		spin_unlock_irqrestore(&nv_rs_gem_zap_lock, flags);
+	}
+}
+
+static void nv_rs_gem_zap_put_fn(struct work_struct *work)
+{
+	LIST_HEAD(batch);
+	struct nv_rs_gem_zap_work *zw, *tmp;
+
+	(void)work;
+	nv_rs_take_work_list(&nv_rs_gem_zap_lock, &nv_rs_gem_zap_put_list, &batch);
+
+	list_for_each_entry_safe(zw, tmp, &batch, link) {
+		list_del_init(&zw->link);
 		drm_gem_object_put(zw->obj);
 		kref_put(&zw->ref, nv_rs_gem_zap_free);
 	}
-
-	spin_lock_irqsave(&nv_rs_gem_zap_lock, flags);
-	requeue = !list_empty(&nv_rs_gem_zap_list);
-	spin_unlock_irqrestore(&nv_rs_gem_zap_lock, flags);
-	if (requeue)
-		queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_gem_zap_dwork, 0);
 }
 
 static int nv_rs_gem_zap_mappings_bounded(struct drm_gem_object *obj,
@@ -2820,13 +2846,9 @@ static void nv_rs_fence_release_drain_fn(struct work_struct *work)
 {
 	LIST_HEAD(batch);
 	struct nv_rs_semsurf_fence *nf, *tmp;
-	unsigned long flags;
-	bool requeue;
 
 	(void)work;
-	spin_lock_irqsave(&nv_rs_fence_release_lock, flags);
-	list_splice_init(&nv_rs_fence_release_list, &batch);
-	spin_unlock_irqrestore(&nv_rs_fence_release_lock, flags);
+	nv_rs_take_work_list(&nv_rs_fence_release_lock, &nv_rs_fence_release_list, &batch);
 
 	list_for_each_entry_safe(nf, tmp, &batch, release_link) {
 		list_del_init(&nf->release_link);
@@ -2837,12 +2859,6 @@ static void nv_rs_fence_release_drain_fn(struct work_struct *work)
 		dma_fence_free(&nf->base);
 		module_put(THIS_MODULE);
 	}
-
-	spin_lock_irqsave(&nv_rs_fence_release_lock, flags);
-	requeue = !list_empty(&nv_rs_fence_release_list);
-	spin_unlock_irqrestore(&nv_rs_fence_release_lock, flags);
-	if (requeue)
-		queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_fence_release_dwork, 0);
 }
 
 static void nv_rs_fence_release(struct dma_fence *fence)
@@ -3651,7 +3667,9 @@ static int nv_rs_semsurf_signal_retry(struct nv_rs_gem_object *ctx_gem,
 	return rc;
 }
 
-static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem)
+/* `may_wait`: the ioctl retries a busy RM in place, so that its own advance stays behind the queued ones. The workers
+ * try once and leave a busy RM to the context's retry work. */
+static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem, bool may_wait)
 {
 	lockdep_assert_held(&ctx_gem->fence_signal_mutex);
 	for (;;) {
@@ -3674,15 +3692,21 @@ static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem)
 		if (!wcb)
 			break;
 		if (!drop_only) {
-			rc = nv_rs_semsurf_signal_retry(ctx_gem, wcb->semsurf, wcb->index,
-							wcb->pre_wait_value,
-							wcb->post_wait_value);
+			if (may_wait)
+				rc = nv_rs_semsurf_signal_retry(ctx_gem, wcb->semsurf, wcb->index,
+								wcb->pre_wait_value,
+								wcb->post_wait_value);
+			else
+				rc = nv_rs_kms_semsurf_advance(wcb->semsurf, wcb->index,
+							       wcb->pre_wait_value,
+							       wcb->post_wait_value);
 			nv_rs_trace_semsurf(NV_RS_SEMSURF_WAIT_FIRE, ctx_gem->fence_ctx_id, wcb->index,
 					    wcb->post_wait_value, 0, rc);
 			if (rc == -ENOMEM || rc == -EAGAIN) {
 				/* Keep the list ref until registration succeeds or last
 				 * close drains it. Retry on this context's own delayed
-				 * work so backoff never delays other contexts. */
+				 * work so backoff never delays other contexts, and from the
+				 * head of the FIFO so later advances stay behind this one. */
 				unsigned int delay = READ_ONCE(wcb->retry_us);
 				unsigned int next_delay = !delay ? 1000U
 							: (delay < 8000U ? delay * 2 : 16000U);
@@ -3691,7 +3715,7 @@ static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem)
 				if (!ctx_gem->fence_ctx_closing && !nv_rs_drm_exiting &&
 				    ctx_gem->fence_ctx_gen == wcb->ctx_gen) {
 					WRITE_ONCE(wcb->retry_us, next_delay);
-					list_add_tail(&wcb->node, &ctx_gem->fence_signal_list);
+					list_add(&wcb->node, &ctx_gem->fence_signal_list);
 					nv_rs_semsurf_schedule_ctx_retry_locked(ctx_gem, next_delay);
 					spin_unlock_irqrestore(&ctx_gem->fence_signal_lock, flags);
 					return;
@@ -3721,7 +3745,7 @@ static void nv_rs_semsurf_ctx_retry_fn(struct work_struct *work)
 	spin_unlock_irqrestore(&nv_rs_signal_work_lock, flags);
 
 	mutex_lock(&ctx_gem->fence_signal_mutex);
-	nv_rs_semsurf_drain_pending(ctx_gem);
+	nv_rs_semsurf_drain_pending(ctx_gem, false);
 	mutex_unlock(&ctx_gem->fence_signal_mutex);
 	drm_gem_object_put(&ctx_gem->base);
 }
@@ -3731,28 +3755,26 @@ static void nv_rs_semsurf_signal_drain_fn(struct work_struct *work)
 	LIST_HEAD(batch);
 	struct nv_rs_semsurf_wait_cb *wcb, *tmp;
 	unsigned long flags;
-	bool requeue;
 
 	(void)work;
-	spin_lock_irqsave(&nv_rs_signal_work_lock, flags);
-	list_splice_init(&nv_rs_signal_work_list, &batch);
-	spin_unlock_irqrestore(&nv_rs_signal_work_lock, flags);
+	nv_rs_take_work_list(&nv_rs_signal_work_lock, &nv_rs_signal_work_list, &batch);
 
 	list_for_each_entry_safe(wcb, tmp, &batch, signal_work_link) {
 		struct nv_rs_gem_object *ctx_gem = wcb->ctx_gem;
 
 		list_del_init(&wcb->signal_work_link);
-		mutex_lock(&ctx_gem->fence_signal_mutex);
-		nv_rs_semsurf_drain_pending(ctx_gem);
-		mutex_unlock(&ctx_gem->fence_signal_mutex);
+		if (mutex_trylock(&ctx_gem->fence_signal_mutex)) {
+			nv_rs_semsurf_drain_pending(ctx_gem, false);
+			mutex_unlock(&ctx_gem->fence_signal_mutex);
+		} else {
+			/* An ioctl may hold the mutex while it waits for a busy RM: only this context
+			 * waits for it, on its own retry work. */
+			spin_lock_irqsave(&ctx_gem->fence_signal_lock, flags);
+			nv_rs_semsurf_schedule_ctx_retry_locked(ctx_gem, 1000U);
+			spin_unlock_irqrestore(&ctx_gem->fence_signal_lock, flags);
+		}
 		nv_rs_semsurf_put_wcb(wcb);
 	}
-
-	spin_lock_irqsave(&nv_rs_signal_work_lock, flags);
-	requeue = !list_empty(&nv_rs_signal_work_list);
-	spin_unlock_irqrestore(&nv_rs_signal_work_lock, flags);
-	if (requeue)
-		queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_semsurf_signal_dwork, 0);
 }
 
 static void nv_rs_semsurf_wait_cb_fn(struct dma_fence *fence,
@@ -4895,7 +4917,7 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 		/* Input fence is already signaled; flush any older queued
 		 * signals for this context first so inline completion stays ordered. */
 		mutex_lock(&ctx_gem->fence_signal_mutex);
-		nv_rs_semsurf_drain_pending(ctx_gem);
+		nv_rs_semsurf_drain_pending(ctx_gem, true);
 		if (READ_ONCE(ctx_gem->fence_ctx_closing) ||
 		    READ_ONCE(ctx_gem->fence_ctx_gen) != ctx_gen ||
 		    nv_rs_drm_exiting) {
@@ -8346,6 +8368,8 @@ static int __init nv_rs_drm_init(void)
 			spin_unlock_irqrestore(&nv_rs_gem_zap_lock, flags);
 			while (flush_delayed_work(&nv_rs_gem_zap_dwork))
 				;
+			while (flush_delayed_work(&nv_rs_gem_zap_put_dwork))
+				;
 			nv_rs_drain_semsurf_signal_work_for_ctx(NULL);
 			while (flush_delayed_work(&nv_rs_fence_release_dwork))
 				;
@@ -8425,6 +8449,9 @@ static void __exit nv_rs_drm_exit(void)
 	while (flush_delayed_work(&nv_rs_fence_release_dwork))
 		;
 	while (flush_delayed_work(&nv_rs_gem_zap_dwork))
+		;
+	/* After the zaps: each of them leaves its put here. */
+	while (flush_delayed_work(&nv_rs_gem_zap_put_dwork))
 		;
 #ifdef NV_RS_GPL_RCU
 	rcu_barrier();
