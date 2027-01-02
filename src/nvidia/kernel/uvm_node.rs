@@ -17734,7 +17734,16 @@ mod tests {
                         assert_eq!(read_pte(find_tree(token).unwrap(), BASE), old);
                         assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &block), Ok(status::OK));
                     }
-                    for (handle, owner, kind) in [(6, GPU, 1), (7, PEER, 6), (8, PEER, 8), (9, PEER, 9)] {
+                    // LEGACY has no GSP-RM session, so its Volta kinds reach the check untranslated.
+                    const LEGACY: u32 = 0x300;
+                    for (handle, owner, kind) in [
+                        (6, GPU, 1),
+                        (7, PEER, 6),
+                        (8, PEER, 8),
+                        (9, PEER, 9),
+                        (10, LEGACY, 0xfe),
+                        (11, LEGACY, 0xca),
+                    ] {
                         let mem = pin(handle, owner, kind);
                         assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &attrs), Ok(status::OK));
                     }

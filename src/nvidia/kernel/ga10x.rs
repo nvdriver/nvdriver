@@ -2813,10 +2813,19 @@ impl Ga10xGpu {
         ).bytes
     }
 
-    /// GB20x: preserve the existing generic memory-kind policy.
-    pub fn gmk_only_kinds(&self) -> bool {
-        use nv_rs_core::gpu::gsp_resource_profile::MemoryKinds;
-        MemoryKinds::for_existing_boot(self.boot_id()) == MemoryKinds::GenericOnly
+    /// PTE kind architecture for this GSP-RM GPU (`g_mem_mgr_nvoc.c:924-1044`):
+    /// discrete Blackwell 2 (`GB202`/`GB203`/`GB205`/`GB206`/`GB207`) uses GMK-only kinds,
+    /// integrated Blackwell 2 (`GB20B`/`GB20C`) keeps `Z16`/`S8` plus GMK, and Turing..Blackwell 1
+    /// use the full Turing Z/S + GMK table.
+    pub fn pte_kind_arch(&self) -> nv_rs_core::rmapi::memory::PteKindArch {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        use nv_rs_core::rmapi::memory::PteKindArch;
+        match self.boot_id().profile() {
+            Some(p) if p.family == ArchFamily::Blackwell2 => {
+                PteKindArch::for_blackwell2_impl(u32::from(p.boot42_impl))
+            }
+            _ => PteKindArch::Turing,
+        }
     }
 
     /// Returns `(gpfifo_channel_class, ce_copy_class)` for internal CE scrubbing across all

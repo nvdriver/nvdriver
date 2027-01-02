@@ -17634,7 +17634,8 @@ pub(crate) fn check_uvm_kinds(
                 gsp.boot_id = BootId::from_pmc_boot(boot0, boot0);
                 crate::ga10x::with_test_control_gpu(target, gsp, || {
                     let gpu = crate::ga10x::get(target).unwrap();
-                    gpu.mem.v3 = gpu.gmk_only_kinds();
+                    gpu.mem.v3 =
+                        gpu.pte_kind_arch() == nv_rs_core::rmapi::memory::PteKindArch::Blackwell2Gmk;
                     check(cases, 0);
                     check(&[(VOLTA, system(1), Some(6))], 1);
                 });
@@ -23365,7 +23366,8 @@ pub(crate) unsafe fn undo_mapped(moved: &nv_rs_core::rmapi::gpu::MappedMove, pin
 pub(crate) unsafe fn rewrite_rm_mapped(moved: &nv_rs_core::rmapi::gpu::MappedMove, pins: &MappedPins) -> (bool, bool) {
     let source = &moved.source;
     let rewrite = || {
-        let node = unsafe { RMAPI_NODE_PTR.as_ref() };
+        // SAFETY: The caller holds the node lock and each rewrite releases its borrow before undo or retry.
+        let node = unsafe { RMAPI_NODE_PTR.as_mut() };
         node.is_some_and(|node| crate::gsp_route::rewrite_dma_maps(node, source.gpu, source.client, source.handle))
     };
     let done = rewrite();
@@ -26357,6 +26359,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
         }
         let node = &mut *node;
         node.classes.memory.unpin_export(gpu, backing);
+        if !node.classes.memory.has_backing_ref(gpu, backing) {
+            node.classes.memory.clear_force_compressed_map(gpu, backing);
+        }
         #[cfg(not(nv_rs_edu_guest))]
         nv_rs_core::rmapi::channel::release_video_if_unreferenced(
             &mut node.classes.memory,

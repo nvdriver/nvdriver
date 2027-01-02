@@ -377,8 +377,17 @@ fn a_request_that_may_not_wait_leaves_everything_as_it_was() {
     let mut block = video_block();
     let mut ask = |table: &mut memory::Table, engine: &mut Scripted, wait: &mut gpu::ScrubWait| {
         let geom = memory::PageGeometry::V2_DEFAULT;
-        gpu::grant_video(table, engine, 7, &mut block, &region(), false, geom, wait)
-            .map_err(|st| (st, block == video_block()))
+        gpu::grant_video(
+            table,
+            engine,
+            7,
+            &mut block,
+            &region(),
+            memory::PteKindArch::Legacy,
+            geom,
+            wait,
+        )
+        .map_err(|st| (st, block == video_block()))
     };
     let mut wait = gpu::ScrubWait::Outside;
     assert_eq!(

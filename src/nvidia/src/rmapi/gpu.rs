@@ -4125,6 +4125,12 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
+    /// PTE kind architecture matching `g_mem_mgr_nvoc.c` (`GB20B`/`GB20C` vs discrete `GB20x`
+    /// vs `TU102`..`GB112` vs pre-Turing).
+    pub fn pte_kind_arch(&self) -> memory::PteKindArch {
+        let [architecture, implementation, _] = self.arch();
+        memory::PteKindArch::from_arch_impl(architecture, implementation, self.is_gv100())
+    }
     /// Does this driver hold the GPU to the power limit of `nvidia-smi -pl`? Only the runtime
     /// engine of GV100 does (`PowerCapGovernor`), so not with `runtime_engines=0`. A chip that
     /// gets a governor is added here. GPUs with GSP-RM do not come here.
@@ -8192,10 +8198,10 @@ fn clean_grant_compr(pte_kind: u8, compr_req: u32) -> ComprPolicy {
 }
 
 /// Rewrites `reply` to the uncompressed kind. Does not touch VRAM.
-fn downgrade_compressible(reply: &mut [u8]) -> u8 {
+fn downgrade_compressible(reply: &mut [u8], kind_arch: memory::PteKindArch) -> u8 {
     let alloc_kind = get(reply, 4);
     let out_attr = get(reply, 24) & !(3 << 12);
-    let pte_kind = choose_turing_vram_kind(alloc_kind, out_attr);
+    let pte_kind = choose_vram_kind_for_arch(kind_arch, alloc_kind, out_attr);
     put(reply, 24, out_attr);
     put(reply, 32, u32::from(pte_kind));
     let out_attr2 = get(reply, 28);
@@ -8256,6 +8262,26 @@ pub(crate) fn choose_turing_vram_kind(alloc_kind: u32, attr: u32) -> u8 {
         }
     } else {
         0x06
+    }
+}
+
+/// Architecture-aware uncompressed VRAM/virtual PTE kind matching `memmgrChooseKind_TU102`
+/// dispatched to `memmgrChooseKindZ_{TU102,GB202,GB20B}` (`g_mem_mgr_nvoc.c:924-940`).
+pub(crate) fn choose_vram_kind_for_arch(
+    kind_arch: memory::PteKindArch,
+    alloc_kind: u32,
+    attr: u32,
+) -> u8 {
+    match kind_arch {
+        memory::PteKindArch::Blackwell2Gmk => 0x06,
+        memory::PteKindArch::Blackwell2Igpu => match choose_turing_vram_kind(alloc_kind, attr) {
+            0x01 => 0x01,
+            0x02 => 0x02,
+            _ => 0x06,
+        },
+        memory::PteKindArch::Turing | memory::PteKindArch::Legacy => {
+            choose_turing_vram_kind(alloc_kind, attr)
+        }
     }
 }
 
@@ -10603,7 +10629,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         // Nobody waits for a scrub here: the next call finds its memory free.
         let wait = &mut ScrubWait::Outside;
         let memory = &mut self.memory;
-        let grant = grant_video(memory, engine, gpu, &mut request, &heap, true, geom, wait).ok()?;
+        let grant = grant_video(
+            memory,
+            engine,
+            gpu,
+            &mut request,
+            &heap,
+            memory::PteKindArch::Turing,
+            geom,
+            wait,
+        )
+        .ok()?;
         let (memory::ScrubGrant::Clean(grant) | memory::ScrubGrant::Fallback(grant)) = grant;
         let place = memory::placed_like(old, grant)?;
         let used = |piece: &memory::Object| engine.hardware_pinned(piece);
@@ -10785,6 +10821,22 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let object = *object;
         let maps = self.dma_maps.iter().flatten();
         maps.filter(move |rec| rec.maps(&object))
+    }
+
+    /// The first record of `object` in a slot at or after `*from`, copied out; `*from` moves past its slot.
+    /// Walks the slots once when called in a loop, unlike `dma_maps_of(..).nth(i)`.
+    pub fn next_dma_map_of(
+        &self,
+        object: &memory::Object,
+        from: &mut usize,
+    ) -> Option<DmaMapRecord> {
+        while let Some(slot) = self.dma_maps.as_slice().get(*from) {
+            *from += 1;
+            if let Some(rec) = slot.as_ref().filter(|rec| rec.maps(object)) {
+                return Some(*rec);
+            }
+        }
+        None
     }
 
     /// The page table entries point to the memory's current backing: lets the channels run and frees the other one.
@@ -11241,6 +11293,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if !channel::release_video_if_unreferenced(&mut self.memory, engine, gpu, backing) {
             return;
         }
+        self.memory.clear_force_compressed_map(gpu, backing);
         let tmp = memory::Object {
             client: 0,
             handle: 0,
@@ -12661,7 +12714,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         heap: &memory::Heap,
         gsp_reserved: Option<memory::Extent>,
         kernel_ctx_reserved: Option<memory::Extent>,
-        turing_plus: bool,
+        kind_arch: memory::PteKindArch,
         geom: memory::PageGeometry,
         gpu_id: u32,
         target_explicit_new: bool,
@@ -12687,7 +12740,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             heap,
             gsp_reserved,
             kernel_ctx_reserved,
-            turing_plus,
+            kind_arch,
             geom,
             gpu_id,
             target_explicit_new,
@@ -12729,7 +12782,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         heap: &memory::Heap,
         gsp_reserved: Option<memory::Extent>,
         kernel_ctx_reserved: Option<memory::Extent>,
-        turing_plus: bool,
+        kind_arch: memory::PteKindArch,
         geom: memory::PageGeometry,
         target_explicit_new: bool,
         target_space_pdb: u64,
@@ -12761,7 +12814,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             heap,
             gsp_reserved,
             kernel_ctx_reserved,
-            turing_plus,
+            kind_arch,
             geom,
             target_hw_space,
             |obj_client, obj_handle, obj_gpu, owner| {
@@ -16091,7 +16144,7 @@ pub fn grant_client_video_for_geom<A: RmAlloc>(
         gpu_id,
         block,
         region,
-        turing_plus,
+        memory::PteKindArch::from_turing_plus(turing_plus),
         geom,
         &mut ScrubWait::Inside,
     )
@@ -16106,7 +16159,7 @@ pub(super) fn grant_video<A: RmAlloc>(
     gpu_id: u32,
     block: &mut [u8],
     region: &memory::VideoRegion,
-    turing_plus: bool,
+    kind_arch: memory::PteKindArch,
     geom: memory::PageGeometry,
     scrub_wait: &mut ScrubWait,
 ) -> Result<memory::ScrubGrant, NvStatus> {
@@ -16124,14 +16177,14 @@ pub(super) fn grant_video<A: RmAlloc>(
         return Err(status::INSUFFICIENT_RESOURCES);
     }
     if !engine.video_scrub_active(gpu_id) {
-        let video = memory.video_alloc_for_geom(gpu_id, block, region, turing_plus, geom)?;
+        let video = memory.video_alloc_for_geom(gpu_id, block, region, kind_arch, geom)?;
         return Ok(memory::ScrubGrant::Fallback(video));
     }
     match memory.alloc_video_scrubbed_for_geom(
         gpu_id,
         block,
         region,
-        turing_plus,
+        kind_arch,
         geom,
         &mut |wait| match wait {
             None => match engine.video_scrub_sample(gpu_id) {
@@ -16658,13 +16711,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let (region, turing_plus, geom) = match self.gpus.facts_mut(gpu_id) {
-            Some(facts) if facts.boot0 != 0 => (
-                facts.video,
-                !facts.is_gv100() && facts.arch()[0] >= 0x160,
-                facts.page_geometry(),
+        let (region, kind_arch, geom) = match self.gpus.facts_mut(gpu_id) {
+            Some(facts) if facts.boot0 != 0 => {
+                (facts.video, facts.pte_kind_arch(), facts.page_geometry())
+            }
+            _ => (
+                None,
+                memory::PteKindArch::Legacy,
+                memory::PageGeometry::V2_DEFAULT,
             ),
-            _ => (None, false, memory::PageGeometry::V2_DEFAULT),
         };
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
@@ -16689,7 +16744,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 gpu_id,
                 &mut reply,
                 &region,
-                turing_plus,
+                kind_arch,
                 geom,
                 &mut self.classes.scrub_wait,
             );
@@ -16710,7 +16765,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(memory::ScrubGrant::Fallback(video)) => (video, false),
             Err(status::NO_MEMORY) if !self.classes.memory.video_held(gpu_id) => {
                 copy_block(&mut reply, &params[..memory::PARAMS]);
-                let Ok(grant) = memory::gtt_request(&mut reply, &region, turing_plus, geom) else {
+                let Ok(grant) =
+                    memory::gtt_request(&mut reply, &region, kind_arch.is_turing_plus(), geom)
+                else {
                     return status::NO_MEMORY;
                 };
                 // The caller moves mapped memory away, then sends the request again. A request that could not get
@@ -16751,7 +16808,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             match clean_grant_compr(pte_kind, compr_req) {
                 ComprPolicy::Reject => Err(status::NOT_SUPPORTED),
                 ComprPolicy::Downgrade => {
-                    pte_kind = downgrade_compressible(&mut reply);
+                    pte_kind = downgrade_compressible(&mut reply, kind_arch);
                     Ok(())
                 }
                 ComprPolicy::Keep => Ok(()),
@@ -16773,7 +16830,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     ComprPolicy::Downgrade
                 )
             {
-                pte_kind = downgrade_compressible(&mut reply);
+                pte_kind = downgrade_compressible(&mut reply, kind_arch);
                 scrub_res = channel::zero_granted_video(
                     memory, engine, channels, gpu_id, &granted, pte_kind,
                 );
@@ -16785,15 +16842,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return scrub_status;
         }
         // On Turing+ (GSP-RM) GPUs, select exact uncompressed VRAM PTE kind matching
-        // 580.196.07 `memmgrChooseKind_TU102` (0x23d030) / `memmgrChooseKindZ_TU102` (0x23cf50):
-        // depth/stencil (`kind` 1 | 16) uses the Z-kind table; all non-depth VRAM uses `0x06`
-        // (`NV_MMU_PTE_KIND_GENERIC_MEMORY`, even when `attr` does not set block-linear).
+        // `memmgrChooseKind_TU102` + arch `memmgrChooseKindZ_{TU102,GB202,GB20B}`.
         if (pte_kind == 0 || pte_kind == 0xfe)
             && self.gpus.facts_mut(gpu_id).is_some_and(|f| f.uses_gsp_rm())
         {
             let alloc_kind = get(&reply, 4);
             let out_attr = get(&reply, 24);
-            pte_kind = choose_turing_vram_kind(alloc_kind, out_attr);
+            pte_kind = choose_vram_kind_for_arch(kind_arch, alloc_kind, out_attr);
             put(&mut reply, 32, u32::from(pte_kind));
         }
         let rc = self.memory_entry(
@@ -16816,9 +16871,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             },
         );
         if rc == status::OK {
-            self.classes
-                .memory
-                .track_video(object.client, object.handle, params, turing_plus);
+            self.classes.memory.track_video(
+                object.client,
+                object.handle,
+                params,
+                kind_arch.is_turing_plus(),
+            );
             copy_block(&mut params[..memory::PARAMS], &reply);
         } else {
             self.classes.memory.free_scatter_id(granted.scatter_id);
@@ -16834,15 +16892,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
-        let (turing_plus, geom) = self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .map_or((false, memory::PageGeometry::V2_DEFAULT), |f| {
-                (!f.is_gv100() && f.arch()[0] >= 0x160, f.page_geometry())
-            });
+        let (kind_arch, geom) = self.gpus.facts_mut(device.gpu_id).map_or(
+            (
+                memory::PteKindArch::Legacy,
+                memory::PageGeometry::V2_DEFAULT,
+            ),
+            |f| (f.pte_kind_arch(), f.page_geometry()),
+        );
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let request = match memory::system_for_geom(&mut reply, turing_plus, geom) {
+        let request = match memory::system_for_geom(&mut reply, kind_arch, geom) {
             Ok(request) => request,
             Err(status) => return status,
         };
@@ -17055,12 +17114,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let reserves = memory::virtual_reserves(params);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let (turing_plus, geom) = self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .map_or((false, memory::PageGeometry::V2_DEFAULT), |f| {
-                (!f.is_gv100() && f.arch()[0] >= 0x160, f.page_geometry())
-            });
+        let (kind_arch, geom) = self.gpus.facts_mut(device.gpu_id).map_or(
+            (
+                memory::PteKindArch::Legacy,
+                memory::PageGeometry::V2_DEFAULT,
+            ),
+            |f| (f.pte_kind_arch(), f.page_geometry()),
+        );
         let target_space_pdb =
             self.classes
                 .resolve_space_pdb(object.client, handle, device.handle, 0);
@@ -17118,7 +17178,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 &heap,
                 gsp_reserved,
                 kernel_ctx_reserved,
-                turing_plus,
+                kind_arch,
                 geom,
                 device.gpu_id,
                 target_explicit_new,
@@ -17137,7 +17197,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 &heap,
                 gsp_reserved,
                 kernel_ctx_reserved,
-                turing_plus,
+                kind_arch,
                 geom,
                 target_explicit_new,
                 target_space_pdb,
@@ -17188,9 +17248,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 return status::INSUFFICIENT_RESOURCES;
             }
         }
-        // On Turing+ (GSP-RM) GPUs, record the virtual surface's PTE kind (`memmgrChooseKind_TU102`)
-        // so Vulkan `NV_ESC_RM_MAP_MEMORY_DMA` with `flags & 0x8` (`virtmemMapTo_IMPL` 0x300210)
-        // programs the image's depth/generic kind instead of the backing slab's kind.
+        // On Turing+ (GSP-RM) GPUs, record the virtual surface's PTE kind
+        // (`memmgrChooseKind_TU102` + arch `memmgrChooseKindZ_{TU102,GB202,GB20B}`) so Vulkan
+        // `NV_ESC_RM_MAP_MEMORY_DMA` with `flags & 0x8` programs the image's depth/generic kind.
         if (virt_kind == 0 || virt_kind == 0xfe)
             && self
                 .gpus
@@ -17199,7 +17259,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         {
             let alloc_kind = get(&reply, 4);
             let out_attr = get(&reply, 24);
-            virt_kind = choose_turing_vram_kind(alloc_kind, out_attr);
+            virt_kind = choose_vram_kind_for_arch(kind_arch, alloc_kind, out_attr);
             put(&mut reply, 32, u32::from(virt_kind));
         }
         let sparse = (get(&reply, 8) & memory::FLAG_SPARSE) != 0;

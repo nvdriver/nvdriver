@@ -1360,6 +1360,19 @@ Existing entries keep their original numbers.
   `ExternalMemory::external_pte_kind`), `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
 
+### SD-1519: a failed force-compressed map takes back the latch that it set
+- **Stock**: `NVOS46_FLAGS_ENABLE_FORCE_COMPRESSED_MAP_TRUE` sets `MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP` on the
+  memory before the kind is validated and the page table entries are written (open-gpu-kernel-modules 610.43.03,
+  `virtual_mem.c:1304-1329`). Whether a later failure of the map clears the flag was not checked.
+- **nvdriver**: on a GSP-RM GPU, a map that set the latch clears it if writing or syncing the entries fails and the
+  rollback is confirmed. A refused kind keeps the latch, and so does a backing that an earlier map had latched.
+- **Why**: no entry of the failed map is left, so later maps of the memory should not change their kind because of it.
+- **Stock's likely reason**: Guess: the flag describes the memory and not one map of it.
+- **Suspect it when**: after a failed map with bit 30, a later map without it has an uncompressed kind.
+- **Code**: `src/nvidia/kernel/gsp_route.rs` (`map_dma_ga10x`), `src/nvidia/src/rmapi/node.rs`
+  (`map_dma_backing_to_engine`), comment `stock divergence SD-1519`.
+- **Status**: open.
+
 ### SD-82: a GPU VA space with an unconfirmed page table write takes no new mappings
 - **Stock**: UVM writes page table entries in a channel push (by CPU only to bootstrap some GPUs, `uvm_mmu_use_cpu`,
   580.178.04 `uvm_mmu.c:268-276`). A push that fails is a channel error, and `uvm_channel_check_errors` makes it a

@@ -100,6 +100,70 @@ pub const FLAG_KERNEL_PRIVILEGED: u32 = 0x800_0000;
 pub const FLAG_PREFER_SYSMEM_PTES: u32 = 0x2000_0000;
 pub const FLAG_WPR1: u32 = 0x4000_0000;
 pub const FLAG_WPR2: u32 = 0x8000_0000;
+/// `NVOS46_FLAGS_ENABLE_FORCE_COMPRESSED_MAP_TRUE` (`nvos.h:2141-2143`, bit 30):
+/// latches `MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP` on a compressible physical VRAM
+/// allocation so this and future `PAGE_KIND_VIRTUAL` / `PAGE_KIND_OVERRIDE_YES` mappings
+/// upgrade uncompressed PTE kinds to the compressed equivalent matching the backing's PLC mode.
+pub const DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP: u32 = 0x4000_0000;
+
+/// Chip-generation PTE kind model matching `g_mem_mgr_nvoc.c` (`memmgrChooseKindZ`,
+/// `memmgrChooseKindCompressZ`, `memmgrGetUncompressedKind`, `memmgrGetCompressedKind`,
+/// `memmgrIsKind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PteKindArch {
+    /// Pre-Turing (Maxwell/Pascal/Volta): PITCH (`0x00`) / GENERIC_16BX2 (`0xfe`).
+    Legacy,
+    /// Turing through Blackwell 1 (`TU102`..`GB112`): full Turing MMU v2/v3 Z/S + GMK kinds.
+    /// Rubin (`GR100`/`GR102`) kind HALs are not yet specialized separately.
+    Turing,
+    /// Discrete Blackwell 2 (`GB202`/`GB203`/`GB205`/`GB206`/`GB207`): GMK-only kinds
+    /// (`mem_mgr_gb202.c` / `gb202/kind_macros.h`: `0x00`, `0x06`, `0x08`, `0x09`, `0x0f`).
+    Blackwell2Gmk,
+    /// Integrated Blackwell 2 (`GB20B`/`GB20C`): GMK plus `Z16`/`S8` (`mem_mgr_gb20b.c` /
+    /// `gb20b/kind_macros.h`: `0x00..=0x02`, `0x06`, `0x08..=0x0b`, `0x0f`).
+    Blackwell2Igpu,
+}
+
+impl From<bool> for PteKindArch {
+    fn from(turing_plus: bool) -> Self {
+        Self::from_turing_plus(turing_plus)
+    }
+}
+
+impl PteKindArch {
+    pub const fn is_turing_plus(self) -> bool {
+        !matches!(self, Self::Legacy)
+    }
+
+    pub const fn from_turing_plus(turing_plus: bool) -> Self {
+        if turing_plus {
+            Self::Turing
+        } else {
+            Self::Legacy
+        }
+    }
+
+    /// Splits Blackwell 2 (`arch == 0x1b0`) between integrated `GB20B`/`GB20C` (`impl` `0xb`/`0xc`)
+    /// and discrete `GB202`/`GB203`/`GB205`/`GB206`/`GB207` (`g_mem_mgr_nvoc.c:924-1044`).
+    pub const fn for_blackwell2_impl(implementation: u32) -> Self {
+        if matches!(implementation, 0xb | 0xc) {
+            Self::Blackwell2Igpu
+        } else {
+            Self::Blackwell2Gmk
+        }
+    }
+
+    /// Maps `(architecture, implementation, is_gv100)` from `PMC_BOOT_0` to its PTE kind HAL.
+    pub const fn from_arch_impl(architecture: u32, implementation: u32, is_gv100: bool) -> Self {
+        if is_gv100 || architecture < 0x160 {
+            Self::Legacy
+        } else if architecture == 0x1b0 {
+            Self::for_blackwell2_impl(implementation)
+        } else {
+            Self::Turing
+        }
+    }
+}
 /// Flags only a virtual allocation may carry (`NVOS32_ALLOC_FLAGS_VIRTUAL_ONLY` without the
 /// two bits the prologue has already dealt with).
 const VIRTUAL_ONLY: u32 =
@@ -438,10 +502,27 @@ fn resources_for_arch(
     geom: PageGeometry,
     backing_is_system: bool,
 ) -> Result<(u64, u64), NvStatus> {
+    resources_for_kind_arch(
+        params,
+        space,
+        PteKindArch::from_turing_plus(turing_plus),
+        geom,
+        backing_is_system,
+    )
+}
+
+fn resources_for_kind_arch(
+    params: &mut Params,
+    space: Space,
+    kind_arch: PteKindArch,
+    geom: PageGeometry,
+    backing_is_system: bool,
+) -> Result<(u64, u64), NvStatus> {
+    let turing_plus = kind_arch.is_turing_plus();
     // On pre-Turing (GV100), a depth surface (type 1) needs a valid depth bit-width
     // (`NVOS32_ATTR_DEPTH` in 1..=6, rejecting UNKNOWN=0 and invalid encoding 7; Z24S8 is 4).
-    // On Turing+ (`memmgrChooseKindZ_TU102`), depth (1) and stencil (16) select a Turing Z/S PTE
-    // kind from `NVOS32_ATTR_{DEPTH,Z_TYPE,ZS_PACKING}`. No depth is refused there, UNKNOWN included:
+    // On Turing+ (`memmgrChooseKindZ_{TU102,GB202,GB20B}`), depth (1) and stencil (16) select
+    // the architecture's Z/S or GMK PTE kind from `NVOS32_ATTR_{DEPTH,Z_TYPE,ZS_PACKING}`.
     // `memmgrVerifyDepthSurfaceAttrs_88bc07` is always true (580.178.04 g_mem_mgr_nvoc.h:2584).
     if params.kind > 17 || (!turing_plus && params.kind == 1 && !matches!(params.attr & 0x7, 1..=6))
     {
@@ -520,47 +601,72 @@ fn resources_for_arch(
     // Z/S PTE kind (`S8` 0x2a, `Z16` 0x01, `S8Z24` 0x11, `Z24S8` 0x46, `ZF32` 0x7b,
     // `ZF32_X24S8` 0xc3, plus AA-specific kinds); other BLOCK_LINEAR surfaces use
     // `GENERIC_16BX2` (0xfe) and pitch surfaces use `PITCH` (0).
-    // Turing+ (`memmgrChooseKind_TU102` / `memmgrChooseKindZ_TU102` / `memmgrChooseKindCompressZ_TU102`)
-    // selects uncompressed or compressible Z/S kinds for DEPTH (1) / STENCIL (16) and
-    // GENERIC_MEMORY (0x06) / GENERIC_MEMORY_COMPRESSIBLE (0x08) / DISABLE_PLC (0x09) otherwise.
+    // Turing+ (`memmgrChooseKind_TU102` + arch `memmgrChooseKindZ` / `memmgrChooseKindCompressZ`):
+    // - Turing..GB112: Z/S kinds (0x01..=0x06 uncompressed, 0x09..=0x0e compressed).
+    // - Discrete GB20x (`mem_mgr_gb202.c:43-69`): GMK (`0x06`) / GMK_COMPRESSIBLE (`0x08`).
+    // - Integrated GB20B/GB20C (`mem_mgr_gb20b.c:47-99`): preserves `S8` (`0x02`/`0x0a`) and
+    //   `Z16` (`0x01`/`0x0b`), maps all other Z/S formats to `0x06` / `0x08`.
     params.format = if no_kind {
-        0x07 // NV_MMU_PTE_KIND_INVALID
+        0x07
     } else if turing_plus && matches!(params.kind, 1 | 16) {
         let depth = params.attr & 7;
-        let zformat = (params.attr >> 18) & 1;
-        let zspacking = (params.attr >> 19) & 7;
-        if effective_compr != 0 {
-            if zspacking == 0 && depth == 1 {
-                0x0a // NV_MMU_PTE_KIND_S8_COMPRESSIBLE_DISABLE_PLC
-            } else if zformat == 0 {
-                match zspacking {
-                    7 => 0x0b,     // NV_MMU_PTE_KIND_Z16_COMPRESSIBLE_DISABLE_PLC
-                    1 | 4 => 0x0c, // NV_MMU_PTE_KIND_S8Z24_COMPRESSIBLE_DISABLE_PLC
-                    0 | 3 => 0x0e, // NV_MMU_PTE_KIND_Z24S8_COMPRESSIBLE_DISABLE_PLC
-                    _ => return Err(status::INVALID_ARGUMENT),
-                }
-            } else {
-                match zspacking {
-                    2 => 0x09, // NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC (Z32F)
-                    5 => 0x0d, // NV_MMU_PTE_KIND_ZF32_X24S8_COMPRESSIBLE_DISABLE_PLC
-                    _ => return Err(status::INVALID_ARGUMENT),
+        match kind_arch {
+            PteKindArch::Blackwell2Gmk => {
+                if effective_compr != 0 {
+                    0x08 // NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE (memmgrChooseKindCompressZ_GB202)
+                } else {
+                    0x06 // NV_MMU_PTE_KIND_GENERIC_MEMORY (memmgrChooseKindZ_GB202)
                 }
             }
-        } else if zspacking == 0 && depth == 1 {
-            0x02 // NV_MMU_PTE_KIND_S8
-        } else if zformat == 0 {
-            match zspacking {
-                7 => 0x01,     // NV_MMU_PTE_KIND_Z16
-                1 | 4 => 0x03, // NV_MMU_PTE_KIND_S8Z24
-                0 | 3 => 0x05, // NV_MMU_PTE_KIND_Z24S8
-                _ => return Err(status::INVALID_ARGUMENT),
+            PteKindArch::Turing | PteKindArch::Blackwell2Igpu => {
+                let zformat = (params.attr >> 18) & 1;
+                let zspacking = (params.attr >> 19) & 7;
+                let tu_kind: Option<u32> = if effective_compr != 0 {
+                    if zspacking == 0 && depth == 1 {
+                        Some(0x0a) // NV_MMU_PTE_KIND_S8_COMPRESSIBLE_DISABLE_PLC
+                    } else if zformat == 0 {
+                        match zspacking {
+                            7 => Some(0x0b),     // NV_MMU_PTE_KIND_Z16_COMPRESSIBLE_DISABLE_PLC
+                            1 | 4 => Some(0x0c), // NV_MMU_PTE_KIND_S8Z24_COMPRESSIBLE_DISABLE_PLC
+                            0 | 3 => Some(0x0e), // NV_MMU_PTE_KIND_Z24S8_COMPRESSIBLE_DISABLE_PLC
+                            _ => None,
+                        }
+                    } else {
+                        match zspacking {
+                            2 => Some(0x09), // NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC (Z32F)
+                            5 => Some(0x0d), // NV_MMU_PTE_KIND_ZF32_X24S8_COMPRESSIBLE_DISABLE_PLC
+                            _ => None,
+                        }
+                    }
+                } else if zspacking == 0 && depth == 1 {
+                    Some(0x02) // NV_MMU_PTE_KIND_S8
+                } else if zformat == 0 {
+                    match zspacking {
+                        7 => Some(0x01),     // NV_MMU_PTE_KIND_Z16
+                        1 | 4 => Some(0x03), // NV_MMU_PTE_KIND_S8Z24
+                        0 | 3 => Some(0x05), // NV_MMU_PTE_KIND_Z24S8
+                        _ => None,
+                    }
+                } else {
+                    match zspacking {
+                        2 => Some(0x06), // NV_MMU_PTE_KIND_GENERIC_MEMORY (Z32F)
+                        5 => Some(0x04), // NV_MMU_PTE_KIND_ZF32_X24S8
+                        _ => None,
+                    }
+                };
+                if kind_arch == PteKindArch::Blackwell2Igpu {
+                    // `mem_mgr_gb20b.c:47-99`: keeps S8/Z16 (plain or compressed), maps every
+                    // other TU102 result (including INVALID) to GMK (0x06) or GMK_COMPRESSIBLE (0x08).
+                    match tu_kind {
+                        Some(k @ (0x01 | 0x02 | 0x0a | 0x0b)) => k,
+                        _ if effective_compr != 0 => 0x08,
+                        _ => 0x06,
+                    }
+                } else {
+                    tu_kind.ok_or(status::INVALID_ARGUMENT)?
+                }
             }
-        } else {
-            match zspacking {
-                2 => 0x06, // NV_MMU_PTE_KIND_GENERIC_MEMORY (Z32F)
-                5 => 0x04, // NV_MMU_PTE_KIND_ZF32_X24S8
-                _ => return Err(status::INVALID_ARGUMENT),
-            }
+            PteKindArch::Legacy => unreachable!(),
         }
     } else if !turing_plus && matches!(params.kind, 1 | 16) && ((params.attr >> 16) & 3) == 2 {
         choose_legacy_z_kind(params.attr).ok_or(status::INVALID_ARGUMENT)?
@@ -2617,10 +2723,11 @@ fn video_request<A: RmAlloc>(
     sorted_used: Option<&[Extent]>,
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
     mut scatters: Option<&mut Slab<ScatterSegment, 0, A>>,
-    turing_plus: bool,
+    kind_arch: impl Into<PteKindArch>,
     geom: PageGeometry,
     mappable_end: u64,
 ) -> Result<Video, NvStatus> {
+    let kind_arch = kind_arch.into();
     validate(params)?;
     if params.location() != 0 || params.flags & FLAG_VIRTUAL != 0 {
         return Err(status::INVALID_ARGUMENT);
@@ -2877,7 +2984,8 @@ fn video_request<A: RmAlloc>(
     params.set_physicality(granted_physicality);
     // memmgrAllocResources and vidmemAllocResources; release scatter segments on any failure.
     let finalize = (|| -> Result<u64, NvStatus> {
-        let (page, _) = resources_for_arch(params, Space::Framebuffer, turing_plus, geom, spill)?;
+        let (page, _) =
+            resources_for_kind_arch(params, Space::Framebuffer, kind_arch, geom, spill)?;
         if params.flags & VIRTUAL_ONLY != 0 || params.attr2 & 0x40 != 0 || params.space != 0 {
             return Err(status::INVALID_ARGUMENT);
         }
@@ -3080,9 +3188,10 @@ pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, Nv
 /// Architecture- and page-geometry-aware [`system`].
 pub fn system_for_geom(
     block: &mut [u8],
-    turing_plus: bool,
+    kind_arch: impl Into<PteKindArch>,
     geom: PageGeometry,
 ) -> Result<System, NvStatus> {
+    let kind_arch = kind_arch.into();
     let mut params = Params::read(block);
     validate(&mut params)?;
     if params.location() == 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -3096,7 +3205,7 @@ pub fn system_for_geom(
     } else {
         Space::System
     };
-    let (page, _) = resources_for_arch(&mut params, space, turing_plus, geom, true)?;
+    let (page, _) = resources_for_kind_arch(&mut params, space, kind_arch, geom, true)?;
     if params.flags & (VIRTUAL_ONLY | FLAG_FIXED) != 0
         || params.attr2 & 0x40 != 0
         || params.space != 0
@@ -3197,9 +3306,10 @@ pub fn virtual_memory_sorted_for_geom(
     heap: &Heap,
     sorted_used: &[Extent],
     server_reserved: Option<Extent>,
-    turing_plus: bool,
+    kind_arch: impl Into<PteKindArch>,
     geom: PageGeometry,
 ) -> Result<Option<Extent>, NvStatus> {
+    let kind_arch = kind_arch.into();
     let mut params = Params::read(block);
     let result = virtual_request(
         &mut params,
@@ -3207,7 +3317,7 @@ pub fn virtual_memory_sorted_for_geom(
         Some(sorted_used),
         None,
         server_reserved,
-        turing_plus,
+        kind_arch,
         geom,
     );
     if result.is_ok() {
@@ -3242,16 +3352,17 @@ fn virtual_request(
     sorted_used: Option<&[Extent]>,
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
     server_reserved: Option<Extent>,
-    turing_plus: bool,
+    kind_arch: impl Into<PteKindArch>,
     geom: PageGeometry,
 ) -> Result<Option<Extent>, NvStatus> {
+    let kind_arch = kind_arch.into();
     validate(params)?;
     if params.flags & FLAG_VIRTUAL == 0 {
         return Err(status::INVALID_ARGUMENT);
     }
     let default_page = params.page_attr() == 0;
     let request_page = params.page_attr();
-    let (page, align) = resources_for_arch(params, Space::Virtual, turing_plus, geom, false)?;
+    let (page, align) = resources_for_kind_arch(params, Space::Virtual, kind_arch, geom, false)?;
     if params.flags & FLAG_KERNEL_PRIVILEGED != 0 {
         return Err(status::INSUFFICIENT_PERMISSIONS);
     }
@@ -4777,6 +4888,10 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     bar1_mappable: DynVec<(u32, u64), A>,
     /// nvidia_rs: the last handle [`Table::pin_object`] gave (low 28 bits).
     next_pin: u32,
+    /// Physical VRAM backings `(gpu, offset, bytes, scatter_id)` with
+    /// `MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP` latched by `NVOS46_FLAGS_ENABLE_FORCE_COMPRESSED_MAP_TRUE`
+    /// (`virtual_mem.c:1304-1309`). Cleared when the backing's last reference is released.
+    force_compressed: DynVec<(u32, u64, u64, u32), A>,
     #[cfg(test)]
     pub pin_export_calls: usize,
 }
@@ -4799,6 +4914,31 @@ pub const KIND_SMSKED_MESSAGE_VOLTA: u8 = 0xca;
 /// scrub or release (a compute object's MMIO page).
 pub const fn backing_is_empty(backing: Backing) -> bool {
     matches!(backing, Backing::Video { bytes: 0, .. })
+}
+
+/// True when a physical backing is a non-empty compressible VRAM allocation that can latch
+/// `MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP` (`virtual_mem.c:1304-1309`).
+pub const fn backing_can_force_compressed(backing: Backing) -> bool {
+    matches!(
+        backing,
+        Backing::Video {
+            bytes,
+            pte_kind,
+            ..
+        } if bytes != 0 && is_turing_compressible_kind(pte_kind)
+    )
+}
+
+const fn video_backing_key(gpu: u32, backing: Backing) -> Option<(u32, u64, u64, u32)> {
+    match backing {
+        Backing::Video {
+            offset,
+            bytes,
+            scatter_id,
+            ..
+        } if bytes != 0 => Some((gpu, offset, bytes, scatter_id)),
+        _ => None,
+    }
 }
 
 pub fn backing_shares_resource(gpu_a: u32, a: Backing, gpu_b: u32, b: Backing) -> bool {
@@ -4943,8 +5083,65 @@ impl<A: RmAlloc> Table<A> {
             bar1_pins_gpu: 0,
             bar1_mappable: DynVec::new(),
             next_pin: 0,
+            force_compressed: DynVec::new(),
             #[cfg(test)]
             pin_export_calls: 0,
+        }
+    }
+
+    /// Returns true when `MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP` has been latched on this
+    /// compressible physical VRAM backing (`virtual_mem.c:1304-1309`).
+    pub fn is_force_compressed_map(&self, gpu: u32, backing: Backing) -> bool {
+        if !backing_can_force_compressed(backing) {
+            return false;
+        }
+        let Some(key) = video_backing_key(gpu, backing) else {
+            return false;
+        };
+        self.force_compressed.iter().any(|&k| k == key)
+    }
+
+    /// Latches `MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP` on a compressible physical VRAM backing.
+    /// Returns `Ok(true)` if newly inserted, `Ok(false)` if already latched or not a compressible
+    /// VRAM backing, and `Err(INSUFFICIENT_RESOURCES)` if storage allocation fails.
+    pub fn latch_force_compressed_map(
+        &mut self,
+        gpu: u32,
+        backing: Backing,
+    ) -> Result<bool, NvStatus> {
+        if !backing_can_force_compressed(backing) {
+            return Ok(false);
+        }
+        let Some(key) = video_backing_key(gpu, backing) else {
+            return Ok(false);
+        };
+        if self.force_compressed.iter().any(|&k| k == key) {
+            return Ok(false);
+        }
+        if !self.force_compressed.try_push(key) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        Ok(true)
+    }
+
+    fn swap_remove_force_compressed(&mut self, idx: usize) {
+        let last = self.force_compressed.len() - 1;
+        if idx != last {
+            self.force_compressed[idx] = self.force_compressed[last];
+        }
+        let _ = self.force_compressed.pop();
+    }
+
+    fn clear_force_compressed_key(&mut self, key: (u32, u64, u64, u32)) {
+        if let Some(pos) = self.force_compressed.iter().position(|&k| k == key) {
+            self.swap_remove_force_compressed(pos);
+        }
+    }
+
+    /// Clears any latched `MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP` state for `(gpu, backing)`.
+    pub fn clear_force_compressed_map(&mut self, gpu: u32, backing: Backing) {
+        if let Some(key) = video_backing_key(gpu, backing) {
+            self.clear_force_compressed_key(key);
         }
     }
 
@@ -6281,9 +6478,10 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         block: &mut [u8],
         region: &VideoRegion,
-        turing_plus: bool,
+        kind_arch: impl Into<PteKindArch>,
         geom: PageGeometry,
     ) -> Result<Video, NvStatus> {
+        let kind_arch = kind_arch.into();
         if self.video_held(gpu) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
@@ -6302,11 +6500,17 @@ impl<A: RmAlloc> Table<A> {
             Some(occupied),
             None,
             Some(&mut self.scatter_segments),
-            turing_plus,
+            kind_arch,
             geom,
             mappable_end,
         );
-        if result.is_ok() {
+        if let Ok(granted) = result {
+            self.clear_force_compressed_key((
+                gpu,
+                granted.offset,
+                granted.size,
+                granted.scatter_id,
+            ));
             params.write(block);
         }
         result
@@ -6325,9 +6529,27 @@ impl<A: RmAlloc> Table<A> {
         region: &VideoRegion,
         turing_plus: bool,
     ) -> Result<Video, NvStatus> {
+        self.video_alloc_for_kind_arch_with_engine(
+            engine,
+            gpu,
+            block,
+            region,
+            PteKindArch::from_turing_plus(turing_plus),
+        )
+    }
+    /// PTE-kind-architecture-aware [`Self::video_alloc_for_arch_with_engine`].
+    #[inline(never)]
+    pub fn video_alloc_for_kind_arch_with_engine(
+        &mut self,
+        engine: &mut dyn super::channel::Engine,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+        kind_arch: PteKindArch,
+    ) -> Result<Video, NvStatus> {
         engine.retry_bar1_pending_unmaps(gpu);
         self.load_bar1_pins(engine, gpu)?;
-        self.video_alloc_for_arch(gpu, block, region, turing_plus)
+        self.video_alloc_for_geom(gpu, block, region, kind_arch, PageGeometry::V2_DEFAULT)
     }
 
     /// Replaces the loaded BAR1 pins with `gpu`'s current ones. Fails closed when the
@@ -6797,36 +7019,37 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         block: &mut [u8],
         region: &VideoRegion,
-        turing_plus: bool,
+        kind_arch: impl Into<PteKindArch>,
         geom: PageGeometry,
         fence: &mut dyn FnMut(Option<u32>) -> Option<u32>,
     ) -> Result<ScrubGrant, NvStatus> {
+        let kind_arch = kind_arch.into();
         self.scrub_hide = None;
         if self.video_held(gpu) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
         // Before the heap zero is queued, a free frame may hold another load's data.
         if !self.scrub_armed(gpu) || !self.heap_zeroed(gpu) {
-            let video = self.video_alloc_for_geom(gpu, block, region, turing_plus, geom)?;
+            let video = self.video_alloc_for_geom(gpu, block, region, kind_arch, geom)?;
             return Ok(ScrubGrant::Fallback(video));
         }
         let Some(done) = fence(None) else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         self.collect_scrubbed(gpu, done);
-        let first_err = match self.video_alloc_for_geom(gpu, block, region, turing_plus, geom) {
+        let first_err = match self.video_alloc_for_geom(gpu, block, region, kind_arch, geom) {
             Ok(video) => return Ok(ScrubGrant::Clean(video)),
             Err(st) if self.no_fit_yet(gpu, st) => st,
             Err(st) => return Err(st),
         };
-        let Some(seq) = self.earliest_unblock(gpu, block, region, turing_plus, geom)? else {
+        let Some(seq) = self.earliest_unblock(gpu, block, region, kind_arch, geom)? else {
             return Err(first_err);
         };
         let Some(done) = fence(Some(seq)) else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         self.collect_scrubbed(gpu, done);
-        match self.video_alloc_for_geom(gpu, block, region, turing_plus, geom) {
+        match self.video_alloc_for_geom(gpu, block, region, kind_arch, geom) {
             Ok(video) => Ok(ScrubGrant::Clean(video)),
             Err(st) => Err(st),
         }
@@ -6949,7 +7172,7 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         block: &[u8],
         region: &VideoRegion,
-        turing_plus: bool,
+        kind_arch: PteKindArch,
         geom: PageGeometry,
     ) -> Result<Option<u32>, NvStatus> {
         let Some((mut seq, newest)) = self.pending_seqs(gpu) else {
@@ -6958,7 +7181,7 @@ impl<A: RmAlloc> Table<A> {
         // the latest seq that is known to be too early
         let mut early = None;
         let mut step = 1u32;
-        let mut probe = self.fits_after(seq, gpu, block, region, turing_plus, geom);
+        let mut probe = self.fits_after(seq, gpu, block, region, kind_arch, geom);
         while probe == Ok(false) {
             if seq == newest {
                 return Ok(None);
@@ -6966,11 +7189,11 @@ impl<A: RmAlloc> Table<A> {
             early = Some(seq);
             seq = seq.wrapping_add(step.min(newest.wrapping_sub(seq)));
             step = step.saturating_mul(2);
-            probe = self.fits_after(seq, gpu, block, region, turing_plus, geom);
+            probe = self.fits_after(seq, gpu, block, region, kind_arch, geom);
         }
         while let Some(before) = early.filter(|&before| seq.wrapping_sub(before) > 1) {
             let middle = before.wrapping_add(seq.wrapping_sub(before) / 2);
-            match self.fits_after(middle, gpu, block, region, turing_plus, geom) {
+            match self.fits_after(middle, gpu, block, region, kind_arch, geom) {
                 Ok(false) => early = Some(middle),
                 not_early => (seq, probe) = (middle, not_early),
             }
@@ -7004,7 +7227,7 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         block: &[u8],
         region: &VideoRegion,
-        turing_plus: bool,
+        kind_arch: PteKindArch,
         geom: PageGeometry,
     ) -> Result<bool, NvStatus> {
         #[cfg(test)]
@@ -7012,7 +7235,7 @@ impl<A: RmAlloc> Table<A> {
             self.scrub_probes += 1;
         }
         self.scrub_hide = Some(seq);
-        let fits = self.probe_fits(gpu, block, region, turing_plus, geom);
+        let fits = self.probe_fits(gpu, block, region, kind_arch, geom);
         self.scrub_hide = None;
         fits
     }
@@ -7024,14 +7247,14 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         block: &[u8],
         region: &VideoRegion,
-        turing_plus: bool,
+        kind_arch: PteKindArch,
         geom: PageGeometry,
     ) -> Result<bool, NvStatus> {
         let mut scratch = [0u8; PARAMS];
         let n = block.len().min(PARAMS);
         // le::idx::copy, because a plain loop of 128 bytes became memcpy.
         crate::le::idx::copy(&mut scratch[..n], &block[..n]);
-        match self.video_alloc_for_geom(gpu, &mut scratch, region, turing_plus, geom) {
+        match self.video_alloc_for_geom(gpu, &mut scratch, region, kind_arch, geom) {
             Ok(video) => {
                 self.free_scatter_id(video.scatter_id);
                 Ok(true)
@@ -8380,12 +8603,13 @@ impl<A: RmAlloc> Table<A> {
         heap: &Heap,
         reserved: Option<Extent>,
         extra_reserved: Option<Extent>,
-        turing_plus: bool,
+        kind_arch: impl Into<PteKindArch>,
         geom: PageGeometry,
         hw_space: Option<(u32, u64, u64)>,
         same_space: impl Fn(u32, u32, u32, u32) -> bool,
         mut push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
+        let kind_arch = kind_arch.into();
         self.scratch.clear();
         if let Some(res) = reserved {
             if !self.scratch.try_push(res) {
@@ -8447,7 +8671,7 @@ impl<A: RmAlloc> Table<A> {
             heap,
             &self.scratch.as_slice()[..merged_len],
             reserved,
-            turing_plus,
+            kind_arch,
             geom,
         )
     }
@@ -8497,7 +8721,7 @@ impl<A: RmAlloc> Table<A> {
         heap: &Heap,
         reserved: Option<Extent>,
         extra_reserved: Option<Extent>,
-        turing_plus: bool,
+        kind_arch: impl Into<PteKindArch>,
         geom: PageGeometry,
         gpu: u32,
         explicit_new: bool,
@@ -8506,6 +8730,7 @@ impl<A: RmAlloc> Table<A> {
         cached: Option<bool>,
         mut push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
+        let kind_arch = kind_arch.into();
         let space = SpaceQuery {
             gpu,
             explicit_new,
@@ -8572,7 +8797,7 @@ impl<A: RmAlloc> Table<A> {
             heap,
             &self.scratch.as_slice()[..len],
             reserved,
-            turing_plus,
+            kind_arch,
             geom,
         )
     }
@@ -9662,6 +9887,27 @@ impl<A: RmAlloc> Table<A> {
                 self.release_video_scatter(backing);
             }
         }
+        let mut idx = 0;
+        while idx < self.force_compressed.len() {
+            let (g, off, bytes, scatter_id) = self.force_compressed[idx];
+            if g == gpu
+                && off == offset
+                && !self.has_backing_ref(
+                    gpu,
+                    Backing::Video {
+                        offset: off,
+                        bytes,
+                        page: 0,
+                        pte_kind: 0,
+                        scatter_id,
+                    },
+                )
+            {
+                self.swap_remove_force_compressed(idx);
+            } else {
+                idx += 1;
+            }
+        }
     }
     /// Returns whether an orphaned (`handle == 0`) system-memory allocation for `pages` is
     /// still retained in the table.
@@ -10406,9 +10652,91 @@ pub const fn turing_uncompressed_kind(kind: u8) -> u8 {
     }
 }
 
+/// Returns whether `kind` is supported by `kind_arch` for `FB_IS_KIND_SUPPORTED`
+/// (`tu102`/`gb202`/`gb20b` `kind_macros.h`: `PTEKIND_SUPPORTED(k) && !KIND_INVALID(k)`).
+pub const fn is_supported_kind_for_arch(kind_arch: PteKindArch, kind: u8) -> bool {
+    match kind_arch {
+        PteKindArch::Legacy => true,
+        PteKindArch::Turing => matches!(kind, 0x00..=0x06 | 0x08..=0x0f),
+        PteKindArch::Blackwell2Gmk => matches!(kind, 0x00 | 0x06 | 0x08 | 0x09 | 0x0f),
+        PteKindArch::Blackwell2Igpu => matches!(kind, 0x00..=0x02 | 0x06 | 0x08..=0x0b | 0x0f),
+    }
+}
+
+/// Normalizes a Turing-style PTE kind to one supported by `kind_arch`'s MMU.
+pub const fn arch_supported_kind(kind_arch: PteKindArch, kind: u8) -> u8 {
+    match kind_arch {
+        PteKindArch::Blackwell2Gmk => gmk_only_kind(kind),
+        PteKindArch::Blackwell2Igpu => match kind {
+            0x03..=0x05 => 0x06,
+            0x0c..=0x0e => 0x09,
+            _ => kind,
+        },
+        PteKindArch::Turing | PteKindArch::Legacy => kind,
+    }
+}
+
+/// Returns the uncompressed equivalent of `kind` for `kind_arch`
+/// (`memmgrGetUncompressedKind_{TU102,GB202,GB20B}`).
+pub const fn uncompressed_kind_for_arch(kind_arch: PteKindArch, kind: u8) -> u8 {
+    match kind_arch {
+        PteKindArch::Blackwell2Gmk => match kind {
+            0x00 => 0x00,
+            0x0f => 0x0f,
+            _ => 0x06,
+        },
+        PteKindArch::Blackwell2Igpu => match turing_uncompressed_kind(kind) {
+            0x00 => 0x00,
+            0x01 => 0x01,
+            0x02 => 0x02,
+            0x0f => 0x0f,
+            _ => 0x06,
+        },
+        PteKindArch::Turing | PteKindArch::Legacy => turing_uncompressed_kind(kind),
+    }
+}
+
+/// Returns the compressed equivalent of `kind` for `kind_arch` matching
+/// `memmgrGetCompressedKind_{TU102,GB202,GB20B}` (`mem_mgr_tu102.c:356-391`,
+/// `mem_mgr_gb202.c:96-105`, `mem_mgr_gb20b.c:143-169`). Returns `None` where the HAL returns
+/// `NV_MMU_PTE_KIND_INVALID` (`0x07`).
+pub const fn compressed_kind_for_arch(
+    kind_arch: PteKindArch,
+    kind: u8,
+    disable_plc: bool,
+) -> Option<u8> {
+    let gmk_c = if disable_plc { 0x09 } else { 0x08 };
+    match kind_arch {
+        PteKindArch::Legacy => None,
+        PteKindArch::Blackwell2Gmk => match kind {
+            // `memmgrGetCompressedKind_GB202` (`mem_mgr_gb202.c:96-105`) unconditionally returns
+            // GMK_COMPRESSIBLE(_DISABLE_PLC) for every supported kind (including PITCH and 0x0f).
+            0x00..=0x06 | 0x08..=0x0f => Some(gmk_c),
+            _ => None,
+        },
+        PteKindArch::Blackwell2Igpu => match kind {
+            0x06 | 0x08 | 0x09 => Some(gmk_c),
+            0x02 | 0x0a => Some(0x0a),
+            0x01 | 0x0b => Some(0x0b),
+            _ => None,
+        },
+        PteKindArch::Turing => match kind {
+            0x06 | 0x08 | 0x09 => Some(gmk_c),
+            0x02 | 0x0a => Some(0x0a),
+            0x01 | 0x0b => Some(0x0b),
+            0x03 | 0x0c => Some(0x0c),
+            0x05 | 0x0e => Some(0x0e),
+            0x04 | 0x0d => Some(0x0d),
+            _ => None,
+        },
+    }
+}
+
 /// Resolves the effective PTE kind for `NVOS46` (`MAP_MEMORY_DMA` / `NV00FE` `MAP`)
-/// matching `virtmemMapTo_IMPL` (`virtual_mem.c:1218-1302`), normalizing legacy Volta
-/// kinds (`0xfe` -> `0x06`, `0xca` -> `0x0f`) on Turing+ to match `ga10x_kind` and
+/// matching `virtmemMapTo_IMPL` (`virtual_mem.c:1304-1368`), normalizing legacy Volta
+/// kinds (`0xfe` -> `0x06`, `0xca` -> `0x0f`) on Turing+, honoring
+/// `NVOS46_FLAGS_ENABLE_FORCE_COMPRESSED_MAP_TRUE` (`0x4000_0000`) and any latched
+/// `MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP` on compressible VRAM backings, and
 /// downgrading compressible kinds when the physical backing is uncompressed or sysmem.
 pub fn resolve_mapping_pte_kind(
     turing_plus: bool,
@@ -10418,6 +10746,28 @@ pub fn resolve_mapping_pte_kind(
     backing_kind: u8,
     virt_kind: u8,
 ) -> Result<u8, NvStatus> {
+    resolve_mapping_pte_kind_for_arch(
+        PteKindArch::from_turing_plus(turing_plus),
+        dma_flags,
+        kind_override,
+        is_sysmem,
+        backing_kind,
+        virt_kind,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_mapping_pte_kind_for_arch(
+    kind_arch: PteKindArch,
+    dma_flags: u32,
+    kind_override: u32,
+    is_sysmem: bool,
+    backing_kind: u8,
+    virt_kind: u8,
+    force_compressed_latched: bool,
+) -> Result<u8, NvStatus> {
+    let turing_plus = kind_arch.is_turing_plus();
     let page_kind_override = (dma_flags & 0x8_0000) != 0;
     let page_kind_virtual = (dma_flags & 0x08) != 0;
     if page_kind_override && page_kind_virtual {
@@ -10425,48 +10775,69 @@ pub fn resolve_mapping_pte_kind(
     }
     let raw_kind = if page_kind_override {
         if turing_plus {
-            match kind_override {
-                0x00..=0x06 | 0x08..=0x0f => kind_override as u8,
+            let k = match kind_override {
                 // Translate legacy Volta explicit overrides identically to `ga10x_kind`.
                 0xfe => 0x06,
                 0xca => 0x0f,
-                _ => return Err(status::INVALID_ARGUMENT),
+                v => u8::try_from(v).map_err(|_| status::INVALID_ARGUMENT)?,
+            };
+            if !is_supported_kind_for_arch(kind_arch, k) {
+                return Err(status::INVALID_ARGUMENT);
             }
+            k
         } else {
             u8::try_from(kind_override).map_err(|_| status::INVALID_ARGUMENT)?
         }
     } else if page_kind_virtual {
         if turing_plus {
-            match virt_kind {
+            let k = match virt_kind {
                 0 | 0xfe => 0x06,
                 0xca => 0x0f,
                 k => k,
-            }
+            };
+            arch_supported_kind(kind_arch, k)
         } else {
             virt_kind
         }
     } else if turing_plus {
-        match backing_kind {
+        let k = match backing_kind {
             0 | 0xfe => 0x06,
             0xca => 0x0f,
             k => k,
-        }
+        };
+        arch_supported_kind(kind_arch, k)
     } else if is_sysmem {
         0x00
     } else {
         backing_kind
     };
     let pte_kind = if turing_plus {
-        // `virtual_mem.c:1264-1299`: downgrade compressible kinds to uncompressed when the
+        let mut kind = raw_kind;
+        // `virtual_mem.c:1304-1309, 1338-1352`: when `PAGE_KIND_VIRTUAL` or `PAGE_KIND_OVERRIDE`
+        // selects an uncompressed kind on a compressible VRAM backing with
+        // `ENABLE_FORCE_COMPRESSED_MAP_TRUE` (bit 30) or latched `MAP_FORCE_COMPRESSED_MAP`,
+        // upgrade to the matching compressed kind honoring the physical backing's PLC setting.
+        let force_compressed = !is_sysmem
+            && is_turing_compressible_kind(backing_kind)
+            && (force_compressed_latched
+                || (dma_flags & DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP) != 0);
+        if (page_kind_virtual || page_kind_override)
+            && force_compressed
+            && !is_turing_compressible_kind(kind)
+        {
+            let disable_plc = backing_kind != 0x08;
+            kind = compressed_kind_for_arch(kind_arch, kind, disable_plc)
+                .ok_or(status::INVALID_ARGUMENT)?;
+        }
+        // `virtual_mem.c:1357-1365`: downgrade compressible kinds to uncompressed when the
         // target is sysmem (no sysmem compression) or when the physical backing itself was
-        // allocated uncompressed (`!memmgrIsKindCompressible(backing_kind)`). Otherwise keep
-        // the compressible PTE kind so Turing+ 1:1 CBC compression stays active.
-        if is_turing_compressible_kind(raw_kind)
+        // allocated uncompressed (`!memmgrIsKindCompressible(backing_kind)`).
+        if is_turing_compressible_kind(kind)
             && (is_sysmem || !is_turing_compressible_kind(backing_kind))
         {
-            turing_uncompressed_kind(raw_kind)
+            uncompressed_kind_for_arch(kind_arch, kind)
         } else {
-            raw_kind
+            kind
         }
     } else {
         raw_kind
@@ -10485,20 +10856,37 @@ pub fn empty_backing_kind_ok(
     backing_kind: u8,
     virt_kind: u8,
 ) -> bool {
-    let requested = resolve_mapping_pte_kind(
-        turing_plus,
+    empty_backing_kind_ok_for_arch(
+        PteKindArch::from_turing_plus(turing_plus),
+        dma_flags,
+        kind_override,
+        backing_kind,
+        virt_kind,
+    )
+}
+
+pub fn empty_backing_kind_ok_for_arch(
+    kind_arch: PteKindArch,
+    dma_flags: u32,
+    kind_override: u32,
+    backing_kind: u8,
+    virt_kind: u8,
+) -> bool {
+    let requested = resolve_mapping_pte_kind_for_arch(
+        kind_arch,
         dma_flags,
         kind_override,
         false,
         backing_kind,
         virt_kind,
+        false,
     );
-    let own = resolve_mapping_pte_kind(turing_plus, 0, 0, false, backing_kind, 0);
+    let own = resolve_mapping_pte_kind_for_arch(kind_arch, 0, 0, false, backing_kind, 0, false);
     requested.is_ok() && requested == own
 }
 
 /// Resolves `(pte_kind, read_only, volatile)` for `NVOS46` (`MAP_MEMORY_DMA` / `NV00FE` `MAP`)
-/// matching `virtmemMapTo_IMPL` (`virtual_mem.c:1218-1302`) and `dmaUpdateVASpace`
+/// matching `virtmemMapTo_IMPL` (`virtual_mem.c:1304-1368`) and `dmaUpdateVASpace`
 /// (`virt_mem_allocator_gm107.c:1323-1342`).
 pub fn resolve_mapping_pte_attrs(
     turing_plus: bool,
@@ -10509,13 +10897,37 @@ pub fn resolve_mapping_pte_attrs(
     backing_kind: u8,
     virt_kind: u8,
 ) -> Result<(u8, bool, bool), NvStatus> {
-    let pte_kind = resolve_mapping_pte_kind(
-        turing_plus,
+    resolve_mapping_pte_attrs_for_arch(
+        PteKindArch::from_turing_plus(turing_plus),
+        dma_flags,
+        kind_override,
+        is_sysmem,
+        default_gpu_cacheable,
+        backing_kind,
+        virt_kind,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_mapping_pte_attrs_for_arch(
+    kind_arch: PteKindArch,
+    dma_flags: u32,
+    kind_override: u32,
+    is_sysmem: bool,
+    default_gpu_cacheable: bool,
+    backing_kind: u8,
+    virt_kind: u8,
+    force_compressed_latched: bool,
+) -> Result<(u8, bool, bool), NvStatus> {
+    let pte_kind = resolve_mapping_pte_kind_for_arch(
+        kind_arch,
         dma_flags,
         kind_override,
         is_sysmem,
         backing_kind,
         virt_kind,
+        force_compressed_latched,
     )?;
     let read_only = match dma_flags & 0x3 {
         // `dmaUpdateVASpace_GF100`: `NVOS46_FLAGS_ACCESS_WRITE_ONLY` (2) sets the
@@ -14559,6 +14971,143 @@ pub(super) mod tests {
         check(&mut table, 1, 0x10);
     }
 
+    #[test]
+    fn blackwell2_depth_stencil_and_kind_override_match_610_43_03() {
+        // Depth/stencil (type = 1) attributes from RTX 5080 (GB203, 610.43.03) VK3D captures:
+        // (name, attr_uncompressed, turing_uncompr, turing_compr, gb20b_uncompr, gb20b_compr)
+        let cases = [
+            (
+                "D16_UNORM",
+                0x013a_0002u32,
+                0x01u32,
+                0x0bu32,
+                0x01u32,
+                0x0bu32,
+            ),
+            ("D24_S8_S8Z24", 0x010a_0004, 0x03, 0x0c, 0x06, 0x08),
+            ("D24_S8_Z24S8", 0x0102_0004, 0x05, 0x0e, 0x06, 0x08),
+            ("D32_SFLOAT", 0x0116_0004, 0x06, 0x09, 0x06, 0x08),
+            ("D32_SFLOAT_S8", 0x012e_0005, 0x04, 0x0d, 0x06, 0x08),
+            ("S8_UINT", 0x0102_0001, 0x02, 0x0a, 0x02, 0x0a),
+        ];
+        for (name, base_attr, tu_u, tu_c, igpu_u, igpu_c) in cases {
+            for (arch, want_u, want_c) in [
+                (PteKindArch::Turing, tu_u, tu_c),
+                (PteKindArch::Blackwell2Gmk, 0x06, 0x08),
+                (PteKindArch::Blackwell2Igpu, igpu_u, igpu_c),
+            ] {
+                let mut p_u = Params::read(&make_video_block(PAGE_64K, 1, FLAG_VIRTUAL, 0));
+                p_u.kind = 1; // NVOS32_TYPE_DEPTH
+                p_u.attr = base_attr;
+                resources_for_kind_arch(
+                    &mut p_u,
+                    Space::Virtual,
+                    arch,
+                    PageGeometry::V2_DEFAULT,
+                    false,
+                )
+                .unwrap();
+                assert_eq!(p_u.format, want_u, "{name} {arch:?} uncompressed");
+
+                let mut p_c = Params::read(&make_video_block(PAGE_64K, 1, 0, 0));
+                p_c.kind = 1; // NVOS32_TYPE_DEPTH
+                p_c.attr = base_attr | (2 << 12); // COMPR_ANY
+                resources_for_kind_arch(
+                    &mut p_c,
+                    Space::Framebuffer,
+                    arch,
+                    PageGeometry::V2_DEFAULT,
+                    false,
+                )
+                .unwrap();
+                assert_eq!(p_c.format, want_c, "{name} {arch:?} compressed");
+            }
+        }
+
+        // PAGE_KIND_OVERRIDE_YES validates against `FB_IS_KIND_SUPPORTED` per chip generation.
+        for k in 0x00u32..=0x0f {
+            let gmk = resolve_mapping_pte_kind_for_arch(
+                PteKindArch::Blackwell2Gmk,
+                0x8_0000,
+                k,
+                false,
+                0x08,
+                0,
+                false,
+            );
+            let want_gmk = matches!(k, 0x00 | 0x06 | 0x08 | 0x09 | 0x0f);
+            assert_eq!(gmk.is_ok(), want_gmk, "GB202 override kind {k:#x}");
+
+            let igpu = resolve_mapping_pte_kind_for_arch(
+                PteKindArch::Blackwell2Igpu,
+                0x8_0000,
+                k,
+                false,
+                0x08,
+                0,
+                false,
+            );
+            let want_igpu = matches!(k, 0x00..=0x02 | 0x06 | 0x08..=0x0b | 0x0f);
+            assert_eq!(igpu.is_ok(), want_igpu, "GB20B override kind {k:#x}");
+        }
+        assert_eq!(
+            resolve_mapping_pte_kind_for_arch(
+                PteKindArch::Blackwell2Gmk,
+                0x8_0000,
+                0xfe,
+                false,
+                0x06,
+                0,
+                false
+            ),
+            Ok(0x06)
+        );
+        assert_eq!(
+            resolve_mapping_pte_kind_for_arch(
+                PteKindArch::Blackwell2Gmk,
+                0x8_0000,
+                0xca,
+                false,
+                0x06,
+                0,
+                false
+            ),
+            Ok(0x0f)
+        );
+        // `memmgrChooseKindZ_{GB202,GB20B}` do not reject `depth == 0`, and GB20B maps
+        // unmatched `(zformat, zspacking)` combinations to GMK (0x06) / GMK_COMPRESSIBLE (0x08).
+        for arch in [PteKindArch::Blackwell2Gmk, PteKindArch::Blackwell2Igpu] {
+            let mut p_d0 = Params::read(&make_video_block(PAGE_64K, 1, FLAG_VIRTUAL, 0));
+            p_d0.kind = 1;
+            p_d0.attr = (2 << 23) | (6 << 19); // depth = 0, unmatched zspacking = 6
+            resources_for_kind_arch(
+                &mut p_d0,
+                Space::Virtual,
+                arch,
+                PageGeometry::V2_DEFAULT,
+                false,
+            )
+            .unwrap();
+            assert_eq!(p_d0.format, 0x06, "{arch:?} depth=0 unmatched packing");
+
+            let mut p_d0_c = Params::read(&make_video_block(PAGE_64K, 1, 0, 0));
+            p_d0_c.kind = 1;
+            p_d0_c.attr = (2 << 23) | (6 << 19) | (2 << 12);
+            resources_for_kind_arch(
+                &mut p_d0_c,
+                Space::Framebuffer,
+                arch,
+                PageGeometry::V2_DEFAULT,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                p_d0_c.format, 0x08,
+                "{arch:?} depth=0 unmatched packing compressed"
+            );
+        }
+    }
+
     fn scrub_block(size: u64) -> [u8; PARAMS] {
         make_video_block(size, 2, 0, PAGE_64K)
     }
@@ -15107,9 +15656,18 @@ pub(super) mod tests {
             let block = make_video_block((1 + random(8)) * PAGE_64K, 1, 0, PAGE_64K);
             fail::set(Some("ScatterSegment"));
             let probes: std::vec::Vec<_> = (0..SEQS)
-                .map(|i| table.fits_after(first.wrapping_add(i), 7, &block, &region, true, geom))
+                .map(|i| {
+                    table.fits_after(
+                        first.wrapping_add(i),
+                        7,
+                        &block,
+                        &region,
+                        PteKindArch::Turing,
+                        geom,
+                    )
+                })
                 .collect();
-            let got = table.earliest_unblock(7, &block, &region, true, geom);
+            let got = table.earliest_unblock(7, &block, &region, PteKindArch::Turing, geom);
             fail::set(None);
             let at = probes.iter().position(|p| *p != Ok(false)).unwrap();
             let want = probes[at].map(|_| Some(first.wrapping_add(at as u32)));
@@ -15672,7 +16230,7 @@ pub(super) mod tests {
             offset: 0x2000_0000,
             bytes: 0x20_0000,
             page: PAGE_64K,
-            pte_kind: 0x06,
+            pte_kind: 0,
             scatter_id: 0,
         };
         let sys_a = Backing::System {
@@ -16626,5 +17184,224 @@ pub(super) mod tests {
             ),
             Err(status::INVALID_STATE)
         );
+    }
+
+    #[test]
+    fn enable_force_compressed_map_upgrades_kinds_and_latches_per_backing() {
+        // Before bit 30 / latch: PAGE_KIND_VIRTUAL with virt_kind=0x06 over compressible 0x08
+        // maps uncompressed 0x06.
+        assert_eq!(
+            resolve_mapping_pte_kind_for_arch(
+                PteKindArch::Blackwell2Gmk,
+                0x0000_0208,
+                0,
+                false,
+                0x08,
+                0x06,
+                false,
+            ),
+            Ok(0x06)
+        );
+        // With bit 30 (ENABLE_FORCE_COMPRESSED_MAP_TRUE): upgrades 0x06 -> 0x08 (PLC allowed)
+        // or 0x09 (PLC disallowed on backing).
+        assert_eq!(
+            resolve_mapping_pte_kind_for_arch(
+                PteKindArch::Blackwell2Gmk,
+                DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x0208,
+                0,
+                false,
+                0x08,
+                0x06,
+                false,
+            ),
+            Ok(0x08)
+        );
+        assert_eq!(
+            resolve_mapping_pte_kind_for_arch(
+                PteKindArch::Blackwell2Gmk,
+                DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x0208,
+                0,
+                false,
+                0x09,
+                0x06,
+                false,
+            ),
+            Ok(0x09)
+        );
+        // Subsequent mapping without bit 30 inherits latched state.
+        assert_eq!(
+            resolve_mapping_pte_kind_for_arch(
+                PteKindArch::Blackwell2Gmk,
+                0x0000_0008,
+                0,
+                false,
+                0x08,
+                0x06,
+                true,
+            ),
+            Ok(0x08)
+        );
+        assert_eq!(
+            resolve_mapping_pte_kind_for_arch(
+                PteKindArch::Blackwell2Gmk,
+                0x0000_0008,
+                0,
+                false,
+                0x09,
+                0x06,
+                true,
+            ),
+            Ok(0x09)
+        );
+        // Turing upgrades Z/S kinds to their matching compressed Z/S equivalents.
+        for (virt, want) in [
+            (0x01u8, 0x0bu8),
+            (0x02, 0x0a),
+            (0x03, 0x0c),
+            (0x04, 0x0d),
+            (0x05, 0x0e),
+            (0x06, 0x08),
+        ] {
+            assert_eq!(
+                resolve_mapping_pte_kind_for_arch(
+                    PteKindArch::Turing,
+                    DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x08,
+                    0,
+                    false,
+                    0x08,
+                    virt,
+                    false,
+                ),
+                Ok(want),
+                "Turing virt kind {virt:#x}"
+            );
+        }
+        // Uncompressed VRAM backing or sysmem: bit 30 is a no-op.
+        assert_eq!(
+            resolve_mapping_pte_kind_for_arch(
+                PteKindArch::Blackwell2Gmk,
+                DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x0208,
+                0,
+                false,
+                0x06,
+                0x06,
+                false,
+            ),
+            Ok(0x06)
+        );
+        assert_eq!(
+            resolve_mapping_pte_kind_for_arch(
+                PteKindArch::Blackwell2Gmk,
+                DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x0208,
+                0,
+                true,
+                0x08,
+                0x06,
+                true,
+            ),
+            Ok(0x06)
+        );
+        // PITCH / SMSKED_MESSAGE override under force-compressed is INVALID on Turing/GB20B
+        // and GMK_C on GB202 (`memmgrGetCompressedKind_GB202`).
+        for kind_ovr in [0x00u32, 0x0f] {
+            assert_eq!(
+                resolve_mapping_pte_kind_for_arch(
+                    PteKindArch::Turing,
+                    DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x8_0000,
+                    kind_ovr,
+                    false,
+                    0x08,
+                    0,
+                    false,
+                ),
+                Err(status::INVALID_ARGUMENT),
+                "Turing force-compressed override {kind_ovr:#x}"
+            );
+            assert_eq!(
+                resolve_mapping_pte_kind_for_arch(
+                    PteKindArch::Blackwell2Gmk,
+                    DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x8_0000,
+                    kind_ovr,
+                    false,
+                    0x08,
+                    0,
+                    false,
+                ),
+                Ok(0x08),
+                "GB202 force-compressed override {kind_ovr:#x}"
+            );
+        }
+        // Pre-Turing Legacy ignores bit 30 and preserves raw legacy kinds.
+        assert_eq!(
+            resolve_mapping_pte_kind_for_arch(
+                PteKindArch::Legacy,
+                DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x08,
+                0,
+                false,
+                0xfe,
+                0xfe,
+                false,
+            ),
+            Ok(0xfe)
+        );
+
+        // Table latch lifecycle: latches only compressible non-empty VRAM, idempotent,
+        // handles scatter backings, and clears on drop_video_orphan when unreferenced.
+        let mut table: Table = Table::new();
+        let compr = Backing::Video {
+            offset: 0x10_0000,
+            bytes: PAGE_64K,
+            page: PAGE_64K,
+            pte_kind: 0x08,
+            scatter_id: 0,
+        };
+        let compr_scatter = Backing::Video {
+            offset: 0x30_0000,
+            bytes: PAGE_64K * 2,
+            page: PAGE_64K,
+            pte_kind: 0x08,
+            scatter_id: 7,
+        };
+        let uncompr = Backing::Video {
+            offset: 0x20_0000,
+            bytes: PAGE_64K,
+            page: PAGE_64K,
+            pte_kind: 0x06,
+            scatter_id: 0,
+        };
+        let empty = Backing::Video {
+            offset: 0,
+            bytes: 0,
+            page: PAGE_4K,
+            pte_kind: KIND_SMSKED_MESSAGE_VOLTA,
+            scatter_id: 0,
+        };
+        assert!(!table.is_force_compressed_map(1, compr));
+        assert_eq!(table.latch_force_compressed_map(1, uncompr), Ok(false));
+        assert_eq!(table.latch_force_compressed_map(1, empty), Ok(false));
+        assert_eq!(table.latch_force_compressed_map(1, compr), Ok(true));
+        assert_eq!(table.latch_force_compressed_map(1, compr_scatter), Ok(true));
+        assert!(table.is_force_compressed_map(1, compr));
+        assert!(table.is_force_compressed_map(1, compr_scatter));
+        assert!(!table.is_force_compressed_map(2, compr));
+        assert_eq!(table.latch_force_compressed_map(1, compr), Ok(false));
+        // drop_video_orphan clears force_compressed once no object/pin references the backing.
+        table
+            .insert(Object {
+                client: 1,
+                handle: 0,
+                gpu: 1,
+                size: PAGE_64K,
+                backing: compr,
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
+        table.drop_video_orphan(1, 0x10_0000);
+        assert!(!table.is_force_compressed_map(1, compr));
+        assert!(table.is_force_compressed_map(1, compr_scatter));
+        table.clear_force_compressed_map(1, compr_scatter);
+        assert!(!table.is_force_compressed_map(1, compr_scatter));
     }
 }
