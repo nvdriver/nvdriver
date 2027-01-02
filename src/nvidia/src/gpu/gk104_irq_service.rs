@@ -8,6 +8,7 @@
 //! Pascal+/Volta W1S/W1C (`0x160`/`0x180`) path.
 
 use crate::gpu::bar0_poll::is_pri_fault_word;
+use crate::gpu::evo_pushbuf::{self, irq_regs as disp_irq_regs};
 use crate::gpu::gk104_disp_super;
 use crate::gpu::gk104_fifo::{
     GK104_PBDMA_COUNT, PMC_INTR_MSK_0_REG, PPBDMA_HCE_INTR_BASE, PPBDMA_INTR_0_BASE, PPBDMA_STRIDE,
@@ -20,6 +21,8 @@ use nv_rs_abi::NvStatus;
 
 /// `NV_PMC_INTR_0` bit 26 (`PDISP`).
 pub const NV_PMC_INTR_PDISP_BIT: u32 = 1 << 26;
+/// `NV_PDISP_DSI_RM_INTR_ERR` (`0x61009c`): EVO core/channel error interrupt latch (W1C).
+const PDISP_RM_INTR_ERR: u32 = 0x0061_009c;
 
 const PFIFO_INTR_0: u32 = 0x0000_2100;
 const PFIFO_INTR_MMU_FAULT_ID: u32 = 0x0000_259c;
@@ -298,12 +301,22 @@ impl Gk104IrqServicer {
         pdisp_already_acked: bool,
     ) -> Result<(bool, bool), NvStatus> {
         let mut pdisp_deferred = pdisp_already_acked;
-        if !pdisp_already_acked && (self.active_mask & NV_PMC_INTR_PDISP_BIT) != 0 {
-            let stop = gk104_disp_super::ack_supervisor_irq(io)?;
-            if stop != 0 {
-                outcome.display_stops |= stop;
-                self.pending_outcome.display_stops |= stop;
-                pdisp_deferred = true;
+        if (self.active_mask & NV_PMC_INTR_PDISP_BIT) != 0 {
+            let dispatch = read_checked(io, disp_irq_regs::NV_PDISP_DSI_RM_INTR_DISPATCH)?;
+            if (dispatch & disp_irq_regs::DISPATCH_AWAKEN_BIT) != 0 {
+                let _ = evo_pushbuf::ack_awaken_irq(io)?;
+            }
+            let disp_err = read_checked(io, PDISP_RM_INTR_ERR)?;
+            if disp_err != 0 {
+                io.write32(PDISP_RM_INTR_ERR, disp_err)?;
+            }
+            if !pdisp_already_acked && (dispatch & disp_irq_regs::DISPATCH_SV_BIT) != 0 {
+                let stop = gk104_disp_super::ack_supervisor_irq(io)?;
+                if stop != 0 {
+                    outcome.display_stops |= stop;
+                    self.pending_outcome.display_stops |= stop;
+                    pdisp_deferred = true;
+                }
             }
         }
 
@@ -342,13 +355,15 @@ impl Gk104IrqServicer {
                                 // or `0xbad0_0000..=0xbadf_ffff`, so do not reject it as a PRI fault.
                                 let data = io.read32(PGRAPH_FECS_CTXCTL_DATA)?;
                                 let (info, mthd) = pack_fecs_bad_fwmthd(code, class, addr);
-                                outcome.fecs_err_info = info;
-                                outcome.fecs_err_mthd = mthd;
-                                outcome.fecs_err_data = data;
-                                self.pending_outcome.fecs_err_info = info;
-                                self.pending_outcome.fecs_err_mthd = mthd;
-                                self.pending_outcome.fecs_err_data = data;
-                            } else {
+                                if outcome.fecs_err_info == 0 {
+                                    outcome.fecs_err_info = info;
+                                    outcome.fecs_err_mthd = mthd;
+                                    outcome.fecs_err_data = data;
+                                    self.pending_outcome.fecs_err_info = info;
+                                    self.pending_outcome.fecs_err_mthd = mthd;
+                                    self.pending_outcome.fecs_err_data = data;
+                                }
+                            } else if outcome.fecs_err_info == 0 {
                                 let info = FECS_ERR_VALID | (code & 0xffff);
                                 outcome.fecs_err_info = info;
                                 self.pending_outcome.fecs_err_info = info;
@@ -590,6 +605,13 @@ mod tests {
                         .unwrap_or(0)
                         & disp_irq::SV_INTR_ALL)
                         != 0
+                        || self
+                            .regs
+                            .get(&disp_irq::NV_PDISP_DSI_RM_INTR_AWAKEN)
+                            .copied()
+                            .unwrap_or(0)
+                            != 0
+                        || self.regs.get(&PDISP_RM_INTR_ERR).copied().unwrap_or(0) != 0
                     {
                         pmc |= NV_PMC_INTR_PDISP_BIT;
                     }
@@ -603,11 +625,19 @@ mod tests {
                         .get(&disp_irq::NV_PDISP_DSI_RM_INTR_SV)
                         .copied()
                         .unwrap_or(0);
-                    Ok(if (sv & disp_irq::SV_INTR_ALL) != 0 {
-                        disp_irq::DISPATCH_SV_BIT
-                    } else {
-                        0
-                    })
+                    let awaken = self
+                        .regs
+                        .get(&disp_irq::NV_PDISP_DSI_RM_INTR_AWAKEN)
+                        .copied()
+                        .unwrap_or(0);
+                    let mut d = 0u32;
+                    if (sv & disp_irq::SV_INTR_ALL) != 0 {
+                        d |= disp_irq::DISPATCH_SV_BIT;
+                    }
+                    if awaken != 0 {
+                        d |= disp_irq::DISPATCH_AWAKEN_BIT;
+                    }
+                    Ok(d)
                 }
                 PGRAPH_FECS_CTXCTL_CODE
                 | PGRAPH_FECS_CTXCTL_CLASS
@@ -676,6 +706,8 @@ mod tests {
                 | PGRAPH_EXCEPTION
                 | PGRAPH_EXCEPTION1
                 | PGRAPH_EXCEPTION2
+                | PDISP_RM_INTR_ERR
+                | disp_irq::NV_PDISP_DSI_RM_INTR_AWAKEN
                 | disp_irq::NV_PDISP_DSI_RM_INTR_SV => {
                     let cur = self.regs.get(&offset).copied().unwrap_or(0);
                     self.regs.insert(offset, cur & !value);
@@ -1037,5 +1069,44 @@ mod tests {
         let again = svc.thread_service(&mut gpu).unwrap();
         assert_eq!(again.fecs_err_info, 0);
         assert_eq!(again.pgraph_serviced, 0);
+    }
+
+    #[test]
+    fn acks_non_supervisor_pdisp_awaken_and_error_without_quarantine() {
+        let mut gpu = MockGk104::new();
+        gpu.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.regs.insert(disp_irq::NV_PDISP_DSI_RM_INTR_AWAKEN, 0x1);
+        gpu.regs.insert(PDISP_RM_INTR_ERR, 0x2);
+
+        let mut svc = Gk104IrqServicer::new(NV_PMC_INTR_PDISP_BIT);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(gpu.regs[&disp_irq::NV_PDISP_DSI_RM_INTR_AWAKEN], 0);
+        assert_eq!(gpu.regs[&PDISP_RM_INTR_ERR], 0);
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.rearmed_mask, NV_PMC_INTR_PDISP_BIT);
+    }
+
+    #[test]
+    fn retry_after_leaf_err_preserves_retained_fecs_error() {
+        let mut gpu = MockGk104::new();
+        gpu.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.regs
+            .insert(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR | (1 << 21));
+        gpu.regs.insert(PGRAPH_FECS_INTR, 1);
+        gpu.regs.insert(PGRAPH_FECS_CTXCTL_CODE, 0x0002);
+        gpu.regs.insert(PGRAPH_FIFO, PGRAPH_FIFO_ENABLE_ALL);
+        gpu.inject_read = Some((PGRAPH_EXCEPTION, 0xbadf_130a));
+
+        let mut svc = Gk104IrqServicer::new(PMC_BIT_PGRAPH);
+        assert_eq!(svc.thread_service(&mut gpu), Err(NvStatus(0x40)));
+        assert_eq!(svc.pending_outcome().fecs_err_info, FECS_ERR_VALID | 2);
+
+        // Even if FECS latches code 0x0004 before retry, the retained record (0x0002) is preserved.
+        gpu.regs.insert(PGRAPH_FECS_INTR, 1);
+        gpu.regs.insert(PGRAPH_FECS_CTXCTL_CODE, 0x0004);
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.fecs_err_info, FECS_ERR_VALID | 2);
+        assert_eq!(out.stuck_mask, 0);
     }
 }
