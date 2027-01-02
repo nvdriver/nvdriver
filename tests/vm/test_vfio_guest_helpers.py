@@ -634,6 +634,48 @@ class Hole64Tests(unittest.TestCase):
             self.assertTrue(vfio.guest_has_large_bar(["0000:04:00.0"], sysfs=td))
             self.assertFalse(vfio.guest_has_large_bar([], sysfs=td))
 
+    def test_a_gpu_without_any_bar_counts_as_large(self) -> None:
+        # #5085 review: a `resource` file that lists no BAR (all-zero lines, or empty) is a layout
+        # that was not read, not a small one. It fails closed like an unreadable file: large, so
+        # two such GPUs keep the 256 GiB floor and the 40-bit width.
+        pair = ["0000:01:00.0", "0000:02:00.0"]
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {"0000:01:00.0": [], "0000:02:00.0": [16 << 20, 0, 256 << 20]})
+            self.assertTrue(vfio.guest_has_large_bar(["0000:01:00.0"], sysfs=root))
+            self.assertEqual(vfio.bar_layout(pair, sysfs=root)["0000:01:00.0"], None)
+            self.assertTrue(vfio.guest_has_large_bar(pair, sysfs=root))
+            self.assertEqual(vfio.hole64_gb_for(pair, sysfs=root), 256)
+            empty = Path(td) / "0000:03:00.0"
+            empty.mkdir()
+            (empty / "resource").write_text("")
+            self.assertTrue(vfio.guest_has_large_bar(["0000:03:00.0"], sysfs=root))
+            # A GPU that the snapshot does not list is unknown too.
+            self.assertTrue(vfio.guest_has_large_bar(["0000:02:00.0"], layout={}))
+
+    def test_classification_and_sizing_share_one_bar_snapshot(self) -> None:
+        # #5085 review: the classification and the BAR total must come from one read of each
+        # GPU's BARs. Here the second read of a GPU would show a 16 GiB BAR1 where the first
+        # showed 256 MiB: with two reads the guest was classified small (64 GiB per card) but
+        # sized from the large layout. One snapshot gives one answer.
+        pair = ["0000:01:00.0", "0000:02:00.0"]
+        small, large = (16 << 20, 0, 256 << 20), (16 << 20, 0, 16 << 30)
+        reads: dict[str, int] = {}
+
+        def changing(bdf: str, sysfs: str):
+            reads[bdf] = reads.get(bdf, 0) + 1
+            return iter(small if reads[bdf] == 1 else large)
+
+        with mock.patch.object(vfio, "_bar_sizes", side_effect=changing):
+            hole = vfio.hole64_gb_for(pair, sysfs="/nonexistent")
+        self.assertEqual(reads, {bdf: 1 for bdf in pair})
+        self.assertEqual(hole, 128)  # small: 64 GiB per card, from the same snapshot as the total
+        # A snapshot that is passed in is not read again, and decides both.
+        layout = {bdf: large for bdf in pair}
+        with mock.patch.object(vfio, "_bar_sizes", side_effect=AssertionError("read again")):
+            large_bar = vfio.guest_has_large_bar(pair, layout=layout)
+            self.assertTrue(large_bar)
+            self.assertEqual(vfio.hole64_gb_for(pair, large_bar=large_bar, layout=layout), 256)
+
     def test_small_bar_pair_keeps_base_sizing_and_39_bits(self) -> None:
         # Two GPUs whose BARs are all under 1 GiB: the base (64 GiB per card) sizing and the
         # width the layout computes, which fits a 39-bit host DMAR aperture.

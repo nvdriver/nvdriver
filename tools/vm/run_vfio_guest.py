@@ -3132,28 +3132,49 @@ def _bar_sizes(bdf: str, sysfs: str) -> Iterable[int]:
 LARGE_BAR_BYTES = 1 << 30  # 1 GiB: the BAR size that separates the conservative guests from the rest
 
 
-def guest_has_large_bar(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> bool:
+BarLayout = dict[str, tuple[int, ...] | None]
+
+
+def bar_layout(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> BarLayout:
+    """One snapshot of the BAR sizes of each requested GPU, read once from `sysfs`, for the
+    classification (guest_has_large_bar) and the sizing (hole64_gb_for) to share.
+
+    A GPU maps to None when its layout is unknown: the `resource` file cannot be read or
+    parsed, or it lists no BAR at all. A passed-through GPU always has BARs, so an empty list
+    is a layout that was not read, not a small one."""
+    layout: BarLayout = {}
+    for bdf in bdfs:
+        try:
+            sizes = tuple(_bar_sizes(bdf, sysfs))
+        except (OSError, ValueError):
+            sizes = ()
+        layout[bdf] = sizes or None
+    return layout
+
+
+def guest_has_large_bar(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices",
+                        layout: BarLayout | None = None) -> bool:
     """True when any requested GPU carries a BAR of 1 GiB or more, or when the BAR layout of
-    any requested GPU cannot be read.
+    any requested GPU is unknown.
 
     Every GPU NVDriver targets for multi-GPU guests has BARs of 8-16 GiB (V100-PCIE-16GB,
     P100, A100 40 GB, RTX PRO 6000), and those are the only guests with a measured failure
     behind the conservative 40-bit guest width, so they keep it. Only guests whose largest BAR
     is under 1 GiB -- where the base (per-card) hole sizing demonstrably passed the 39-bit host
-    aperture check -- are allowed to take the base sizing and the narrower width. An unreadable
-    or unparseable `resource` file fails closed: an unknown BAR layout is treated as large."""
+    aperture check -- are allowed to take the base sizing and the narrower width. An unknown
+    layout (see bar_layout: unreadable, unparseable or without any BAR) fails closed and is
+    treated as large. `layout` is a snapshot from bar_layout(); None reads one from `sysfs`."""
+    if layout is None:
+        layout = bar_layout(bdfs, sysfs=sysfs)
     for bdf in bdfs:
-        try:
-            sizes = list(_bar_sizes(bdf, sysfs))
-        except (OSError, ValueError):
-            return True
-        if any(size >= LARGE_BAR_BYTES for size in sizes):
+        sizes = layout.get(bdf)
+        if not sizes or any(size >= LARGE_BAR_BYTES for size in sizes):
             return True
     return False
 
 
 def hole64_gb_for(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices",
-                  large_bar: bool | None = None) -> int:
+                  large_bar: bool | None = None, layout: BarLayout | None = None) -> int:
     """Size in GiB of the guest 64-bit PCI hole: at least 64 GiB per GPU, and at least twice the
     sum of the GPUs' BAR sizes, rounded up to a power of two, so that each BAR fits at its
     natural alignment. A 128 GiB BAR1 (RTX PRO 6000 Blackwell Server Edition) needs 512 GiB.
@@ -3164,21 +3185,19 @@ def hole64_gb_for(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices",
     and eight or more GPUs, keep 64 GiB per card (512 GiB at eight), because QEMU moves guest
     RAM to 1 TiB on AMD hosts once the hole would end past ~1012 GiB.
 
-    `large_bar` overrides the guest_has_large_bar() lookup; None (the default) reads the BARs
-    from `sysfs`, so an unreadable layout still takes the large-BAR sizing."""
+    `layout` is a snapshot from bar_layout(); None reads one from `sysfs`. The classification
+    and the BAR total both come from that one snapshot, so they cannot see two different
+    layouts. `large_bar` overrides the guest_has_large_bar() decision on it; None (the default)
+    takes that decision, so an unknown layout still takes the large-BAR sizing."""
     count = len(bdfs)
     floor = max(64, 64 * count)
+    if layout is None:
+        layout = bar_layout(bdfs, sysfs=sysfs)
     if large_bar is None:
-        large_bar = guest_has_large_bar(bdfs, sysfs=sysfs)
+        large_bar = guest_has_large_bar(bdfs, layout=layout)
     if large_bar and 2 <= count <= 7:
         floor = min(512, max(256, 128 * count))
-    total = 0
-    for bdf in bdfs:
-        try:
-            for size in _bar_sizes(bdf, sysfs):
-                total += size
-        except (OSError, ValueError):
-            continue
+    total = sum(sum(layout.get(bdf) or ()) for bdf in bdfs)
     need = 1 << max(0, (2 * total - 1).bit_length() - 30) if total else 0
     return max(floor, need)
 
@@ -4317,9 +4336,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
-    # Read the GPUs' BAR layout once, so the hole sizing and the guest width agree on it.
-    large_bar = guest_has_large_bar(bdfs)
-    hole64_gb = hole64_gb_for(bdfs, large_bar=large_bar)
+    # Read the GPUs' BAR layout once, so the classification, the hole sizing and the guest width
+    # all agree on one snapshot of it.
+    layout = bar_layout(bdfs)
+    large_bar = guest_has_large_bar(bdfs, layout=layout)
+    hole64_gb = hole64_gb_for(bdfs, large_bar=large_bar, layout=layout)
     if cpu_override is None:
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb, amd_host=host_is_amd(),
                                                      large_bars=large_bar, gpu_count=len(bdfs)),
