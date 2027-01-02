@@ -1331,6 +1331,19 @@ mod tests {
                 Err(Boost3Refusal::ThermalPolicyTable)
             );
         }
+
+        // Case 8: Tesla P40 with complete Thermal Policy header, `target_idx == 0xff`, and a
+        // declared nonempty entry array extending past ROM EOF must fail closed rather than
+        // returning the 84 C fallback.
+        let mut trunc_p40_th = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        let th_eof = trunc_p40_th.len() - 10; // fits 6B header + 4B (< 28B declared entry)
+        trunc_p40_th[0x200 + BIT_P_THERM_POLICY_PTR..0x200 + BIT_P_THERM_POLICY_PTR + 4]
+            .copy_from_slice(&(th_eof as u32).to_le_bytes());
+        trunc_p40_th[th_eof..th_eof + 6].copy_from_slice(&[0x10, 6, 28, 1, 0xff, 0xff]);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&trunc_p40_th, GP102_BOOT0, PCI_ID_TESLA_P40),
+            Err(Boost3Refusal::ThermalPolicyTable)
+        );
     }
 
     #[test]
@@ -1382,6 +1395,25 @@ mod tests {
         wrong_ch[pp1 + 1] = 1;
         assert_eq!(
             Boost3VbiosConfig::from_rom(&wrong_ch, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+
+        // Truncated declared Power Policy array: `tgpPolicyIdx = 0` selects a complete first row,
+        // while a declared trailing row (`cnt = 2`) extends past EOF -> fails closed.
+        let mut trunc_pp = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        let pp_eof = trunc_pp.len() - (38 + 46 + 10); // fits header + row 0 + partial row 1
+        trunc_pp[0x200 + BIT_P_POWER_POLICY_PTR..0x200 + BIT_P_POWER_POLICY_PTR + 4]
+            .copy_from_slice(&(pp_eof as u32).to_le_bytes());
+        trunc_pp[pp_eof..pp_eof + 4].copy_from_slice(&[0x30, 38, 46, 2]);
+        trunc_pp[pp_eof + 0x0a] = 0;
+        let row0 = pp_eof + 38;
+        trunc_pp[row0] = POWER_POLICY_TYPE_TOTAL_GPU;
+        trunc_pp[row0 + 1] = 0;
+        trunc_pp[row0 + 2..row0 + 6].copy_from_slice(&125_000u32.to_le_bytes());
+        trunc_pp[row0 + 6..row0 + 10].copy_from_slice(&250_000u32.to_le_bytes());
+        trunc_pp[row0 + 10..row0 + 14].copy_from_slice(&300_000u32.to_le_bytes());
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&trunc_pp, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::PowerPolicyTable)
         );
     }
