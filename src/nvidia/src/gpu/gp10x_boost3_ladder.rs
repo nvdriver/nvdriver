@@ -49,16 +49,20 @@ const fn rail_supports(rail: LogicRail, required: LogicRail) -> bool {
 
 /// True when `point` satisfies an independently established safe P8 baseline contract
 /// (`expected_baseline`, e.g. from `gp107_clock_transition::p8_idle_operating_point`) and sits
-/// at or below `rated`.
+/// safely at or below `rated` (requiring `rated.rail` whenever any clock domain reaches `rated`).
 const fn is_safe_baseline(
     point: OperatingPoint,
     expected_baseline: OperatingPoint,
     rated: OperatingPoint,
 ) -> bool {
+    let touches_rated_clock = point.clocks.gpc_khz >= rated.clocks.gpc_khz
+        || point.clocks.xbar_khz >= rated.clocks.xbar_khz
+        || point.clocks.sys_khz >= rated.clocks.sys_khz;
     validate_operating_point(point)
         && !above_rated(point, rated)
         && !above_rated(point, expected_baseline)
         && rail_supports(point.rail, expected_baseline.rail)
+        && (!touches_rated_clock || rail_supports(point.rail, rated.rail))
 }
 
 /// The point to assume after a transition from `cur` to `target` failed part-way: per
@@ -299,8 +303,7 @@ where
     R: FnMut(&mut C) -> Result<OperatingPoint, NvStatus>,
 {
     if !validate_operating_point(rated)
-        || !validate_operating_point(expected_baseline)
-        || above_rated(expected_baseline, rated)
+        || !is_safe_baseline(expected_baseline, expected_baseline, rated)
     {
         return FailClosedOutcome::Failed {
             err: NvStatus::INVALID_ARGUMENT,
@@ -310,8 +313,7 @@ where
     if current.is_confirmed()
         && ((current.is_at_baseline()
             && is_safe_baseline(current.upper_bound, expected_baseline, rated))
-            || (!above_rated(current.upper_bound, rated)
-                && current.confirmed_rail_supports(rated.rail)))
+            || current.upper_bound == rated)
     {
         return FailClosedOutcome::AlreadyAtRated;
     }
@@ -866,8 +868,7 @@ pub fn select_refreshed_rated_point(
     match candidate {
         Some(live)
             if validate_operating_point(live)
-                && validate_operating_point(baseline)
-                && !above_rated(baseline, live)
+                && is_safe_baseline(baseline, baseline, live)
                 && rail_supports(live.rail, baseline.rail)
                 && live.clocks.gpc_khz <= peak_clocks.gpc_khz
                 && live.clocks.xbar_khz <= peak_clocks.xbar_khz
@@ -1732,17 +1733,29 @@ mod tests {
         );
         assert!(ladder.is_empty());
 
-        // Sub-rated points that pass raw `floor_gpc_mhz` (1139 MHz) but round down below it
-        // on the FLL grid (405/16 = 25.3125 MHz -> 45*25.3125 = 1139.06 -> 1139, while 1139
-        // rounds down to 44*25.3125 = 1113 MHz < 1139 MHz) must be excluded.
+        // Sub-rated points that pass raw `floor_gpc_mhz` (P0 nominal 1140 MHz) but round down
+        // below it on the FLL grid (45 * 405 / 16 = 1139 MHz < 1140 MHz) must be excluded
+        // strictly by the rounded-floor check, while neighboring row 12 (1166 -> 1164 MHz >= 1140)
+        // is admitted when slave P0 minima permit it.
+        let mut floor_rom = rom.clone();
+        let gpc_co = 0x30a + (3 + 9 * 6) + 3; // P0 slot=1, dom=0 (GPC)
+        let xbar_co = 0x30a + (3 + 9 * 6) + 3 + 6; // P0 slot=1, dom=1 (XBAR)
+        let sys_co = 0x30a + (3 + 9 * 6) + 3 + 3 * 6; // P0 slot=1, dom=3 (SYS)
+        floor_rom[gpc_co..gpc_co + 2].copy_from_slice(&1140u16.to_le_bytes());
+        floor_rom[xbar_co..xbar_co + 2].copy_from_slice(&800u16.to_le_bytes());
+        floor_rom[xbar_co + 2..xbar_co + 6]
+            .copy_from_slice(&(800u32 | (3695u32 << 14)).to_le_bytes());
+        floor_rom[sys_co..sys_co + 2].copy_from_slice(&800u16.to_le_bytes());
+        floor_rom[sys_co + 2..sys_co + 6]
+            .copy_from_slice(&(800u32 | (3417u32 << 14)).to_le_bytes());
         let mut floor_status = status.clone();
         // Row 11 sits between row 10 (1018 MHz) and row 12 (1166 MHz), keeping monotonicity intact.
         let off11 = 0x110usize + 11 * 0xa0;
-        floor_status[off11 + 12..off11 + 14].copy_from_slice(&1139u16.to_le_bytes());
+        floor_status[off11 + 12..off11 + 14].copy_from_slice(&1140u16.to_le_bytes());
         floor_status[off11 + 16..off11 + 20].copy_from_slice(&781_250u32.to_le_bytes());
         let n3 = ladder
             .populate_from_curve(
-                &rom,
+                &floor_rom,
                 &fll_group,
                 &floor_status,
                 &test_regulator(),
@@ -1752,8 +1765,11 @@ mod tests {
             )
             .unwrap();
         assert!(n3 > 0);
+        // Row 11 (1140 -> 1139 MHz) was excluded strictly by the rounded floor, and neighboring
+        // row 12 (1166 -> 1164 MHz) was admitted as the lowest rung.
+        assert_eq!(ladder.get(0).unwrap().clocks.gpc_khz, 1_164_000);
         for i in 0..n3 {
-            assert!(ladder.get(i).unwrap().clocks.gpc_khz >= 1_139_000);
+            assert!(ladder.get(i).unwrap().clocks.gpc_khz >= 1_140_000);
         }
 
         // Rated anchor above requested board ceiling fails closed and empties ladder.
@@ -2183,6 +2199,20 @@ mod tests {
             ),
             current
         );
+        // Downward refresh whose clocks coincide with `baseline` (1215 MHz) at a higher voltage
+        // (862.5 mV > baseline 781.25 mV) would leave the baseline undervolted for those clocks
+        // and must be rejected.
+        let eq_clk_warmer = test_point(baseline.clocks.gpc_khz, 862_500);
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(eq_clk_warmer),
+                peak.clocks,
+                baseline,
+                test_vid_grid_ok
+            ),
+            current
+        );
         // Malformed baseline rejects candidate.
         assert_eq!(
             select_refreshed_rated_point(
@@ -2412,6 +2442,83 @@ mod tests {
         );
         assert_eq!(su_cur, TrackedOperatingPoint::baseline(baseline));
         assert_eq!(su_log, std::vec!["baseline"]);
+
+        // Confirmed sub-rated P0 point whose rail merely equals rated (e.g. voltage plateau
+        // 2800 MHz @ 843.75 mV vs rated 3164 MHz @ 843.75 mV): MUST NOT return `AlreadyAtRated`
+        // (which would leave the caller believing the GPU is at rated); escalates to baseline.
+        let sub_equal_rail = test_point(2_800_000, rated.rail.target_uv);
+        let mut ser_cur = TrackedOperatingPoint::confirmed(sub_equal_rail);
+        let mut ser_log = std::vec::Vec::new();
+        let ser_out = execute_fail_closed_step_down(
+            &mut ser_log,
+            &mut ser_cur,
+            rated,
+            baseline,
+            |_| false,
+            |_, _| unreachable!("must not raise clocks via transition from sub-rated plateau"),
+            |_, _| unreachable!("must not raise clocks via FLL fallback from sub-rated plateau"),
+            |_, _| unreachable!(),
+            |log| {
+                log.push("baseline");
+                Ok(baseline)
+            },
+        );
+        assert_eq!(
+            ser_out,
+            FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
+        );
+        assert_eq!(ser_cur, TrackedOperatingPoint::baseline(baseline));
+        assert_eq!(ser_log, std::vec!["baseline"]);
+
+        // Equal-clock undervolted baseline after warm refresh (baseline 1215 MHz @ 781.25 mV vs
+        // refreshed rated 1215 MHz @ 862.5 mV):
+        // (a) Passing that incompatible baseline directly fails upfront with INVALID_ARGUMENT even
+        //     when `current` is confirmed at that baseline (never returns `AlreadyAtRated`).
+        let warm_eq_base_rated = test_point(baseline.clocks.gpc_khz, 862_500);
+        let mut eqb_cur = TrackedOperatingPoint::baseline(baseline);
+        let eqb_out = execute_fail_closed_step_down(
+            &mut (),
+            &mut eqb_cur,
+            warm_eq_base_rated,
+            baseline,
+            |_| false,
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert_eq!(
+            eqb_out,
+            FailClosedOutcome::Failed {
+                err: NvStatus::INVALID_ARGUMENT,
+                clocks_lowered: false,
+            }
+        );
+        // (b) Even with a distinct lower expected_baseline (900 MHz @ 781.25 mV), a cached
+        //     baseline or `restore_baseline` returning `1215 MHz @ 781.25 mV` (equal clock to
+        //     `warm_eq_base_rated` with lower voltage) must NOT return `AlreadyAtRated` or succeed.
+        let lower_expected_base = test_point(900_000, 781_250);
+        let mut eqb_restore_cur = TrackedOperatingPoint::baseline(baseline);
+        let eqb_restore_out = execute_fail_closed_step_down(
+            &mut (),
+            &mut eqb_restore_cur,
+            warm_eq_base_rated,
+            lower_expected_base,
+            |_| false,
+            |_, _| unreachable!("rail below warm_eq_base_rated skips clocks-first transition"),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_| Ok(baseline), // equal clock to rated at undervolted 781.25 mV
+        );
+        assert_eq!(
+            eqb_restore_out,
+            FailClosedOutcome::Failed {
+                err: NvStatus::INVALID_LOCK_STATE,
+                clocks_lowered: false,
+            }
+        );
+        assert_eq!(eqb_restore_cur.upper_bound, MAX_POINT);
+        assert!(!eqb_restore_cur.is_at_baseline());
 
         // Equal-clock undervolted point after warm refresh (3164 MHz @ 843.75 mV vs warm rated
         // 3164 MHz @ 862.5 mV): NOT `AlreadyAtRated`; must escalate straight to `restore_baseline`.
