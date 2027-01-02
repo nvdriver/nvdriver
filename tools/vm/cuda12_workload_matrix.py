@@ -197,6 +197,32 @@ def _ipc_child(mbytes, ebytes, q):
         q.put(("ERR", str(exc)))
 
 
+class WorkloadSkipped(RuntimeError):
+    """An optional workload could not run."""
+
+
+def _run_cases(cases):
+    passed = skipped = failed = 0
+    for name, run in cases:
+        try:
+            detail = run()
+        except WorkloadSkipped as exc:
+            print(f"WORKLOAD_SKIP {name} {exc}", flush=True)
+            skipped += 1
+        except Exception as exc:
+            print(f"WORKLOAD_FAIL {name} {exc}", flush=True)
+            failed += 1
+        else:
+            print(f"WORKLOAD_PASS {name} {detail or ''}", flush=True)
+            passed += 1
+    counts = f"passed={passed} skipped={skipped} failed={failed}"
+    if failed:
+        print(f"CUDA12_MATRIX_FAIL count={failed} {counts}", flush=True)
+        return 1
+    print(f"CUDA12_MATRIX_PASS all={passed} {counts}", flush=True)
+    return 0
+
+
 def main():
     unavailable = {}
 
@@ -581,38 +607,34 @@ def main():
             notes.append(f"nvml_temp={temp.value}C")
         except RuntimeError:
             notes.append("nvml=skipped")
-        return " ".join(notes)
+        detail = " ".join(notes)
+        if notes == ["ggml_cuda=skipped", "nvml=skipped"]:
+            raise WorkloadSkipped(detail)
+        return detail
 
-    # Driver API cases use the context initialized by cudaSetDevice above.
-    cases = (
-        ("cublas_f32_fp16_bf16_tc", test_cublas_gemms, ("runtime", "cublas")),
-        ("cublaslt_matmul", test_cublaslt, ("runtime", "cublaslt")),
-        ("streams_events_pinned", test_streams_events_pinned, ("runtime",)),
-        ("cuda_graphs_5x", test_cuda_graphs, ("runtime", "cublas")),
-        ("cuda_malloc_async", test_malloc_async, ("runtime",)),
-        ("cuda_vmm", test_vmm, ("runtime", "driver")),
-        ("managed_attach_policy_kernel", test_managed_memory_attach_and_kernel, ("runtime", "cublas")),
-        ("memcpy2d_and_host_register", test_memcpy2d_and_host_register, ("runtime",)),
-        ("multiprocess_4x_cublas", test_multiprocess_cublas, ("runtime", "cublas")),
-        ("cuda_ipc_mem_and_event", test_cuda_ipc, ("runtime", "driver")),
-        ("ggml_cuda_and_nvml", test_optional_ggml_and_nvml, ()),
-    )
-    failures = 0
-    for name, run, groups in cases:
-        missing = [f"{group}: {unavailable[group]}" for group in groups if group in unavailable]
-        try:
+    def guarded(run, groups):
+        def run_if_available():
+            missing = [f"{group}: {unavailable[group]}" for group in groups if group in unavailable]
             if missing:
                 raise RuntimeError("; ".join(missing))
-            detail = run()
-            print(f"WORKLOAD_PASS {name} {detail or ''}", flush=True)
-        except Exception as exc:
-            print(f"WORKLOAD_FAIL {name} {exc}", flush=True)
-            failures += 1
-    if failures:
-        print(f"CUDA12_MATRIX_FAIL count={failures}", flush=True)
-        return 1
-    print(f"CUDA12_MATRIX_PASS all={len(cases)}", flush=True)
-    return 0
+            return run()
+
+        return run_if_available
+
+    # Driver API cases use the context initialized by cudaSetDevice above.
+    return _run_cases((
+        ("cublas_f32_fp16_bf16_tc", guarded(test_cublas_gemms, ("runtime", "cublas"))),
+        ("cublaslt_matmul", guarded(test_cublaslt, ("runtime", "cublaslt"))),
+        ("streams_events_pinned", guarded(test_streams_events_pinned, ("runtime",))),
+        ("cuda_graphs_5x", guarded(test_cuda_graphs, ("runtime", "cublas"))),
+        ("cuda_malloc_async", guarded(test_malloc_async, ("runtime",))),
+        ("cuda_vmm", guarded(test_vmm, ("runtime", "driver"))),
+        ("managed_attach_policy_kernel", guarded(test_managed_memory_attach_and_kernel, ("runtime", "cublas"))),
+        ("memcpy2d_and_host_register", guarded(test_memcpy2d_and_host_register, ("runtime",))),
+        ("multiprocess_4x_cublas", guarded(test_multiprocess_cublas, ("runtime", "cublas"))),
+        ("cuda_ipc_mem_and_event", guarded(test_cuda_ipc, ("runtime", "driver"))),
+        ("ggml_cuda_and_nvml", test_optional_ggml_and_nvml),
+    ))
 
 
 if __name__ == "__main__":

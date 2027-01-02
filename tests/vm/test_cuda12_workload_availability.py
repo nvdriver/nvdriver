@@ -51,5 +51,5 @@ class CudaWorkloadAvailabilityTests(unittest.TestCase):
         self.assertEqual(len(failures), 10)
         self.assertEqual(len({line.split()[1] for line in failures}), 10)
         self.assertTrue(all("runtime: unavailable libcudart.so.12" in line for line in failures))
-        self.assertIn("WORKLOAD_PASS ggml_cuda_and_nvml ggml_cuda=skipped nvml=skipped", lines)
-        self.assertEqual(lines[-1], "CUDA12_MATRIX_FAIL count=10")
+        self.assertIn("WORKLOAD_SKIP ggml_cuda_and_nvml ggml_cuda=skipped nvml=skipped", lines)
+        self.assertEqual(lines[-1], "CUDA12_MATRIX_FAIL count=10 passed=0 skipped=1 failed=10")

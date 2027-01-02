@@ -132,6 +132,42 @@ class CudaMatrixTests(unittest.TestCase):
         self.load_library = loader.start()
         self.addCleanup(loader.stop)
 
+    def test_matrix_counts_optional_skip_separately_from_failure(self):
+        matrix = load_matrix(0)
+        run_cases = matrix._run_cases
+        runtime = Mock()
+        runtime.cudaSetDevice.return_value = 0
+
+        def find_library(names):
+            if names[0] in ("libggml-base.so", "libnvidia-ml.so.1"):
+                raise RuntimeError("synthetic missing optional library")
+            return runtime
+
+        for failures in (0, 1):
+            with self.subTest(failures=failures):
+                def run_mocked_cases(cases, failures=failures):
+                    selected = [("synthetic_pass", Mock(return_value="ok")),
+                                ("ggml_cuda_and_nvml", dict(cases)["ggml_cuda_and_nvml"])]
+                    if failures:
+                        selected.append(("synthetic_fail", Mock(side_effect=RuntimeError("bad result"))))
+                    return run_cases(selected)
+
+                output = io.StringIO()
+                with (
+                    patch.object(matrix, "_find_lib", side_effect=find_library),
+                    patch.object(matrix, "_run_cases", side_effect=run_mocked_cases),
+                    contextlib.redirect_stdout(output),
+                ):
+                    self.assertEqual(matrix.main(), failures)
+                lines = output.getvalue().splitlines()
+                self.assertIn("WORKLOAD_SKIP ggml_cuda_and_nvml ggml_cuda=skipped nvml=skipped", lines)
+                if failures:
+                    self.assertIn("WORKLOAD_FAIL synthetic_fail bad result", lines)
+                    self.assertEqual(lines[-1], "CUDA12_MATRIX_FAIL count=1 passed=1 skipped=1 failed=1")
+                else:
+                    self.assertEqual(lines[-1], "CUDA12_MATRIX_PASS all=1 passed=1 skipped=1 failed=0")
+        self.load_library.assert_not_called()
+
     def test_pitched_copy_exercises_distinct_host_and_device_strides(self):
         for optimization in (0, 1):
             for mode in ("strided", "flat", "packed_device", "overwrite_padding_1", "overwrite_padding_2"):
