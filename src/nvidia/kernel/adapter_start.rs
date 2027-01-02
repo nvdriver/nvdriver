@@ -4332,9 +4332,12 @@ where
 }
 
 /// Keep the temporary carve constraints out of the legacy runtime's stack frame.
+///
+/// # Safety
+/// The lease must keep its PCI token live and the caller must hold the RM API lock.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn start_legacy_pmu_i2c(
+unsafe fn start_legacy_pmu_i2c(
     lease: &GpuLease,
     fw: &Result<LoadedPack, crate::firmware_pack::Error>,
     probed_vram_bytes: Option<u64>,
@@ -4346,11 +4349,14 @@ fn start_legacy_pmu_i2c(
     let mut reserved_ranges = crate::kernel_vec::AutoKernelVec(
         crate::kernel_vec::KernelVec::<nv_rs_core::gpu::pmu_i2c::ReservedRange>::new(),
     );
-    let constraints_ok = crate::rmapi_node::legacy_pmu_i2c_carve_constraints(
-        pci,
-        &mut retired_pages.0,
-        &mut reserved_ranges.0,
-    );
+    // SAFETY: the caller holds the RM API lock and the lease keeps pci live.
+    let constraints_ok = unsafe {
+        crate::rmapi_node::legacy_pmu_i2c_carve_constraints(
+            pci,
+            &mut retired_pages.0,
+            &mut reserved_ranges.0,
+        )
+    };
     crate::gp104_pmu_i2c::Session::start(
         lease,
         fw,
