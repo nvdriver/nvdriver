@@ -752,8 +752,10 @@ STAGE1=error
 STAGE1_REASON="rc=$STAGE_RC"
 case $STAGE_RC in
   0)
-    if grep -q '^RESULT pass ' "$WORK/stage1.log"; then
-      RESULT_LINE=$(grep -m 1 '^RESULT pass ' "$WORK/stage1.log")
+    EXPECTED_FLIPS=$((10#$FRAMES))
+    if RESULT_LINE=$(grep '^RESULT ' "$WORK/stage1.log") &&
+       [[ "$RESULT_LINE" != *$'\n'* ]] &&
+       [[ "$RESULT_LINE" == "RESULT pass flips=$EXPECTED_FLIPS/$EXPECTED_FLIPS "* ]]; then
       RESULT_CONNECTOR=$(printf '%s\n' "$RESULT_LINE" |
         sed -n 's/.* connector=\([^ ]*\).*/\1/p')
       RESULT_CLASS=$(printf '%s\n' "$RESULT_LINE" |
@@ -775,7 +777,7 @@ case $STAGE_RC in
       fi
     else
       STAGE1=fail
-      STAGE1_REASON="pass reported without a flip count"
+      STAGE1_REASON="expected one pass result with $EXPECTED_FLIPS/$EXPECTED_FLIPS flips"
     fi ;;
   2) STAGE1=fail; STAGE1_REASON="no usable connector or mode" ;;
   3) STAGE1=fail; STAGE1_REASON="atomic commit rejected" ;;
