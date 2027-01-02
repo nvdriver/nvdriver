@@ -4492,7 +4492,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
-    let family = if profile.id.is_pascal() {
+    let family = if profile.id.is_kepler() {
+        nv_rs_core::gpu::chip_arch::ArchFamily::Kepler
+    } else if profile.id.is_pascal() {
         nv_rs_core::gpu::chip_arch::ArchFamily::Pascal
     } else if profile.id.is_maxwell_gen1() {
         // GM107/GM108 (HAL 0x18/0x19) take `_nv043986rm`; `hal_index <= 1` never matched (#245).
@@ -4722,6 +4724,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         };
         let main_ctx_size = if let Some(sz) = netlist_ctx_size {
             sz
+        } else if profile.id == ChipId::Gk104 {
+            // GK104 initializes PGRAPH, FECS/GPCCS, and golden context inside LiveEngine.
+            0x18_0000
         } else {
             pre_gsp_boot::discover_fecs_ctx_size(|ops| exec_legacy_mmio_ops(&mut guard, ops))?
         };
