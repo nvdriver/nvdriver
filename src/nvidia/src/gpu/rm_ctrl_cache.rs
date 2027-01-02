@@ -1234,25 +1234,30 @@ mod tests {
         use crate::rmapi::{gpu::CMD_PCIE_GPU_ATOMICS as CMD, providers::bif, status};
 
         let mut cache = RmCtrlCache::new();
-        let atomics = bif::Atomics::new();
-        // CUDA queries the local GPU twice, then names the other PCI function.
-        // The method flags (0x40048) fail rmapiControlIsCacheable's 0x20400 mask.
+        let mut atomics = bif::Atomics::new();
+        // The GB203 captures queried two different subdevices. Stress one cache here
+        // with changing local replies and two peer IDs. Flags 0x40048 fail the 0x20400 mask.
         for (kind, peer, expected) in [
             (0, 0, status::OK),
             (0, 0, status::OK),
             (2, 0x300, NOT_SUPPORTED),
+            (2, 0x100, NOT_SUPPORTED),
             (0, 0, status::OK),
         ] {
             let mut params = [0; bif::ATOMICS_PARAMS];
             wr32(&mut params, 0, kind);
             wr32(&mut params, 4, peer);
-            let request = params;
+            let mut reply = params;
             assert_eq!(cache.lookup(0x2080, CMD, &mut params), Lookup::Miss(None));
-            assert_eq!(params, request);
+            assert_eq!(params, reply);
+            if expected == status::OK {
+                atomics.records[0].1 += 1;
+                wr32(&mut reply, 12, atomics.records[0].1);
+            }
             let result = bif::supported_gpu_atomics(&atomics, &mut params);
             assert_eq!(result, expected);
             cache.note_answer(0x2080, CMD, None, result.0, Some(&mut params));
-            assert_eq!(params, request);
+            assert_eq!(params, reply);
         }
     }
 

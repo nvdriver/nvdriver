@@ -27812,6 +27812,47 @@ mod tests {
     }
 
     #[test]
+    fn pcie_atomics_queries_follow_the_subdevice_route() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as HEADER;
+        use nv_rs_core::rmapi::{gpu::CMD_PCIE_GPU_ATOMICS as CMD, providers::bif::ATOMICS_PARAMS};
+
+        // [T] GB203 stock 620.73.04, requests 49, 127 and 182. Replay the order
+        // across two per-GPU caches on one simulated 580 command queue.
+        let (owner, client, first, second) = (7, 0xc1e0_182a, 0x5c00_0003, 0x5c00_000b);
+        let local = [0u8; ATOMICS_PARAMS];
+        let mut peer = local;
+        wr(&mut peer, 0, 2);
+        wr(&mut peer, 4, 0x300);
+        // On the 580 route, a GSP refusal leaves the peer request untouched
+        // for the CPU handler (pre returns None). A cache hit would finish it here.
+        let calls = [(first, local, Some(0)), (second, local, Some(0)), (first, peer, None)];
+        let success = control_reply(CMD, 0, &local);
+        let refused = control_reply(CMD, ST_NOT_SUPPORTED, &[]);
+        let replies = [&success, &success, &refused].map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_two_test_control_gpus(0x100, 0x300, gsp, || {
+                let mut node = Node::new();
+                add_test_device_tree(0x100, owner, client, 0x5c00_0002, first);
+                add_test_device_tree(0x300, owner, client, 0x5c00_000a, second);
+                for (subdev, request, handled) in calls {
+                    let mut params = request;
+                    let result = control_through_pre(&mut node, (client, owner), subdev, CMD, &mut params, &mut []);
+                    assert_eq!(result, (handled, 0));
+                    assert_eq!(params, request);
+                }
+                drop_client(0x100, client);
+                drop_client(0x300, client);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 3);
+            for (page, (subdev, request, _)) in calls.into_iter().enumerate() {
+                let sent = gsp.test_cmdq_payload(page as u32, HEADER + ATOMICS_PARAMS);
+                assert_eq!((rd(&sent, 4), rd(&sent, 8)), (subdev, CMD));
+                assert_eq!(&sent[HEADER..], &request);
+            }
+        });
+    }
+
+    #[test]
     fn thermal_shutdown_event_respects_the_callers_release() {
         let (gpu, owner, client, subdev) = (0x580c_a015, 0x580c_0015, 0xc1e5_8015, 0x2080_8015);
         let cmd = 0x2080_8546;
