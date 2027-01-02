@@ -1,22 +1,15 @@
 //! GP100 (Tesla P100): the board power cap (`nvidia-smi -pl <W>`) as a host-side governor on top
 //! of the application clock limit (`gp100_app_clock`).
 //!
-//! NVIDIA's own power policies (PMGR class 0x29) halt the PMU firmware under our plan, so the
-//! cap is kept by the host (stock divergence SD-5108). Nothing calls this yet: `nvidia-smi -pl`
-//! stays refused on GP100 by `GpuFacts::has_power_governor` (SD-155).
+//! NVIDIA's power policies (PMGR class 0x29) halt the PMU firmware under our plan, so the
+//! host keeps the cap (stock divergence SD-5250, also documented in SD-5108). Nothing calls
+//! this yet. `GpuFacts::has_power_governor` still refuses `nvidia-smi -pl` on GP100 (SD-155).
 //!
-//! From the board power measured over the read-only PMU I2C poll (1 s), the governor lowers a ceiling over the plan's rungs one rung at a time, and the application
-//! clock limit's own checked moves (`gp100_app_clock::target_rung`,
-//! `gp100_operating_point::move_to`) take the card there. Nothing here writes a register or asks
-//! for a voltage: the governor only ever lowers the rung the limit moves aim at, never below the
-//! floor rung (`gp100_app_clock::floor_rung`, 797 MHz shown) and never above the rung they would
-//! hold without it. The rungs come from the card's own VBIOS clock plan
-//! (`gp100_clock_plan::ClockPlan::point_khz`); no per-card ladder or voltage is stored here.
-//!
-//! The poll is coarse (once a second), so the cap is a host-side ceiling over rungs: it acts at
-//! most once per `WINDOW` seconds after the card arrived, and a fast transient can exceed the
-//! limit briefly. The caller feeds the poll's outcome, not a sticky last reading: `reading_mw` is
-//! `Some` only for a live reading this second and `None` for a retry, a stopped poll, or no poll.
+//! The governor lowers a ceiling over the card's VBIOS clock plan one rung at a time.
+//! The application clock limit's checked moves take the card there, bounded by the floor
+//! and the rung it would hold without the cap. A fast transient can exceed the limit.
+//! The caller supplies live board power from PMGR or the read-only INA3221 I2C poll.
+//! A retry, stopped poll or missing poll gives `None` for that second.
 //!
 //! The rules (`Governor::tick`, once a second with the reading):
 //! - active only with a cap below the default (`active_cap`) and a live reading;
@@ -37,8 +30,8 @@
 /// Readings averaged (1 s apart): a clock move takes about 3 s, so with the window starting
 /// again at every rung change the governor acts at most every 5 s after the card arrived.
 pub const WINDOW: usize = 5;
-/// Below the cap by at least this (mW) before a step up: 10 W keeps the rung above from going
-/// over at once when the card is held near the cap.
+/// Below the cap by at least this (mW) before a step up (one rung near the top is about 3 to
+/// 6 W on these cards under load; 10 W keeps the rung above from going over at once).
 pub const UP_MARGIN_MW: u32 = 10_000;
 /// Seconds below the cap by the margin, at the ceiling, before a step up.
 pub const UP_HOLD_S: u32 = 20;

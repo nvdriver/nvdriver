@@ -345,8 +345,8 @@ fn the_application_clock_limit_below_the_ceiling_wins() {
 
 #[test]
 fn a_failed_moves_lowered_ceiling_counts_as_free() {
-    // A failed move up lowered the plan's ceiling to TOP - 3: `free` is then TOP - 3 and the
-    // governor works below it; a step up never passes it.
+    // A failed move up lowered the plan's ceiling to TOP - 3 (`UpFailures`): `free` is then
+    // TOP - 3 and the governor works below it; a step up never passes it.
     let mut governor = Governor::NEW;
     let lowered = |reading, held| Input {
         free: TOP - 3,
@@ -417,8 +417,9 @@ fn follow(power: &dyn Fn(usize) -> u32, start: usize, seconds: u32) -> (usize, V
     (held, ups)
 }
 
-/// A rung held low that draws the same power as the rung above and lies inside the up margin
-/// stays there for good: no flapping between the two.
+/// Report 52 under a 150 W cap: a rung held low (`gp100_held_low`) draws what the rung below
+/// draws (card 0a: 0x2d 1252 MHz and 0x2e held at 1252 MHz, both about 141.8 W). Inside the
+/// margin the governor stays at the held-low rung for good: no flapping between the two.
 #[test]
 fn a_held_low_rung_inside_the_margin_stays() {
     let (low, held_low) = (TOP - 5, TOP - 4);
@@ -433,9 +434,9 @@ fn a_held_low_rung_inside_the_margin_stays() {
     assert!(ups.is_empty(), "{ups:?}");
 }
 
-/// The same rung below the margin: the governor tries the rung above (a normal move) and
-/// comes back when it is over, at most once per `UP_HOLD_BACK_S`: bounded, as for any two
-/// rungs that straddle the cap.
+/// The same rung below the margin: the governor tries the rung above (higher rails, a normal
+/// move) and comes back when it is over, at most once per `UP_HOLD_BACK_S`: bounded, as for
+/// any two rungs that straddle the cap.
 #[test]
 fn a_held_low_rung_below_the_margin_retries_the_rung_above_slowly() {
     let held_low = TOP - 4;
@@ -450,4 +451,112 @@ fn a_held_low_rung_below_the_margin_retries_the_rung_above_slowly() {
     for pair in ups.windows(2) {
         assert!(pair[1] - pair[0] >= UP_HOLD_BACK_S, "{ups:?}");
     }
+}
+
+/// A cap change resets `over_rung`, so a step up after it no longer knows it is going back into
+/// a rung left for being over and uses the short hold.
+#[test]
+fn a_cap_change_forgets_the_rung_left_over_so_the_short_hold_applies() {
+    let mut governor = Governor::NEW;
+    // Over the 150 W cap: one step down; over_rung names TOP, the rung left for being over.
+    run(&mut governor, 5, input(160_000, TOP));
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    // A second cap, still over it at the lower rung: the cap change resets over_rung.
+    let second = Input {
+        cap_mw: Some(200_000),
+        ..input(250_000, TOP - 1)
+    };
+    assert_eq!(
+        run(&mut governor, 6, second),
+        [Decision::Down {
+            from: TOP - 1,
+            to: TOP - 2,
+            mean_mw: 250_000
+        }]
+    );
+    // A third cap with the card quiet below it: over_rung no longer names the rung above, so
+    // the step up waits only UP_HOLD_S, not UP_HOLD_BACK_S.
+    let quiet = Input {
+        cap_mw: Some(300_000),
+        ..input(100_000, TOP - 2)
+    };
+    let decisions = run(&mut governor, 4 + UP_HOLD_S - 1, quiet);
+    assert!(decisions.is_empty(), "{decisions:?}");
+    assert_eq!(
+        governor.tick(quiet),
+        Decision::Up {
+            from: TOP - 2,
+            to: TOP - 1,
+            mean_mw: 100_000
+        }
+    );
+}
+
+/// The loss warning names the ceiling held when it fires; before any step down there is none.
+#[test]
+fn a_lost_reading_before_any_ceiling_warns_once() {
+    let mut governor = Governor::NEW;
+    let lost = Input {
+        reading_mw: None,
+        ..input(0, TOP)
+    };
+    let decisions = run(&mut governor, LOST_S, lost);
+    assert_eq!(decisions, [Decision::Lost { ceiling: None }]);
+    // Warned once; once the reading returns and is lost again, the warning repeats.
+    assert!(run(&mut governor, 4, input(140_000, TOP)).is_empty());
+    assert_eq!(run(&mut governor, 300, lost).len(), 1);
+}
+
+/// A cap change restarts the window but keeps the ceiling: without it the step up would never
+/// bind again (a cleared ceiling makes the governor hold anywhere) and the card would not come
+/// back to the rung it held without the cap.
+#[test]
+fn a_cap_change_keeps_the_ceiling_for_the_step_up() {
+    let mut governor = Governor::NEW;
+    run(&mut governor, 5, input(160_000, TOP));
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    // A new cap with the card at the ceiling: the window and over_rung restart, the ceiling stays.
+    let raised = Input {
+        cap_mw: Some(200_000),
+        ..input(160_000, TOP - 1)
+    };
+    assert_eq!(governor.tick(raised), Decision::None);
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    // 160 W is below the 200 W cap and inside the margin at the ceiling: the step up to the
+    // rung held without the cap releases after the short hold.
+    let decisions = run(&mut governor, 4 + UP_HOLD_S, raised);
+    assert_eq!(decisions, [Decision::Released { mean_mw: 160_000 }]);
+    assert_eq!(governor.ceiling(), None);
+}
+
+/// The floor warning is warn-once per cap: a cap change resets the flag, so a card that still
+/// cannot meet the new limit at the floor rung is warned about again.
+#[test]
+fn a_cap_change_after_the_floor_holds_warns_again() {
+    let mut governor = Governor::NEW;
+    let at_floor = Input {
+        free: FLOOR,
+        ..input(200_000, FLOOR)
+    };
+    let decisions = run(&mut governor, 60, at_floor);
+    assert_eq!(
+        decisions,
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+    // A new, lower cap: floor_warned resets with it, and holding at the floor warns again.
+    let lower = Input {
+        cap_mw: Some(120_000),
+        ..at_floor
+    };
+    let decisions = run(&mut governor, 60, lower);
+    assert_eq!(
+        decisions,
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
 }
