@@ -5455,7 +5455,9 @@ fn gp100_doubled_clock_khz(gpu: &GpuFacts, domain: u32) -> Option<u32> {
 /// (+4, `os_is_grid_supported()`) and `virtualizationMode` (+0). The padding at +5..+8 keeps the caller's bytes: stock
 /// copies the whole block in and back out.
 pub fn put_virtualization_mode(params: &mut [u8], mode: u32, grid_supported: bool) {
-    params[4] = u8::from(grid_supported);
+    if params.len() > 4 {
+        params[4] = u8::from(grid_supported);
+    }
     put(params, 0, mode);
 }
 
@@ -6635,6 +6637,19 @@ mod r470_fb_info_tests {
         let st =
             fb_info_v2_with_arch_heap_opt(&bars, 0, None, 0, None, None, None, None, &mut params);
         assert_eq!(st, status::INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn put_virtualization_mode_handles_r470_4_byte_buffer() {
+        let mut short = [0xffu8; 4];
+        put_virtualization_mode(&mut short, 2, true);
+        assert_eq!(short, [2, 0, 0, 0]);
+
+        let mut full = [0xaa; 8];
+        put_virtualization_mode(&mut full, 1, true);
+        assert_eq!(&full[..4], &[1, 0, 0, 0]);
+        assert_eq!(full[4], 1);
+        assert_eq!(&full[5..], &[0xaa; 3]);
     }
 }
 

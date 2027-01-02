@@ -5601,14 +5601,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let result: NvStatus = match escape {
             escape::RM_ALLOC => {
-                // Both 0x20 (NVOS21) and 0x28 (R470 NVOS64 without flags/paramsSize) lack a flags field.
-                let legacy = top.len() == 0x20 || top.len() == 0x28;
+                let flags = match top.len() {
+                    0x20 => 0,             // NVOS21 has no flags field.
+                    0x28 => word(top, 32), // R470 NVOS64 (before paramsSize was added at +32).
+                    _ => word(top, 36),    // 535+/580 NVOS64 (paramsSize at +32, flags at +36).
+                };
                 let mut request = Alloc {
                     root: word(top, 0),
                     parent: word(top, 4),
                     new: word(top, 8),
                     class,
-                    flags: if legacy { 0 } else { word(top, 36) },
+                    flags,
                 };
                 // rmapiFixupAllocParams: an Event-class request gets its source handle,
                 // and possibly another class and parent, before the server sees it.
