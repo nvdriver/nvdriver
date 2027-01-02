@@ -53,6 +53,7 @@ static void reset_rebar_mocks(struct pci_dev *p)
     current = p;
     rebar_possible_sizes = (1UL << 8) | (1UL << 12) | (1UL << 14); /* 256M, 4G, 16G */
     rebar_host_bridge.preserve_config = false;
+    rebar_test_module_fallback = false;
     rebar_vga_default = NULL;
     rebar_video_primary = false;
     rebar_pci_cmd = PCI_COMMAND_MEMORY | 0x04;
@@ -511,6 +512,22 @@ int main(void)
     remove_conflicting_fb = true;
     nv_rs_pci_remove_conflicting_fb(&p);
     CHECK(aperture_remove_calls == 0 && dev_infos == 0 && dev_warns == 1);
+
+    /* 23c. Module fallback without a positive video match uses the ROM shadow
+     * flag even when the VGA default points to this GPU. */
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    rebar_test_module_fallback = true;
+    rebar_vga_default = &p;
+    p.resource[1].child = &child_fb;
+    remove_conflicting_fb = true;
+    nv_rs_pci_remove_conflicting_fb(&p);
+    CHECK(aperture_remove_calls == 0 && dev_warns == 1);
+
+    p.resource[PCI_ROM_RESOURCE].flags = IORESOURCE_ROM_SHADOW;
+    nv_rs_pci_remove_conflicting_fb(&p);
+    CHECK(aperture_remove_calls == 1 && aperture_remove_last_pdev == &p);
+    CHECK(dev_infos == 1 && dev_warns == 1);
 
     /* 24. Non-zero error from aperture_remove_conflicting_pci_devices logs a warning and returns. */
     p = base_rebar_dev();

@@ -156,7 +156,7 @@ u16 device_status;
 #ifdef NV_RS_PCI_TEST_SRIOV
 struct resource resource[13]; /* 6 PF BARs, the ROM, 6 VF BARs */
 #else
-struct resource resource[6];
+struct resource resource[7]; /* 6 PF BARs and the ROM */
 #endif
 #endif
 };
@@ -217,6 +217,9 @@ static resource_size_t pci_resource_start(struct pci_dev*p,int bar){return bar==
 static resource_size_t pci_resource_len(struct pci_dev*p,int bar){return bar==0?p->length:(p->resource[bar].end?resource_size(&p->resource[bar]):0);}
 static unsigned long rebar_possible_sizes;
 static struct pci_host_bridge rebar_host_bridge;
+#define PCI_ROM_RESOURCE 6
+#define IORESOURCE_ROM_SHADOW 0x0002
+static bool rebar_test_module_fallback;
 static struct pci_dev *rebar_vga_default;
 static bool rebar_video_primary;
 static unsigned int aperture_remove_calls;

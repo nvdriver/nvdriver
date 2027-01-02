@@ -199,7 +199,7 @@ static bool remove_conflicting_fb;
 module_param(enable_resizable_bar, bool, 0444);
 MODULE_PARM_DESC(enable_resizable_bar, "Automatically resize PCIe BAR1 to the largest supported ReBAR aperture (default: 1; skipped on primary boot display or framebuffer-claimed BAR1)");
 module_param(remove_conflicting_fb, bool, 0444);
-MODULE_PARM_DESC(remove_conflicting_fb, "Remove conflicting firmware framebuffers (efifb/efidrm/simpledrm/vesafb) on admitted GPUs during probe (default: 0; blanks firmware console on compute-only hosts without nvidia_rs_drm)");
+MODULE_PARM_DESC(remove_conflicting_fb, "Remove conflicting firmware framebuffers (efifb/efidrm/simpledrm/vesafb) on the identified primary GPU during probe (default: 0; blanks firmware console on compute-only hosts without nvidia_rs_drm)");
 #endif
 
 bool nv_rs_pci_resizable_bar_enabled(void)
@@ -213,14 +213,14 @@ static bool nv_rs_pci_is_primary_display(struct pci_dev *pdev)
     if (video_is_primary_device(&pdev->dev))
         return true;
 #endif
-#ifdef NV_RS_PCI_HOST_FIXTURE
-    return vga_default_device() == pdev;
-#else
-#ifdef KBUILD_MODNAME
-    return (pci_resource_flags(pdev, PCI_ROM_RESOURCE) & IORESOURCE_ROM_SHADOW) != 0;
-#else
+#if defined(NV_RS_PCI_TEST_REBAR)
+    if (!rebar_test_module_fallback)
+        return vga_default_device() == pdev;
+#elif defined(NV_RS_PCI_HOST_FIXTURE) || !defined(KBUILD_MODNAME)
     return vga_default_device() == pdev;
 #endif
+#if defined(NV_RS_PCI_TEST_REBAR) || (!defined(NV_RS_PCI_HOST_FIXTURE) && defined(KBUILD_MODNAME))
+    return (pci_resource_flags(pdev, PCI_ROM_RESOURCE) & IORESOURCE_ROM_SHADOW) != 0;
 #endif
 }
 
@@ -253,7 +253,7 @@ void nv_rs_pci_remove_conflicting_fb(struct pci_dev *pdev)
                          "nvdriver: child resource claims BAR1/BAR3 on primary display (e.g. firmware framebuffer); set remove_conflicting_fb=1 on headless hosts if first open fails (#1838)\n");
             } else {
                 dev_info(&pdev->dev,
-                         "nvdriver: child resource claims BAR1/BAR3 on non-primary GPU; unbind any conflicting firmware framebuffer manually if first open fails (#1838)\n");
+                         "nvdriver: child resource claims BAR1/BAR3 on GPU not identified as primary; unbind any conflicting firmware framebuffer manually if first open fails (#1838)\n");
             }
         }
         return;
@@ -265,7 +265,7 @@ void nv_rs_pci_remove_conflicting_fb(struct pci_dev *pdev)
     if (!nv_rs_pci_is_primary_display(pdev)) {
         if (nv_rs_pci_has_fb_child(pdev)) {
             dev_warn(&pdev->dev,
-                     "nvdriver: skipping remove_conflicting_fb on non-primary GPU with BAR1/BAR3 child resource to avoid disturbing the primary console; unbind firmware framebuffer manually if needed\n");
+                     "nvdriver: skipping remove_conflicting_fb because GPU with BAR1/BAR3 child resource was not identified as primary; unbind firmware framebuffer manually if needed\n");
         }
         return;
     }
