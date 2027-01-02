@@ -8,13 +8,14 @@
 //! steps above.
 //!
 //! Evidence classes:
-//! - In-tree VBIOS/PMU clock contract (`gp107_clock_domains`, `gp107_clock_fll`,
+//! - In-tree stock VBIOS/PMU clock contract (`gp107_clock_domains`, `gp107_clock_fll`,
 //!   `gp107_clock_points`, `gp107_clock_programs`, `gp107_clock_pstate`,
 //!   `gp107_clock_transition`).
-//! - Shared GP102/GP104 Boost 3.0 bounds and fail-closed outcome contract in
-//!   [`super::gp10x_boost3_governor`] (`MAX_LADDER_POINTS`, `MAX_BOOST3_VOLTAGE_UV`,
-//!   `MAX_BOOST3_GPC2_MHZ`, `MIN_SUBRATED_GPC2_MHZ`, `MAX_FACTORY_DELTA_KHZ`,
-//!   `FailClosedOutcome`).
+//! - Host-side Boost 3.0 VF ladder and escalating fail-closed step-down policy paired
+//!   with [`super::gp10x_boost3_governor`] under documented stock divergence `SD-3973`
+//!   (`docs/STOCK_DIVERGENCES.md`; shared bounds `MAX_LADDER_POINTS`,
+//!   `MAX_BOOST3_VOLTAGE_UV`, `MAX_BOOST3_GPC2_MHZ`, `MIN_SUBRATED_GPC2_MHZ`,
+//!   `MAX_FACTORY_DELTA_KHZ`, `FailClosedOutcome`).
 
 use super::{
     gp107_clock_domains::ClockDomains,
@@ -89,7 +90,12 @@ where
 /// 1. Normal transition to `rated` (descending clocks, then rated voltage).
 /// 2. Two-phase fallback: lower clocks to `rated.clocks` at `current.rail`, then lower rail
 ///    to `rated.rail`.
-/// 3. Last resort: `restore_baseline` (safe P8 idle clocks/voltage, plus MCLK P8 if active).
+/// 3. Last resort: `restore_baseline` (safe P8 idle clocks/voltage, plus MCLK P8 if active),
+///    returning the confirmed baseline [`OperatingPoint`] so `current` stays accurate.
+///
+/// The clocks-first two-phase fallback is attempted only when `current.rail` already meets or
+/// exceeds `rated.rail` (`target_uv` and `minimum_uv`), so rated clocks are never programmed
+/// at an undervolted rail during mixed-direction transitions.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_fail_closed_step_down<C, T, F, V, R, P>(
     ctx: &mut C,
@@ -106,7 +112,7 @@ where
     T: FnMut(&mut C, OperatingPoint) -> Result<(), NvStatus>,
     F: FnMut(&mut C, OperatingPoint) -> Result<(), NvStatus>,
     V: FnMut(&mut C, LogicRail) -> Result<(), NvStatus>,
-    R: FnMut(&mut C) -> Result<(), NvStatus>,
+    R: FnMut(&mut C) -> Result<OperatingPoint, NvStatus>,
 {
     if !above_rated(*current, rated) {
         return FailClosedOutcome::AlreadyAtRated;
@@ -132,21 +138,28 @@ where
     }
 
     let mut clocks_lowered = false;
-    let clocks_at_cur_rail = OperatingPoint {
-        clocks: rated.clocks,
-        rail: current.rail,
-    };
-    if set_fll_at_current_rail(ctx, clocks_at_cur_rail).is_ok() {
-        current.clocks = rated.clocks;
-        clocks_lowered = true;
-        if !is_transport_failed(ctx) && set_rated_voltage(ctx, rated.rail).is_ok() {
-            current.rail = rated.rail;
-            return FailClosedOutcome::SteppedToRatedTwoPhase(first_err);
+    let rail_supports_rated = current.rail.target_uv >= rated.rail.target_uv
+        && current.rail.minimum_uv >= rated.rail.minimum_uv;
+    if rail_supports_rated {
+        let clocks_at_cur_rail = OperatingPoint {
+            clocks: rated.clocks,
+            rail: current.rail,
+        };
+        if set_fll_at_current_rail(ctx, clocks_at_cur_rail).is_ok() {
+            current.clocks = rated.clocks;
+            clocks_lowered = true;
+            if !is_transport_failed(ctx) && set_rated_voltage(ctx, rated.rail).is_ok() {
+                current.rail = rated.rail;
+                return FailClosedOutcome::SteppedToRatedTwoPhase(first_err);
+            }
         }
     }
 
-    if !is_transport_failed(ctx) && restore_baseline(ctx).is_ok() {
-        return FailClosedOutcome::RestoredToBaseline(first_err);
+    if !is_transport_failed(ctx) {
+        if let Ok(baseline) = restore_baseline(ctx) {
+            *current = baseline;
+            return FailClosedOutcome::RestoredToBaseline(first_err);
+        }
     }
 
     FailClosedOutcome::Failed {
@@ -362,7 +375,10 @@ impl Boost3Ladder {
         self.len = 0;
         self.rated_idx = 0;
 
-        if !validate_operating_point(rated_peak) {
+        if !validate_operating_point(rated_peak)
+            || rated_peak.clocks.gpc_khz > u32::from(max_boost_gpc2_mhz).saturating_mul(1000)
+            || rated_peak.rail.target_uv > MAX_BOOST3_VOLTAGE_UV
+        {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
 
@@ -411,6 +427,9 @@ impl Boost3Ladder {
                     return Ok(true);
                 }
                 let rounded_gpc_mhz = gpc_scale.round_down(pt.frequency_mhz);
+                if rounded_gpc_mhz < u32::from(floor_gpc_mhz) {
+                    return Ok(true);
+                }
                 let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
                 if gpc_khz == 0 || gpc_khz >= rated_peak.clocks.gpc_khz {
                     return Ok(true);
@@ -786,7 +805,46 @@ mod tests {
             );
         }
 
-        // Invalid `rated_peak` fails closed and empties any previously populated ladder.
+        // Sub-rated points that pass raw `floor_gpc_mhz` (1139 MHz) but round down below it
+        // on the FLL grid (405/16 = 25.3125 MHz -> 45*25.3125 = 1139.06 -> 1139, while 1139
+        // rounds down to 44*25.3125 = 1113 MHz < 1139 MHz) must be excluded.
+        let mut floor_status = status.clone();
+        let off0 = 0x110usize;
+        floor_status[off0 + 12..off0 + 14].copy_from_slice(&1139u16.to_le_bytes());
+        floor_status[off0 + 16..off0 + 20].copy_from_slice(&781_250u32.to_le_bytes());
+        let n3 = ladder
+            .populate_from_curve(&rom, &fll_group, &floor_status, rated, 152_000, 1_068_750)
+            .unwrap();
+        assert!(n3 > 0);
+        for i in 0..n3 {
+            assert!(ladder.get(i).unwrap().clocks.gpc_khz >= 1_139_000);
+        }
+
+        // Rated anchor above requested board ceiling fails closed and empties ladder.
+        let above_ceiling = test_point(3_164_000, 843_750);
+        assert_eq!(
+            ladder.populate_from_curve_bounded(
+                &rom,
+                &fll_group,
+                &status,
+                above_ceiling,
+                0,
+                MAX_BOOST3_VOLTAGE_UV,
+                2_600,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
+
+        // Rated anchor above MAX_BOOST3_VOLTAGE_UV fails closed and empties ladder.
+        let over_volt_rated = test_point(2_600_000, MAX_BOOST3_VOLTAGE_UV + 6_250);
+        assert_eq!(
+            ladder.populate_from_curve(&rom, &fll_group, &status, over_volt_rated, 0, 1_200_000),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
+
+        // Invalid `rated_peak` rail ordering fails closed and empties ladder.
         let mut bad_rated = rated;
         bad_rated.rail.target_uv = bad_rated.rail.minimum_uv - 1;
         assert_eq!(
@@ -1062,7 +1120,10 @@ mod tests {
             std::vec![("fll", 3_164_000, 1_050_000), ("volt", 0, 843_750)]
         );
 
-        // 3. Two-phase voltage fails -> baseline restore succeeds.
+        let baseline = test_point(1_215_000, 781_250);
+
+        // 3. Two-phase voltage fails -> baseline restore succeeds and updates `current` to baseline,
+        // so a follow-up step-down sees AlreadyAtRated instead of stale boosted voltage.
         let mut cur = boosted;
         let out = execute_fail_closed_step_down(
             &mut (),
@@ -1072,14 +1133,110 @@ mod tests {
             |_, _| Err(NvStatus::NOT_SUPPORTED),
             |_, _| Ok(()),
             |_, _| Err(NvStatus::INVALID_LOCK_STATE),
-            |_| Ok(()),
+            |_| Ok(baseline),
         );
         assert_eq!(
             out,
             FailClosedOutcome::RestoredToBaseline(NvStatus::NOT_SUPPORTED)
         );
-        assert_eq!(cur.clocks, rated.clocks);
+        assert_eq!(cur, baseline);
         assert_eq!(out.unconfirmed(), None);
+        assert_eq!(
+            execute_fail_closed_step_down(
+                &mut (),
+                &mut cur,
+                rated,
+                |_| false,
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_| unreachable!(),
+            ),
+            FailClosedOutcome::AlreadyAtRated
+        );
+
+        // 3b. FLL fallback fails -> escalates directly to baseline restore (no voltage call).
+        let mut cur = boosted;
+        let mut log = std::vec::Vec::new();
+        let out = execute_fail_closed_step_down(
+            &mut log,
+            &mut cur,
+            rated,
+            |_| false,
+            |log, _| {
+                log.push("transition");
+                Err(NvStatus::NOT_SUPPORTED)
+            },
+            |log, _| {
+                log.push("fll");
+                Err(NvStatus::INVALID_LOCK_STATE)
+            },
+            |_, _| unreachable!(),
+            |log| {
+                log.push("baseline");
+                Ok(baseline)
+            },
+        );
+        assert_eq!(
+            out,
+            FailClosedOutcome::RestoredToBaseline(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(cur, baseline);
+        assert_eq!(log, std::vec!["transition", "fll", "baseline"]);
+
+        // 3c. Mixed-direction point (higher clocks than rated, lower rail voltage than refreshed
+        // rated) skips clocks-first two-phase fallback and escalates straight to baseline restore.
+        let warm_rated = test_point(3_164_000, 862_500);
+        let mut cur = test_point(3_300_000, 843_750);
+        let mut log = std::vec::Vec::new();
+        let out = execute_fail_closed_step_down(
+            &mut log,
+            &mut cur,
+            warm_rated,
+            |_| false,
+            |log, _| {
+                log.push("transition");
+                Err(NvStatus::NOT_SUPPORTED)
+            },
+            |_, _| unreachable!("must not program rated clocks at undervolted current rail"),
+            |_, _| unreachable!(),
+            |log| {
+                log.push("baseline");
+                Ok(baseline)
+            },
+        );
+        assert_eq!(
+            out,
+            FailClosedOutcome::RestoredToBaseline(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(cur, baseline);
+        assert_eq!(log, std::vec!["transition", "baseline"]);
+
+        // 3d. Transport failure mid-recovery suppresses all subsequent fallback callbacks.
+        let mut cur = boosted;
+        let mut dead_after_fll = false;
+        let out = execute_fail_closed_step_down(
+            &mut dead_after_fll,
+            &mut cur,
+            rated,
+            |dead| *dead,
+            |_, _| Err(NvStatus::NOT_SUPPORTED),
+            |dead, _| {
+                *dead = true;
+                Ok(())
+            },
+            |_, _| unreachable!("must not call set_rated_voltage after transport dies"),
+            |_| unreachable!("must not call restore_baseline after transport dies"),
+        );
+        assert_eq!(
+            out,
+            FailClosedOutcome::Failed {
+                err: NvStatus::NOT_SUPPORTED,
+                clocks_lowered: true,
+            }
+        );
+        assert_eq!(cur.clocks, rated.clocks);
+        assert_eq!(cur.rail, boosted.rail);
 
         // 4. All attempts fail -> unconfirmed outcome with `clocks_lowered` tracking.
         let mut cur = boosted;
