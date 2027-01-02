@@ -10,7 +10,13 @@ import shutil
 import signal
 import statistics
 import subprocess
+import sys
 import tempfile
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+ sys.path.insert(0, _TOOLS_DIR)
+from _bench_subprocess import require_positive_count  # noqa: E402
 
 ROOT=Path(__file__).resolve().parents[1]
 HARNESS=ROOT/'tools/bench_native_program.rs'
@@ -58,10 +64,8 @@ def _run_cargo_build(cmd, cwd):
 
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);p.add_argument('--baseline-writes',type=int,default=234);a=p.parse_args()
- if a.pairs <= 0:
-  p.error('--pairs must be positive')
- if a.baseline_writes <= 0:
-  p.error('--baseline-writes must be positive')
+ require_positive_count(p,'--pairs',a.pairs)
+ require_positive_count(p,'--baseline-writes',a.baseline_writes)
  base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();cpu=min(os.sched_getaffinity(0));cases=[]
  with tempfile.TemporaryDirectory(prefix='nvdriver-compute-bench-') as tmp:
   d=Path(tmp);old=d/'baseline';bins={}

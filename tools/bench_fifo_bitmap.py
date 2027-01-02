@@ -5,7 +5,7 @@ from pathlib import Path
 _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
  sys.path.insert(0, _TOOLS_DIR)
-from _bench_subprocess import BENCH_TIMEOUT, COMPILE_TIMEOUT, GIT_TIMEOUT, TOOL_TIMEOUT, parse_timing_samples, run_in_process_group  # noqa: E402
+from _bench_subprocess import BENCH_TIMEOUT, COMPILE_TIMEOUT, GIT_TIMEOUT, TOOL_TIMEOUT, parse_timing_samples, require_positive_count, run_in_process_group  # noqa: E402
 ROOT=Path(__file__).resolve().parents[1]
 SRC='src/nvidia/src/fifo/ids.rs'
 FLAGS=['--edition=2024','-C','opt-level=2','-C','overflow-checks=yes','-C','codegen-units=1']
@@ -38,8 +38,7 @@ def parse_samples(output):
 
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=15);a=p.parse_args()
- if a.pairs<1:
-  p.error('--pairs must be at least 1')
+ require_positive_count(p,'--pairs',a.pairs)
  base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();old=subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT);new=(ROOT/SRC).read_bytes();cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]
  with tempfile.TemporaryDirectory() as tmp:
   bins={}

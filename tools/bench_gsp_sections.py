@@ -14,6 +14,10 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+ sys.path.insert(0, _TOOLS_DIR)
+from _bench_subprocess import require_positive_count  # noqa: E402
 
 ROOT=Path(__file__).resolve().parents[1]
 HARNESS=ROOT/'tools/bench_gsp_sections.rs'
@@ -123,8 +127,7 @@ def private_worktree(stack,path,revision):
 
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args()
- if a.pairs <= 0:
-  p.error('--pairs must be positive')
+ require_positive_count(p,'--pairs',a.pairs)
  base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();cases=[]
  harness=git_blob(head,'tools/bench_gsp_sections.rs')
  script=git_blob(head,'tools/bench_gsp_sections.py')
