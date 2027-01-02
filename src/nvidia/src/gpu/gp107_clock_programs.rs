@@ -155,6 +155,46 @@ impl<'a> ClockPrograms<'a> {
             .map(|entry| entry[1])
     }
 
+    /// Visit every master program interval `(program_index, min_mhz, max_mhz)` for `domain_index`,
+    /// including programs whose VFE index is `0xff` (which emit no VF points but still define a
+    /// frequency interval and slave ratios).
+    pub(crate) fn visit_master_program_intervals(
+        &self,
+        domains: &ClockDomains<'_>,
+        domain_index: u8,
+        mut visitor: impl FnMut(u8, u16, u16) -> Result<(), NvStatus>,
+    ) -> Result<(), NvStatus> {
+        let domain = domains
+            .domains()
+            .find(|d| d.index == domain_index)
+            .ok_or(NvStatus::NOT_SUPPORTED)?;
+        if domain.master_index.is_some() {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let (first, last) = domain.program_range.ok_or(NvStatus::NOT_SUPPORTED)?;
+        if first > last || usize::from(last) >= self.records.len() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let mut previous_max = 0u16;
+        for program_index in first..=last {
+            let record = self
+                .records
+                .get(usize::from(program_index))
+                .ok_or(NvStatus::INVALID_ARGUMENT)?;
+            if record[0] & 0x0f == SLAVE {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
+            let max_mhz = le::idx::u16(record, 1);
+            let lower_bound = previous_max;
+            if max_mhz <= lower_bound {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
+            previous_max = max_mhz;
+            visitor(program_index, lower_bound, max_mhz)?;
+        }
+        Ok(())
+    }
+
     /// Visit V/F point ranges in their PMU allocation order. The class 0x05
     /// group must use the same order, including the ranges allocated by FLL.
     pub fn visit_vf_programs(

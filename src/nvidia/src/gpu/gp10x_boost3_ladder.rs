@@ -19,7 +19,7 @@
 
 use super::{
     gp107_clock_domains::ClockDomains,
-    gp107_clock_fll::{self, LUT_POINTS},
+    gp107_clock_fll,
     gp107_clock_points::VfPair,
     gp107_clock_programs::ClockPrograms,
     gp107_clock_pstate::{ClockBounds, ClockPstates},
@@ -494,31 +494,27 @@ fn slave_ratios_for_gpc_mhz(
     gpc_mhz: u16,
     allow_above_top_program: bool,
 ) -> Result<(u8, u8), NvStatus> {
-    let (first, last) = domains
-        .domains()
-        .find(|d| d.index == GPC_DOMAIN)
-        .and_then(|d| d.program_range)
-        .ok_or(NvStatus::NOT_SUPPORTED)?;
     let mut found = None;
     let mut top: Option<(u16, (u8, u8))> = None;
-    programs.visit_vf_programs(domains, LUT_POINTS, |program| {
-        if !(first..=last).contains(&program.program_index) {
-            return Ok(());
-        }
-        let xbar = programs
-            .slave_ratio(program.program_index, XBAR_DOMAIN)
-            .ok_or(NvStatus::NOT_SUPPORTED)?;
-        let sys = programs
-            .slave_ratio(program.program_index, SYS_DOMAIN)
-            .ok_or(NvStatus::NOT_SUPPORTED)?;
-        if found.is_none() && gpc_mhz > program.min_mhz && gpc_mhz <= program.max_mhz {
-            found = Some((xbar, sys));
-        }
-        if top.is_none_or(|(max_mhz, _)| program.max_mhz >= max_mhz) {
-            top = Some((program.max_mhz, (xbar, sys)));
-        }
-        Ok(())
-    })?;
+    programs.visit_master_program_intervals(
+        domains,
+        GPC_DOMAIN,
+        |program_index, min_mhz, max_mhz| {
+            let xbar = programs
+                .slave_ratio(program_index, XBAR_DOMAIN)
+                .ok_or(NvStatus::NOT_SUPPORTED)?;
+            let sys = programs
+                .slave_ratio(program_index, SYS_DOMAIN)
+                .ok_or(NvStatus::NOT_SUPPORTED)?;
+            if found.is_none() && gpc_mhz > min_mhz && gpc_mhz <= max_mhz {
+                found = Some((xbar, sys));
+            }
+            if top.is_none_or(|(top_max, _)| max_mhz >= top_max) {
+                top = Some((max_mhz, (xbar, sys)));
+            }
+            Ok(())
+        },
+    )?;
     if let Some(ratios) = found {
         return Ok(ratios);
     }
@@ -1141,6 +1137,7 @@ pub fn select_refreshed_rated_point(
         return RatedRefreshOutcome::Unavailable(current_rated);
     };
     if !validate_operating_point(live)
+        || slaves_exceed_gpc(live.clocks)
         || !clocks_at_or_below(live.clocks, peak_clocks)
         || !vid_valid(live.rail.target_uv)
         || !vid_valid(live.rail.minimum_uv)
@@ -1223,6 +1220,7 @@ pub fn select_rated_operating_point(
 
 #[cfg(test)]
 mod tests {
+    use super::gp107_clock_fll::LUT_POINTS;
     extern crate std;
     use super::*;
     use crate::gpu::gp107_clock_vfe::ClockVfe;
@@ -2279,6 +2277,29 @@ mod tests {
         assert_eq!(rung_2379.clocks.xbar_khz, exp_p0_xbar);
         assert_eq!(rung_2379.clocks.sys_khz, exp_p0_sys);
         assert!(n_cross > ladder.rated_idx() + 1);
+        // Even if the upper GPC program carries VFE index 0xff (no VF rows of its own), its
+        // interval and slave ratios (97/90) must still govern frequencies in (2400, 3822], and
+        // above-top fallback must apply only beyond 3822 MHz.
+        let mut rom_vfe_ff = mp_rom.clone();
+        rom_vfe_ff[mp1 + 25] = 0xff;
+        let domains_ff = ClockDomains::from_rom(&rom_vfe_ff).unwrap();
+        let programs_ff = ClockPrograms::from_rom(&rom_vfe_ff).unwrap();
+        assert_eq!(
+            slave_ratios_for_gpc_mhz(&domains_ff, &programs_ff, 2505, true),
+            Ok((97, 90))
+        );
+        assert_eq!(
+            slave_ratios_for_gpc_mhz(&domains_ff, &programs_ff, 2505, false),
+            Ok((97, 90))
+        );
+        assert_eq!(
+            slave_ratios_for_gpc_mhz(&domains_ff, &programs_ff, 3974, false),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            slave_ratios_for_gpc_mhz(&domains_ff, &programs_ff, 3974, true),
+            Ok((97, 90))
+        );
         // Malformed non-monotonic row in program 1 (index 80+10 < 80+9) fails closed.
         let mut mp_bad = mp_status.clone();
         let bad_off = 0x110 + (usize::from(LUT_POINTS) + 10) * 0xa0;
@@ -2631,6 +2652,44 @@ mod tests {
             select_refreshed_rated_point(
                 current,
                 Some(off_grid_min),
+                peak.clocks,
+                baseline,
+                test_vid_grid_ok
+            ),
+            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
+        );
+
+        // Slave clock exceeding candidate GPC (even while <= boot peak slave) -> Invalidated.
+        let xbar_over_gpc = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 2_000_000,
+                xbar_khz: peak.clocks.xbar_khz,
+                sys_khz: 1_800_000,
+            },
+            rail: warmer.rail,
+        };
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(xbar_over_gpc),
+                peak.clocks,
+                baseline,
+                test_vid_grid_ok
+            ),
+            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
+        );
+        let sys_over_gpc = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 2_000_000,
+                xbar_khz: 1_800_000,
+                sys_khz: peak.clocks.sys_khz,
+            },
+            rail: warmer.rail,
+        };
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(sys_over_gpc),
                 peak.clocks,
                 baseline,
                 test_vid_grid_ok
@@ -3135,9 +3194,9 @@ mod tests {
         assert_eq!(out, FailClosedOutcome::SteppedToRated);
         assert_eq!(stepped_to, Some(ladder_rated));
 
-        // Downward refresh below the original P8 baseline (1139 MHz < 1215 MHz) is rejected
-        // before publication, so recovery of a boosted device with the original P8 baseline
-        // still succeeds rather than returning INVALID_ARGUMENT.
+        // Downward refresh below the original P8 baseline (1139 MHz < 1215 MHz) returns
+        // `Invalidated`: callers MUST distrust `stored_rated`, invalidate tracked bounds, and
+        // escalate directly to P8 baseline without attempting clocks-first rated recovery.
         let bad_downward = test_point(1_139_000, 862_500);
         assert_eq!(
             select_refreshed_rated_point(
@@ -3149,25 +3208,24 @@ mod tests {
             ),
             RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
         );
-        let kept_rated = stored_rated;
-        let mut cur_kept = TrackedOperatingPoint::confirmed(boosted);
-        let mut stepped_kept = None;
-        let kept_out = execute_fail_closed_step_down(
-            &mut stepped_kept,
-            &mut cur_kept,
-            kept_rated,
+        let mut cur_invalid = TrackedOperatingPoint::confirmed(boosted);
+        cur_invalid.invalidate_confirmed_bounds();
+        let inv_out = execute_fail_closed_step_down(
+            &mut (),
+            &mut cur_invalid,
+            stored_rated,
             p8_baseline,
             |_| false,
-            |dst, pt| {
-                *dst = Some(pt);
-                Ok(())
-            },
-            |_, _| unreachable!(),
-            |_, _| unreachable!(),
-            |_| unreachable!(),
+            |_, _| unreachable!("invalidated refresh must bypass direct rated step-down"),
+            |_, _| unreachable!("invalidated refresh must bypass FLL clocks-first recovery"),
+            |_, _| unreachable!("invalidated refresh must bypass rated voltage recovery"),
+            |_| Ok(p8_baseline),
         );
-        assert_eq!(kept_out, FailClosedOutcome::SteppedToRated);
-        assert_eq!(stepped_kept, Some(stored_rated));
+        assert_eq!(
+            inv_out,
+            FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
+        );
+        assert_eq!(cur_invalid, TrackedOperatingPoint::baseline(p8_baseline));
 
         // Compatible downward refresh (2000 MHz >= 1215 MHz baseline) is accepted and also
         // recovers cleanly with the original P8 baseline (both direct and baseline fallback).
