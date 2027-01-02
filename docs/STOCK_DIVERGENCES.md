@@ -1877,7 +1877,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Stock's likely reason:** Guess: upstream Linux exports DMA-BUF, `mm_struct` lifecycle, `class_create`/`device_create`, and memcg helpers as `EXPORT_SYMBOL_GPL`; stock avoids `modpost` failure via dual MIT/GPL module licensing.
 - **Suspect it when:** Cross-process UVM MM initialization, DMA-BUF P2P export, memcg fault accounting, or `/dev/nvidia-uvm` class-device creation behaves differently on a default non-GPL build, or `/sys/module/nvidia_uvm` is missing and `cuInit` returns 999.
 - **Code:** `kernel-open/nvidia/dmabuf_p2p.c`, `kernel-open/nvidia/uvm_node.c` (`stock divergence SD-5225`).
-- **Status:** open (opt-in via `-DNV_RS_GPL_DMABUF=1`, `-DNV_RS_GPL_MM_REF=1`, `-DNV_RS_GPL_MEMCG=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_DMABUF=1`, `-DNV_RS_GPL_MM_REF=1`, `-DNV_RS_GPL_MEMCG=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1` only with a GPL-compatible module license). With `LicenseRef-MITNC-1.1`, enabling these hooks fails modpost when they import GPL-only symbols, including the sysfs link helpers.
 
 ### SD-4354: `PageMask::next_coalesced_run` bridges unset pages across contiguous runs for CPU unmaps (helper-only)
 
@@ -7900,14 +7900,15 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `kernel-open/nvidia/gsp_log_adapter.c` (comment `stock divergence SD-5483c`).
 - **Status:** open (opt-in via `-DNV_RS_GPL_DEBUGFS=1` with a GPL-compatible module license).
 
-### SD-5483d: No `nv_vma_start_write()` export and no VMA write lock on Linux 6.15+
+### SD-5483d: Stock bridge loading restrictions and Linux 6.15+ VMA changes
 
 - **Stock:** 580.178.04 exports `nv_vma_start_write()` from `nvidia.ko`; check each stock module for an import on the target kernel.
-- **nvdriver:** `nvidia_rs_uvm_bridge.ko` exports it on Linux 6.4 to 6.14 only. From 6.15 on, running a stock module that imports it on the bridges is unsupported: it does not load (`Unknown symbol nv_vma_start_write`). `nv_rs_vm_flags_set()` and `nv_rs_vm_flags_clear()` store the flags there with `vm_flags_init()`, without the VMA write lock. Their callers run in `.mmap`, before the VMA is in the tree, or in `.open` during fork, before the child runs.
+- **nvdriver:** Both bridges declare `LicenseRef-MITNC-1.1`. On kernels enforcing proprietary taint inheritance (`kernel/module/main.c`, `inherit_taint`), including affected releases before 6.15, stock UVM and display modules using these bridges inherit proprietary taint. The loader rejects them if they import GPL-only symbols. Stock UVM then cannot satisfy the `libcuda.so` initstate probe and `cuInit` can return 999.
+  Separately, `nvidia_rs_uvm_bridge.ko` exports it on Linux 6.4 to 6.14 only. From 6.15 on, running a stock module that imports it on the bridges is unsupported: it does not load (`Unknown symbol nv_vma_start_write`). `nv_rs_vm_flags_set()` and `nv_rs_vm_flags_clear()` store the flags there with `vm_flags_init()`, without the VMA write lock. Their callers run in `.mmap`, before the VMA is in the tree, or in `.open` during fork, before the child runs.
 - **Why:** From 6.15 on `vma_start_write()` and `vm_flags_set()` import `__vma_start_write()`, which is `EXPORT_SYMBOL_GPL` (#5214).
 - **Stock's likely reason:** Guess: stock's modules also change flags of VMAs that are already in the tree, which needs the lock.
-- **Suspect it when:** `modprobe nvidia_uvm` or `modprobe nvidia_drm` fails on the bridges on Linux 6.15+. `nm -u nvidia-uvm.ko | grep nv_vma_start_write` shows whether that build of the stock module needs the symbol; no stock binary was checked for this entry.
-- **Code:** `kernel-open/uvm_bridge/uvm_bridge.c`, `kernel-open/uvm_bridge/uvm_bridge_exports.h`, `kernel-open/nvidia/nv_rs_vm_flags.h` (comment `stock divergence SD-5483d`).
+- **Suspect it when:** `modprobe nvidia_uvm` or `modprobe nvidia_drm` fails on the bridges. Check the kernel log for a GPL-only symbol refusal or an unknown VMA symbol. Stock module loading and `cuInit` are untested for this license change. The offline test covers only the VMA export boundary. `nm -u nvidia-uvm.ko | grep nv_vma_start_write` shows whether that build of the stock module needs the symbol; no stock binary was checked for this entry.
+- **Code:** `kernel-open/modeset_bridge/modeset_bridge.c`, `kernel-open/uvm_bridge/uvm_bridge.c`, `kernel-open/uvm_bridge/uvm_bridge_exports.h`, `kernel-open/nvidia/nv_rs_vm_flags.h` (comment `stock divergence SD-5483d`).
 - **Status:** open (no opt-in macro).
 
 ## Tesla P4 NVML reporting
