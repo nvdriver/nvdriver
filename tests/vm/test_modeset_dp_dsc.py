@@ -6112,6 +6112,7 @@ int main(void) {{
         queue_event = extract_function(src, "static void nv_rs_modeset_queue_dpy_changed(")
         broadcast = extract_function(src, "static void nv_rs_modeset_broadcast_hotplug_event(")
         alloc_dev = extract_function(src, "static long nv_rs_modeset_alloc_device(")
+        revoke = extract_function(src, "static struct nv_rs_kms_device *nv_rs_modeset_revoke_one_locked(")
         client_abi = extract_function(src, "static u32 nv_rs_kms_client_abi(")
         next_event = extract_function(src, "static long nv_rs_modeset_get_next_event(")
         poll = extract_function(src, "static __poll_t nv_rs_modeset_poll(")
@@ -6143,7 +6144,9 @@ int main(void) {{
             ))
         ) + "\n" + extract_block(
             src, "struct nv_rs_kms_alloc_device_req_head {", "\tu32 disp_handles[8];\n};"
-        )
+        ) + "\n" + extract_block(
+            src, "struct nv_rs_kms_alloc_device_reply_head_620 {", "\tu32 disp_handles[8];\n};"
+        ) + "\n" + extract_function(src, "static bool nv_rs_version_is_r620(")
 
         harness = f"""
 #define _POSIX_C_SOURCE 200809L
@@ -6161,12 +6164,14 @@ typedef uint64_t u64;
 #define __user
 #define GFP_KERNEL 0
 #define U64_MAX (~0ULL)
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define NV_RS_KMS_MAX_GPUS 32U
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_RS_KMS_MAX_CONNECTORS 16U
 #define NV_RS_KMS_MAX_DEVICES_PER_FILE 8U
+#define NV_RS_KMS_ABI_FLAG_GMC (1U << 0)
 {alloc_abi}
-#define WRITE_ONCE(x, v) ((x) = (v))
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 
 static void *kcalloc(size_t n, size_t sz, int gfp) {{ (void)gfp; return calloc(n, sz); }}
@@ -6182,7 +6187,7 @@ static int copy_to_user(void *dst, const void *src, size_t n) {{
     if (fail_copy_to_user) return 1;
     memcpy(dst, src, n); return 0;
 }}
-static int nv_rs_modeset_owner_lock, nv_rs_modeset_files_lock, nv_rs_kms_lock;
+static int nv_rs_modeset_files_lock, nv_rs_kms_lock;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
@@ -6190,7 +6195,7 @@ static int nv_rs_modeset_owner_lock, nv_rs_modeset_files_lock, nv_rs_kms_lock;
 
 struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; u32 cmd; }};
 struct nv_rs_kms_connector_info {{ u32 dpy_id; }};
-struct nv_rs_kms_gpu_caps {{ u8 display_present; }};
+struct nv_rs_kms_gpu_caps {{ u8 display_present; u32 rm_abi_flags; }};
 struct nv_rs_kms_device {{
     struct nv_rs_kms_device *link;
     u32 refcount; u32 gpu_id; u32 h_client; u32 num_heads;
@@ -6199,7 +6204,7 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_gpu_caps caps;
 }};
 struct nv_rs_kms_device_slot {{
-    bool in_use; bool has_ownership; bool conns_valid;
+    bool in_use; bool reserving; bool revoked; bool has_ownership; bool conns_valid; bool is_r620;
     u32 handle; u32 rm_device_id; u32 gpu_id; u32 mig_device;
     u32 num_disps; u32 num_heads; u32 num_conns;
     bool handle_returned; u32 num_early; u32 early_dpy_mask[NV_RS_KMS_EVENT_QUEUE_CAP - 1U];
@@ -6223,6 +6228,7 @@ struct nv_rs_modeset_file {{
     u32 abi;
     bool abi_committed;
     u32 abi_replies;
+    u32 pending_abi;
     struct nv_rs_modeset_file *open_link;
     int event_wq;
     u32 event_interest_mask, ev_head, ev_tail;
@@ -6243,7 +6249,6 @@ static u64 nv_rs_retire_seq_gen;
 #define atomic64_inc_return(p) (++(*(p)))
 #define usleep_range(a, b) do {{ (void)(a); (void)(b); }} while (0)
 #define pr_warn(...) ((void)0)
-#define READ_ONCE(x) (x)
 #define smp_load_acquire(p) (*(p))
 #define smp_store_release(p, v) (*(p) = (v))
 #define wake_up_interruptible(q) ((void)(q))
@@ -6366,19 +6371,17 @@ static int kms_query_connectors(struct nv_rs_kms_device *d, struct nv_rs_kms_con
 static int nv_rs_nvkms_validate_alloc_device(u64 a, u32 sz, u32 rm_id, u32 mig) {{
     (void)a; (void)sz; (void)rm_id; (void)mig; return 0;
 }}
-static void nv_rs_modeset_release_owner_locked(struct nv_rs_modeset_file *f, u32 h, bool b) {{
-    (void)f; (void)h; (void)b;
-}}
-static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, struct nv_rs_modeset_file *f, u32 h, bool a) {{
-    (void)d; (void)f; (void)h; (void)a;
-}}
 
+#define lockdep_assert_held(m) ((void)0)
+static int nv_rs_modeset_owner_lock;
 {open_for_rm}
 static int nv_rs_nvkms_validate_get_next_event(u64 a, u32 s) {{ (void)a; return s == NV_RS_KMS_GET_NEXT_EVENT_SIZE ? 0 : -EINVAL; }}
 {client_abi}
 {reply_failed}
 {queue_event}
 {alloc_dev}
+#define nv_rs_modeset_release_owner_locked(...) assert(0)
+{revoke}
 {broadcast}
 {next_event}
 /* The numbers of 615 that the event commands have, and the sizes of their params ({{31, 48}} and {{32, 8}}). */
@@ -6438,15 +6441,37 @@ static struct nv_rs_modeset_file *race_file;
 static const char *race_version;
 static bool race_copy_fails;
 static long race_rc;
-/* While an ALLOC_DEVICE copies its reply: FREE_DEVICE of its device, then a second ALLOC_DEVICE. */
+static void declare_event_interest_during_reply(void) {{
+    u32 interest[2] = {{ 4U, 0U }};
+
+    assert(race_file->devices[0].reserving && !race_file->devices[0].in_use);
+    assert(!race_file->abi_committed && race_file->abi == NV_RS_KMS_CLIENT_580);
+    race_rc = kms_ioctl(race_file, 32U, interest, sizeof(interest));
+    assert(!race_file->abi_committed && race_file->abi == NV_RS_KMS_CLIENT_580);
+}}
+static void revoke_during_reply(void) {{
+    struct nv_rs_modeset_file *owner = NULL;
+    u32 handle = 0;
+    struct nv_rs_kms_device *dev;
+
+    assert(race_file->devices[0].reserving && !race_file->devices[0].in_use);
+    assert(!race_file->abi_committed);
+    nv_rs_modeset_open_files = race_file;
+    dev = nv_rs_modeset_revoke_one_locked(0x10U, &owner, &handle);
+    assert(dev == &mock_dev_phys && owner == race_file && handle == 1U);
+    assert(!race_file->devices[0].kms_dev);
+    kms_close_device(dev);
+    nv_rs_modeset_open_files = NULL;
+}}
+/* Start a second allocation while the first reply is pending. */
 static void race_free_and_alloc(void) {{
     u8 buf[1024] = {{0}};
     struct nv_rs_kms_ioctl_params p = {{ .address = (u64)(uintptr_t)buf, .size = sizeof(buf) }};
     struct nv_rs_kms_alloc_device_req_head *req = (void *)buf;
     int outer = fail_copy_to_user;
 
-    race_file->devices[0].in_use = false;
-    race_file->devices[0].kms_dev = NULL;
+    assert(race_file->devices[0].reserving && !race_file->devices[0].in_use);
+    assert(!race_file->abi_committed);
     memcpy(req->version_string, race_version, strlen(race_version));
     fail_copy_to_user = race_copy_fails;
     race_rc = nv_rs_modeset_alloc_device(race_file, &p);
@@ -6524,7 +6549,39 @@ int main(void) {{
     req->rm_device_id = 2U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
     assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL && rep->num_disps == 0U);
+
+    /* A failed unversioned GMC reply leaves the ABI unset and the slot free. */
     mock_gpu_count = 1U;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    mock_dev_phys.caps.rm_abi_flags = NV_RS_KMS_ABI_FLAG_GMC;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    fail_copy_to_user = 1;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EFAULT);
+    assert(!f.devices[0].in_use && !f.devices[0].reserving);
+    assert(f.abi == NV_RS_KMS_CLIENT_580);
+    fail_copy_to_user = 0;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[0].in_use && !f.devices[0].reserving && f.abi == NV_RS_KMS_CLIENT_620);
+    /* A second file can still negotiate R580 on the same GPU. */
+    {{
+        struct nv_rs_modeset_file other = {{ .next_handle = 1U }};
+        memset(buf, 0, sizeof(buf));
+        memcpy(req->version_string, "580.178.04", 10);
+        assert(nv_rs_modeset_alloc_device(&other, &p) == 0);
+        assert(other.abi_committed && other.abi == NV_RS_KMS_CLIENT_580);
+        assert(!other.devices[0].is_r620 && f.devices[0].is_r620);
+        assert(f.abi == NV_RS_KMS_CLIENT_620);
+    }}
+    /* Freeing the last slot keeps the file's R620 ABI. */
+    f.devices[0].in_use = false;
+    f.devices[0].is_r620 = false;
+    mock_dev_phys.caps.rm_abi_flags = 0;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EINVAL);
+    assert(f.abi == NV_RS_KMS_CLIENT_620);
 
     /* Failed first 620 allocation unlatches; a later 580 allocation may proceed. */
     memset(&f, 0, sizeof(f));
@@ -6560,6 +6617,16 @@ int main(void) {{
     memset(buf, 0, sizeof(buf));
     req->rm_device_id = 0U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == -EINVAL);
+
+    /* Removal takes the pending reference before copyout completes. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    race_file = &f;
+    mock_closed_count = 0;
+    during_copy_to_user = revoke_during_reply;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV);
+    assert(mock_closed_count == 1 && !f.devices[0].reserving && !f.devices[0].in_use);
+    assert(!f.abi_replies && !f.abi_committed);
 
     /* A reply being copied holds its ABI, whatever happens to its device meanwhile: a failed
      * allocation does not drop it and one of the other ABI is refused. */
@@ -6625,7 +6692,12 @@ int main(void) {{
             assert(f.abi == NV_RS_KMS_CLIENT_580 && !f.abi_committed);
             memset(buf, 0, sizeof(buf));
             strcpy(req->version_string, releases[r].version);
+            race_file = &f;
+            race_rc = -999;
+            during_copy_to_user = declare_event_interest_during_reply;
             assert(kms_ioctl(&f, NV_RS_KMS_CMD_ALLOC_DEVICE, buf, sizeof(buf)) == 0);
+            assert(race_rc == (since_615 ? 0 : -EINVAL));
+            assert(f.event_interest_mask == (since_615 ? 4U : 1U));
             assert(f.abi == releases[r].abi);
             /* The release is known now: the number is the client's, whatever the size. */
             interest[0] = 2U;

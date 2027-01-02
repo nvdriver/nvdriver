@@ -2095,6 +2095,16 @@ mod tests {
         let h3 = reg
             .register(1, 10, 0, true, 5, 0, 4096, 4096, 0, 0, 1, 0)
             .expect("valid 0x0 notifier surface");
+        // Stock ValidatePlaneProperties allows 524288x1 linear surfaces when backing extent fits
+        // (Vulkan semaphore buffers on R580 and libnvidia-glcore 512 KiB I8 pitch buffers on R620).
+        let h4 = reg
+            .register(1, 10, 0, true, 6, 0, 524_288, 524_288, 524_288, 1, 1, 0)
+            .expect("valid 512 KiB 1D linear surface");
+        // Undersized backing for 524288x1 must still fail.
+        assert_eq!(
+            reg.register(1, 10, 0, true, 6, 0, 524_288, 262_144, 524_288, 1, 1, 0),
+            Err(EINVAL)
+        );
         assert_eq!(
             reg.register(1, 10, 0, true, 5, 0, 4096, 4096, 0, 64, 1, 0),
             Err(EINVAL)
@@ -2102,6 +2112,7 @@ mod tests {
         assert_ne!(h1, 0);
         assert_ne!(h2, h1);
         assert_ne!(h3, h2);
+        assert_ne!(h4, h3);
     }
 
     #[test]
@@ -2743,11 +2754,19 @@ mod tests {
     #[test]
     fn test_flip() {
         use ClientRelease::{R580, R615, R620};
+        assert_eq!(
+            validate_flip(0x1000, 3_104, R580, 1, 0x2000, 1),
+            Err(EINVAL)
+        );
         for (release, size, entry_size) in [
             (R580, 3_112, 4_488),
             (R615, 3_104, 4_984),
             (R620, 3_104, 5_064),
         ] {
+            assert_eq!(
+                validate_flip(u64::MAX, size, release, 1, 0x2000, 1),
+                Err(EINVAL)
+            );
             for count in [1, 32] {
                 assert_eq!(
                     validate_flip(0x1000, size, release, 1, 0x2000, count),

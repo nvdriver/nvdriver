@@ -12549,14 +12549,39 @@ struct nv_rs_kms_alloc_device_reply_head {
 	u32 disp_handles[8];
 };
 
+/* R620+ NvKmsAllocDeviceReply removed subdevice_mask (ogkm-620.85.02 nvkms-api.h:1182). */
+struct nv_rs_kms_alloc_device_reply_head_620 {
+	u32 status;
+	u32 device_handle;
+	u32 num_heads;
+	u32 num_disps;
+	u32 disp_handles[8];
+};
+
+static bool nv_rs_version_is_r620(const char *ver, size_t len)
+{
+	u32 major = 0;
+	size_t i;
+
+	for (i = 0; i < len && ver[i] >= '0' && ver[i] <= '9'; i++) {
+		major = major * 10u + (u32)(ver[i] - '0');
+		if (major >= 10000u)
+			break;
+	}
+	return major >= 600u;
+}
+
 struct nv_rs_kms_free_device_req {
 	u32 device_handle;
 };
 
 struct nv_rs_kms_device_slot {
 	bool in_use;
+	bool reserving;
+	bool revoked;
 	bool has_ownership;
 	bool conns_valid;
+	bool is_r620;
 	u32 handle;
 	u32 rm_device_id;
 	u32 gpu_id;
@@ -12609,6 +12634,7 @@ struct nv_rs_modeset_file {
 	u32 abi;
 	bool abi_committed;
 	u32 abi_replies;
+	u32 pending_abi;
 	u32 event_interest_mask;
 	bool unicast_event_pending;
 	u32 ev_head;
@@ -12622,7 +12648,7 @@ static u32 nv_rs_kms_client_abi(const char *version)
 {
 	if (strncmp(version, "615.", 4) == 0)
 		return NV_RS_KMS_CLIENT_615;
-	if (strncmp(version, "620.", 4) == 0 || strncmp(version, "621.", 4) == 0)
+	if (nv_rs_version_is_r620(version, NV_RS_KMS_VERSION_LEN))
 		return NV_RS_KMS_CLIENT_620;
 	return NV_RS_KMS_CLIENT_580;
 }
@@ -12692,7 +12718,7 @@ static void nv_rs_modeset_broadcast_hotplug_event(u32 gpu_id, u32 dpy_mask)
 		for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
 			struct nv_rs_kms_device_slot *slot = &f->devices[i];
 
-			if (!slot->in_use || slot->gpu_id == 0U || slot->gpu_id != gpu_id)
+			if ((!slot->in_use && !slot->reserving) || slot->gpu_id == 0U || slot->gpu_id != gpu_id)
 				continue;
 			if (slot->handle_returned)
 				nv_rs_modeset_queue_dpy_changed(f, slot->handle, dpy_mask);
@@ -12901,14 +12927,17 @@ static struct nv_rs_kms_device *nv_rs_modeset_revoke_one_locked(u32 gpu_id, stru
 			u32 handle = slot->handle;
 			unsigned long flags;
 
-			if (!slot->in_use || !dev || dev->gpu_id != gpu_id)
+			if ((!slot->in_use && !slot->reserving) || !dev || dev->gpu_id != gpu_id)
 				continue;
 			spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
 			slot->kms_dev = NULL;
+			if (slot->reserving)
+				slot->revoked = true;
 			slot->in_use = false;
 			slot->gpu_id = 0;
 			slot->has_ownership = false;
 			slot->conns_valid = false;
+			slot->is_r620 = false;
 			slot->handle = 0;
 			slot->rm_device_id = 0;
 			slot->mig_device = 0;
@@ -12916,7 +12945,8 @@ static struct nv_rs_kms_device *nv_rs_modeset_revoke_one_locked(u32 gpu_id, stru
 			slot->num_heads = 0;
 			slot->num_conns = 0;
 			spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
-			nv_rs_modeset_release_owner_locked(f, handle, false);
+			if (!slot->reserving)
+				nv_rs_modeset_release_owner_locked(f, handle, false);
 			mutex_unlock(&f->lock);
 			mutex_unlock(&nv_rs_modeset_owner_lock);
 			*out_f = f;
@@ -13001,12 +13031,10 @@ static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
 	return rc;
 }
 
-/* An ALLOC_DEVICE could not deliver its reply. The last such call drops the ABI, unless an
- * allocation succeeded before or another one, which may yet succeed, is copying its reply. */
+/* Only replies still in progress constrain the pending ABI. */
 static void kms_alloc_reply_failed_locked(struct nv_rs_modeset_file *f)
 {
-	if (--f->abi_replies == 0 && !f->abi_committed)
-		WRITE_ONCE(f->abi, NV_RS_KMS_CLIENT_580);
+	f->abi_replies--;
 }
 
 static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
@@ -13014,6 +13042,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 {
 	struct nv_rs_kms_alloc_device_req_head req;
 	struct nv_rs_kms_alloc_device_reply_head head;
+	struct nv_rs_kms_alloc_device_reply_head_620 head620;
 	struct nv_rs_kms_device_slot *slot = NULL;
 	struct nv_rs_kms_device *kms_dev = NULL;
 	struct nv_rs_kms_connector_info *conns = NULL;
@@ -13023,6 +13052,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	u32 num_disps = 0;
 	u32 abi;
 	bool mixed_abi;
+	bool copy_failed;
 	bool gpu_conflict = false;
 	u32 new_gpu_id;
 	size_t reply_len;
@@ -13066,12 +13096,23 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 			num_disps = 1u;
 		}
 	}
-
 	abi = nv_rs_kms_client_abi(req.version_string);
+	if (req.version_string[0] == '\0' && kms_dev && (kms_dev->caps.rm_abi_flags & NV_RS_KMS_ABI_FLAG_GMC))
+		abi = NV_RS_KMS_CLIENT_620;
+
+	reply_len = p->size - NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET;
+	zeros = kzalloc(reply_len, GFP_KERNEL);
+	if (!zeros) {
+		kfree(conns);
+		if (kms_dev)
+			kms_close_device(kms_dev);
+		return -ENOMEM;
+	}
+
 	new_gpu_id = kms_dev ? kms_dev->gpu_id : 0U;
 	mutex_lock(&f->lock);
 	for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
-		if (!f->devices[i].in_use) {
+		if (!f->devices[i].in_use && !f->devices[i].reserving) {
 			if (!slot)
 				slot = &f->devices[i];
 			continue;
@@ -13082,16 +13123,17 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 			break;
 		}
 	}
-	mixed_abi = (f->abi_committed || f->abi_replies) && f->abi != abi;
+	mixed_abi = (f->abi_committed && f->abi != abi) ||
+		    (f->abi_replies && f->pending_abi != abi);
 	if (!slot || mixed_abi || gpu_conflict) {
 		mutex_unlock(&f->lock);
+		kfree(zeros);
 		kfree(conns);
 		if (kms_dev)
 			kms_close_device(kms_dev);
 		return (mixed_abi || gpu_conflict) ? -EINVAL : -ENOSPC;
 	}
-	/* The GPU's removal may have begun since the open: it marks the GPU before it walks the files under their
-	 * locks, so either it finds this slot below or this sees the mark and does not publish the device. */
+	/* The GPU's removal may have begun since the open: check before reserving or writing a reply. */
 	if (kms_dev && kms_dev->gpu_id != 0) {
 		bool removing;
 
@@ -13100,12 +13142,14 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		mutex_unlock(&nv_rs_kms_lock);
 		if (removing) {
 			mutex_unlock(&f->lock);
+			kfree(zeros);
 			kfree(conns);
 			kms_close_device(kms_dev);
 			return -ENODEV;
 		}
 	}
-	WRITE_ONCE(f->abi, abi);
+	/* Keep the reference revocable while copyout can sleep. Only a successful reply publishes the slot. */
+	f->pending_abi = abi;
 	f->abi_replies++;
 	handle = f->next_handle++;
 	if (handle == 0)
@@ -13114,25 +13158,17 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		unsigned long flags;
 
 		spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
-		slot->has_ownership = false;
-		slot->conns_valid = conns_valid;
+		slot->reserving = true;
+		slot->revoked = false;
 		slot->handle = handle;
+		slot->gpu_id = new_gpu_id;
 		slot->rm_device_id = req.rm_device_id;
-		slot->gpu_id = kms_dev ? kms_dev->gpu_id : 0U;
-		slot->mig_device = req.mig_device;
-		slot->num_disps = num_disps;
-		slot->num_heads = num_heads;
-		slot->num_conns = num_conns;
+		slot->kms_dev = kms_dev;
 		slot->handle_returned = false;
 		slot->num_early = 0;
-		slot->kms_dev = kms_dev;
-		if (num_conns > 0)
-			memcpy(slot->conns, conns, num_conns * sizeof(*conns));
-		slot->in_use = true;
 		spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
 	}
 	mutex_unlock(&f->lock);
-	kfree(conns);
 
 	memset(&head, 0, sizeof(head));
 	head.status = NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS;
@@ -13143,90 +13179,72 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	if (num_disps > 0)
 		head.disp_handles[0] = 1u;
 	if (abi == NV_RS_KMS_CLIENT_620) {
-		/* 620 dropped subDeviceMask: the fields after it move up 4 bytes. */
-		u32 *w = (u32 *)&head;
-		u32 k;
-
-		for (k = 2; k < sizeof(head) / sizeof(u32) - 1; k++)
-			w[k] = w[k + 1];
-		w[k] = 0;
+		/* 620 dropped subdevice_mask: assign each field so no copy crosses a member boundary. */
+		memset(&head620, 0, sizeof(head620));
+		head620.status = head.status;
+		head620.device_handle = head.device_handle;
+		head620.num_heads = head.num_heads;
+		head620.num_disps = head.num_disps;
+		memcpy(head620.disp_handles, head.disp_handles, sizeof(head620.disp_handles));
+		memcpy(zeros, &head620, sizeof(head620));
+	} else {
+		memcpy(zeros, &head, sizeof(head));
 	}
 
-	reply_len = p->size - NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET;
-	zeros = kzalloc(reply_len, GFP_KERNEL);
-	if (!zeros) {
-		struct nv_rs_kms_device *drop_dev = NULL;
-
-		mutex_lock(&nv_rs_modeset_owner_lock);
-		mutex_lock(&f->lock);
-		if (slot->in_use && slot->handle == handle) {
-			unsigned long flags;
-
-			spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
-			drop_dev = slot->kms_dev;
-			slot->kms_dev = NULL;
-			slot->in_use = false;
-			slot->has_ownership = false;
-			slot->conns_valid = false;
-			slot->handle = 0;
-			slot->rm_device_id = 0;
-			slot->gpu_id = 0;
-			spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
-			nv_rs_modeset_release_owner_locked(f, handle, false);
-		}
-		kms_alloc_reply_failed_locked(f);
-		mutex_unlock(&f->lock);
-		mutex_unlock(&nv_rs_modeset_owner_lock);
-		if (drop_dev)
-			kms_close_device(drop_dev);
-		return -ENOMEM;
-	}
-	memcpy(zeros, &head, sizeof(head));
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET,
-			 zeros, reply_len)) {
-		struct nv_rs_kms_device *drop_dev = NULL;
-
-		kfree(zeros);
-		mutex_lock(&nv_rs_modeset_owner_lock);
-		mutex_lock(&f->lock);
-		if (slot->in_use && slot->handle == handle) {
-			unsigned long flags;
-
-			spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
-			drop_dev = slot->kms_dev;
-			slot->kms_dev = NULL;
-			slot->in_use = false;
-			slot->has_ownership = false;
-			slot->conns_valid = false;
-			slot->handle = 0;
-			slot->rm_device_id = 0;
-			slot->gpu_id = 0;
-			spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
-			nv_rs_modeset_release_owner_locked(f, handle, false);
-		}
-		kms_alloc_reply_failed_locked(f);
-		mutex_unlock(&f->lock);
-		mutex_unlock(&nv_rs_modeset_owner_lock);
-		if (drop_dev) {
-			kms_cancel_vblank_waiters(drop_dev, f, handle, false);
-			kms_close_device(drop_dev);
-		}
-		return -EFAULT;
-	}
+	copy_failed = copy_to_user((u8 __user *)(uintptr_t)p->address + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET,
+				   zeros, reply_len);
 	kfree(zeros);
+
 	mutex_lock(&f->lock);
-	if (slot->in_use && slot->handle == handle) {
+	kms_dev = slot->kms_dev;
+	if (kms_dev && kms_dev->gpu_id != 0) {
+		mutex_lock(&nv_rs_kms_lock);
+		slot->revoked = kms_dev_removing_locked(kms_dev);
+		mutex_unlock(&nv_rs_kms_lock);
+	}
+	if (slot->revoked || copy_failed) {
+		unsigned long flags;
+		int rc = slot->revoked ? -ENODEV : -EFAULT;
+
+		spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
+		slot->kms_dev = NULL;
+		slot->reserving = false;
+		slot->handle = 0;
+		slot->gpu_id = 0;
+		slot->rm_device_id = 0;
+		spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
+		kms_alloc_reply_failed_locked(f);
+		mutex_unlock(&f->lock);
+		kfree(conns);
+		if (kms_dev)
+			kms_close_device(kms_dev);
+		return rc;
+	}
+	{
 		unsigned long flags;
 
 		spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
+		slot->has_ownership = false;
+		slot->conns_valid = conns_valid;
+		slot->is_r620 = abi == NV_RS_KMS_CLIENT_620;
+		slot->mig_device = req.mig_device;
+		slot->num_disps = num_disps;
+		slot->num_heads = num_heads;
+		slot->num_conns = num_conns;
+		if (num_conns > 0)
+			memcpy(slot->conns, conns, num_conns * sizeof(*conns));
+		WRITE_ONCE(f->abi, abi);
+		f->abi_committed = true;
+		f->abi_replies--;
 		slot->handle_returned = true;
 		for (i = 0; i < slot->num_early; i++)
 			nv_rs_modeset_queue_dpy_changed(f, handle, slot->early_dpy_mask[i]);
+		slot->in_use = true;
+		slot->reserving = false;
 		spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
 	}
-	f->abi_replies--;
-	f->abi_committed = true;
 	mutex_unlock(&f->lock);
+	kfree(conns);
 	return 0;
 }
 
@@ -13261,6 +13279,7 @@ static long nv_rs_modeset_free_device(struct nv_rs_modeset_file *f,
 			f->devices[i].gpu_id = 0;
 			f->devices[i].has_ownership = false;
 			f->devices[i].conns_valid = false;
+			f->devices[i].is_r620 = false;
 			f->devices[i].handle = 0;
 			f->devices[i].rm_device_id = 0;
 			f->devices[i].gpu_id = 0;
@@ -17720,7 +17739,9 @@ static bool nv_rs_kms_cmd_since_615(struct nv_rs_modeset_file *f, const struct n
 	if (!nv_rs_nvkms_cmd_size_since_615(p->cmd, p->size))
 		return false;
 	mutex_lock(&f->lock);
-	since_615 = nv_rs_kms_client_since_615(f) || !(f->abi_committed || f->abi_replies);
+	since_615 = nv_rs_kms_client_since_615(f) ||
+		    (!f->abi_committed &&
+		     (!f->abi_replies || f->pending_abi != NV_RS_KMS_CLIENT_580));
 	mutex_unlock(&f->lock);
 	return since_615;
 }

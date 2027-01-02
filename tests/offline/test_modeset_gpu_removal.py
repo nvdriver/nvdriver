@@ -71,7 +71,7 @@ static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; lo
 struct nv_rs_modeset_gpu_info { u32 gpu_id; };
 struct nv_rs_kms_device { struct list_head link; u32 gpu_id, refcount; bool removing; };
 struct nv_rs_kms_device_slot {
-    bool in_use, has_ownership, conns_valid;
+    bool in_use, has_ownership, conns_valid, reserving, revoked, is_r620;
     u32 handle, gpu_id, rm_device_id, mig_device, num_disps, num_heads, num_conns;
     struct nv_rs_kms_device *kms_dev;
 };
@@ -175,7 +175,11 @@ static void open_dev(struct nv_rs_kms_device *dev, u32 gpu_id)
 }
 static void hold(struct nv_rs_modeset_file *f, u32 slot, struct nv_rs_kms_device *dev, u32 handle)
 {
-    f->devices[slot] = (struct nv_rs_kms_device_slot){ true, true, true, handle, dev->gpu_id, 1, 1, 1, 1, 1, get(dev) };
+    f->devices[slot] = (struct nv_rs_kms_device_slot){
+        .in_use = true, .has_ownership = true, .conns_valid = true,
+        .handle = handle, .gpu_id = dev->gpu_id, .rm_device_id = 1, .mig_device = 1,
+        .num_disps = 1, .num_heads = 1, .num_conns = 1, .kms_dev = get(dev),
+    };
     assert(f->devices[slot].kms_dev == dev);
 }
 static void check_free(const struct nv_rs_kms_device_slot *s)
