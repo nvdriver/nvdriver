@@ -1841,7 +1841,12 @@ class PciAdapterKernelHostTests(unittest.TestCase):
             harness = root / "harness.c"
             harness.write_text(HARNESS_C, encoding="utf-8")
             self.compile_and_run(root, harness, [])
-            self.compile_and_run(root, harness, ["-DKBUILD_MODNAME=nvidia_rs"])
+            # Module mode runs only the audio case, leaving the other static tests unused.
+            self.compile_and_run(root, harness, [
+                "-DKBUILD_MODNAME=nvidia_rs",
+                "-Wno-unused-function",
+                "-Wno-unused-variable",
+            ])
 
     def compile_and_run(self, root: pathlib.Path, harness: pathlib.Path, flags: list[str]) -> None:
         binary = root / "pci_adapter_kernel_test"
