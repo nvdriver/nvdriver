@@ -8562,6 +8562,7 @@ const DEEP_VALID_FAN1_PWM: u32 = 1 << 19;
 const DEEP_VALID_DIE_GPC: u32 = 1 << 20;
 const DEEP_VALID_DIE_ROP: u32 = 1 << 21;
 const DEEP_VALID_DIE_FB: u32 = 1 << 22;
+const DEEP_VALID_TOTAL_IV: u32 = 1 << 23;
 
 /// Layout-identical to `struct nv_rs_deep_telemetry` in `hwmon_adapter.h` (148 bytes, zero padding).
 #[repr(C)]
@@ -8721,6 +8722,9 @@ pub(crate) fn deep_telemetry(gpu_id: u32, query_mask: u32, out: *mut R620DeepTel
             d.valid_mask |= DEEP_VALID_RAILS;
             if (r.rail_mask & ht::R620_RAIL_TOTAL) != 0 {
                 d.valid_mask |= DEEP_VALID_TOTAL;
+            }
+            if (r.rail_mask & ht::R620_RAIL_TOTAL_IV) != 0 {
+                d.valid_mask |= DEEP_VALID_TOTAL_IV;
             }
             if (r.rail_mask & ht::R620_RAIL_PEX12V) != 0 {
                 d.valid_mask |= DEEP_VALID_PEX12V;

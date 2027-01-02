@@ -3073,6 +3073,27 @@ static void test_power_cap_write_and_llm_health(void)
               strstr(buf, "mem_min_mhz=-2000 mem_max_mhz=6000") != NULL,
           "gsp_health prints mem clock bounds when NV_RS_LLM_VALID_MEM_BOUNDS is set");
 
+    /* Deep power_rails: header-only total fallback emits total_mw without fake 0 mA/mV. */
+    memset(&mock_deep_telemetry, 0, sizeof(mock_deep_telemetry));
+    mock_deep_telemetry.valid_mask = NV_RS_DEEP_VALID_RAILS | NV_RS_DEEP_VALID_TOTAL;
+    mock_deep_telemetry.total_mw = 60000;
+    mock_deep_telemetry_rc = 0;
+    mock_deep_calls = 0;
+    CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) > 0 &&
+              strcmp(buf, "total_mw=60000\n") == 0 &&
+              strstr(buf, "total_ma=") == NULL &&
+              strstr(buf, "total_mv=") == NULL,
+          "header-only total emits total_mw without unmeasured current/voltage");
+    mock_jiffies += 1000;
+    mock_deep_telemetry.valid_mask |= NV_RS_DEEP_VALID_TOTAL_IV;
+    mock_deep_telemetry.total_mw = 230380;
+    mock_deep_telemetry.total_ma = 19620;
+    mock_deep_telemetry.total_mv = 11739;
+    CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) > 0 &&
+              strcmp(buf, "total_mw=230380 total_ma=19620 total_mv=11739\n") == 0,
+          "full total channel emits total_mw, total_ma, and total_mv");
+    mock_jiffies += 1000;
+
     /* Deep power_rails: omit unmeasured rails, dv_mv, and inst_mw unless valid bits are set. */
     memset(&mock_deep_telemetry, 0, sizeof(mock_deep_telemetry));
     mock_deep_telemetry.valid_mask = NV_RS_DEEP_VALID_RAILS | NV_RS_DEEP_VALID_EXT12V;

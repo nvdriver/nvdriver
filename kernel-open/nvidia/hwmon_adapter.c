@@ -1889,9 +1889,14 @@ static ssize_t power_rails_show(struct device *dev,
     rc = nv_rs_hwmon_read_deep(slot, NV_RS_DEEP_VALID_RAILS, &d);
     if (rc || !(d.valid_mask & NV_RS_DEEP_VALID_RAILS))
         return -ENODATA;
-    if (d.valid_mask & NV_RS_DEEP_VALID_TOTAL)
-        len += sysfs_emit_at(buf, len, "%stotal_mw=%u total_ma=%u total_mv=%u",
-                             len ? " " : "", d.total_mw, d.total_ma, d.total_mv);
+    if (d.valid_mask & NV_RS_DEEP_VALID_TOTAL) {
+        if (d.valid_mask & NV_RS_DEEP_VALID_TOTAL_IV)
+            len += sysfs_emit_at(buf, len, "%stotal_mw=%u total_ma=%u total_mv=%u",
+                                 len ? " " : "", d.total_mw, d.total_ma, d.total_mv);
+        else
+            len += sysfs_emit_at(buf, len, "%stotal_mw=%u",
+                                 len ? " " : "", d.total_mw);
+    }
     if (d.valid_mask & NV_RS_DEEP_VALID_PEX12V)
         len += sysfs_emit_at(buf, len, "%spex12v_mw=%u pex12v_ma=%u pex12v_mv=%u",
                              len ? " " : "", d.pex12v_mw, d.pex12v_ma, d.pex12v_mv);

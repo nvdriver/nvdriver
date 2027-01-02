@@ -147,6 +147,7 @@ struct nv_rs_llm_health {
 #define NV_RS_DEEP_VALID_DIE_GPC       (1u << 20)
 #define NV_RS_DEEP_VALID_DIE_ROP       (1u << 21)
 #define NV_RS_DEEP_VALID_DIE_FB        (1u << 22)
+#define NV_RS_DEEP_VALID_TOTAL_IV      (1u << 23)
 
 /* Layout-identical to Rust `kernel::ga10x::R620DeepTelemetry` (148 bytes, zero padding). */
 struct nv_rs_deep_telemetry {

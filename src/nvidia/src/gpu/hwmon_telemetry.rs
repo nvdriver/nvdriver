@@ -1287,6 +1287,7 @@ pub const R620_RAIL_PEX12V: u32 = 1 << 1;
 pub const R620_RAIL_EXT12V: u32 = 1 << 2;
 pub const R620_RAIL_NVVDD: u32 = 1 << 3;
 pub const R620_RAIL_MSVDD: u32 = 1 << 4;
+pub const R620_RAIL_TOTAL_IV: u32 = 1 << 5;
 
 /// Decoded per-rail electrical snapshot from R620 `0x2080_a613` (79936 B).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1391,7 +1392,7 @@ pub fn decode_r620_pwr_monitor_status(buf: &[u8], ch: &R620PwrChannels) -> Optio
         out.total_mw = mw;
         out.total_ma = ma;
         out.total_mv = mv;
-        out.rail_mask |= R620_RAIL_TOTAL;
+        out.rail_mask |= R620_RAIL_TOTAL | R620_RAIL_TOTAL_IV;
     } else if let Some(tot) = rd32(buf, 36).filter(|&v| v > 0) {
         out.total_mw = tot;
         out.rail_mask |= R620_RAIL_TOTAL;
@@ -2621,6 +2622,7 @@ mod tests {
         assert_eq!(
             rails.rail_mask,
             R620_RAIL_TOTAL
+                | R620_RAIL_TOTAL_IV
                 | R620_RAIL_PEX12V
                 | R620_RAIL_EXT12V
                 | R620_RAIL_NVVDD
