@@ -230,7 +230,7 @@ where
 /// Both clocks-first recovery paths (stages 1 and 2) require `current.lower_bound.rail`
 /// to meet or exceed `rated.rail`, so rated clocks are never programmed at an unverified or
 /// undervolted rail. When the rail lower bound is insufficient, recovery escalates straight
-/// to stage 3 (`restore_baseline`). If `restore_baseline` fails, `confirmed_min_rail` is
+/// to stage 3 (`restore_baseline`). If `restore_baseline` fails, `lower_bound.rail` is
 /// invalidated because partial baseline restoration may have lowered the live rail.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_fail_closed_step_down<C, T, F, V, R, P>(
@@ -396,11 +396,17 @@ fn build_ladder_point(
     minimum_uv: u32,
 ) -> Result<OperatingPoint, NvStatus> {
     let rounded_u16 = u16::try_from(rounded_gpc_mhz).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+    let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
     let xbar_khz = slave_frequency(fll, XBAR2CLK, rounded_u16, xbar_ratio, xbar_bounds)?;
     let sys_khz = slave_frequency(fll, SYS2CLK, rounded_u16, sys_ratio, sys_bounds)?;
+    // Match `derive_pstate_operating_point(..., cap_gpc_slaves: true)`: reject generated ladder
+    // points whose P0-clamped XBAR or SYS slave clock would exceed GPC.
+    if xbar_khz > gpc_khz || sys_khz > gpc_khz {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
     Ok(OperatingPoint {
         clocks: FllClocks {
-            gpc_khz: rounded_gpc_mhz.saturating_mul(1000),
+            gpc_khz,
             xbar_khz,
             sys_khz,
         },
@@ -539,8 +545,21 @@ impl Boost3Ladder {
         let domains = ClockDomains::from_rom(rom)?;
         let programs = ClockPrograms::from_rom(rom)?;
         let gpc_scale = gp107_clock_fll::frequency_scale(fll, GPC2CLK, None)?;
-        let _ = gp107_clock_fll::frequency_scale(fll, XBAR2CLK, None)?;
-        let _ = gp107_clock_fll::frequency_scale(fll, SYS2CLK, None)?;
+        let xbar_scale = gp107_clock_fll::frequency_scale(fll, XBAR2CLK, None)?;
+        let sys_scale = gp107_clock_fll::frequency_scale(fll, SYS2CLK, None)?;
+        if [
+            (rated_peak.clocks.gpc_khz, gpc_scale),
+            (rated_peak.clocks.xbar_khz, xbar_scale),
+            (rated_peak.clocks.sys_khz, sys_scale),
+        ]
+        .into_iter()
+        .any(|(khz, scale)| {
+            khz % 1000 != 0
+                || !u16::try_from(khz / 1000)
+                    .is_ok_and(|mhz| scale.round_down(mhz) == u32::from(mhz))
+        }) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         let (first_prog, last_prog) = domains
             .domains()
             .find(|d| d.index == GPC_DOMAIN)
@@ -586,6 +605,7 @@ impl Boost3Ladder {
         // rated anchor is inconsistent with the monotonic voltage envelope and we fail closed
         // leaving the ladder empty.
         let mut sub_running_max_uv = min_uv;
+        let mut saw_above_rated_over_volt = false;
         visit_gpc_vf_points(
             &domains,
             &programs,
@@ -603,9 +623,11 @@ impl Boost3Ladder {
                         return Err(NvStatus::INVALID_ARGUMENT);
                     }
                 } else if pt.voltage_uv > rated_peak.rail.target_uv {
-                    return Ok(false);
+                    // Stop admitting further sub-rated points, but keep scanning the full VF
+                    // curve so a later frequency regression cannot bypass rated-anchor validation.
+                    saw_above_rated_over_volt = true;
                 }
-                if len >= sub_rated_cap {
+                if saw_above_rated_over_volt || len >= sub_rated_cap {
                     return Ok(true);
                 }
                 if pt.frequency_mhz < floor_gpc_mhz || rounded_gpc_mhz < u32::from(floor_gpc_mhz) {
@@ -944,13 +966,25 @@ mod tests {
         assert!(top.clocks.gpc_khz > 3_822_000);
         assert!(top.clocks.xbar_khz <= 3_695_000);
         assert!(top.clocks.sys_khz <= 3_417_000);
-        for i in 1..n {
+        assert!(floor.clocks.gpc_khz >= 1_594_000);
+        for i in 0..n {
+            let pt = ladder.get(i).unwrap();
             assert!(
-                ladder.get(i).unwrap().clocks.gpc_khz > ladder.get(i - 1).unwrap().clocks.gpc_khz
+                pt.clocks.xbar_khz <= pt.clocks.gpc_khz,
+                "entry {i}: xbar {} > gpc {}",
+                pt.clocks.xbar_khz,
+                pt.clocks.gpc_khz
             );
             assert!(
-                ladder.get(i).unwrap().rail.target_uv >= ladder.get(i - 1).unwrap().rail.target_uv
+                pt.clocks.sys_khz <= pt.clocks.gpc_khz,
+                "entry {i}: sys {} > gpc {}",
+                pt.clocks.sys_khz,
+                pt.clocks.gpc_khz
             );
+            if i > 0 {
+                assert!(pt.clocks.gpc_khz > ladder.get(i - 1).unwrap().clocks.gpc_khz);
+                assert!(pt.rail.target_uv >= ladder.get(i - 1).unwrap().rail.target_uv);
+            }
         }
         assert_eq!(ladder.cap_index_for_voltage(845_000), rated_idx);
         assert_eq!(ladder.cap_index_for_voltage(MAX_BOOST3_VOLTAGE_UV), n - 1);
@@ -961,7 +995,17 @@ mod tests {
     #[test]
     fn populate_from_curve_bounded_enforces_board_ceiling_and_fail_closed_validation() {
         let (rom, fll_group, mut status) = make_synthetic_ladder_fixture(0);
-        let rated = test_point(2_600_000, 843_750);
+        let rated = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 2_607_000,
+                xbar_khz: 2_505_000,
+                sys_khz: 2_328_000,
+            },
+            rail: LogicRail {
+                target_uv: 843_750,
+                minimum_uv: 781_250,
+            },
+        };
         let mut ladder = Boost3Ladder::empty();
 
         // Board-specific Tesla P4 GPC2 ceiling caps the boost ladder cleanly.
@@ -1035,29 +1079,70 @@ mod tests {
         );
         assert!(ladder.is_empty());
 
-        // Unrepresentable slave FLL bounds on generated points keep the valid rated anchor
-        // instead of discarding the entire ladder.
+        // Frequency regression AFTER an above-rated voltage excursion (2700 MHz @ 900 mV
+        // followed by 2500 MHz @ 950 mV against rated 2607 MHz @ 843.75 mV) MUST still reject
+        // the inconsistent rated anchor and clear any previously populated ladder.
+        let _ = ladder
+            .populate_from_curve(&rom, &fll_group, &status, rated, 152_000, 950_000)
+            .unwrap();
+        assert!(!ladder.is_empty());
+        let mut freq_reg_status = status.clone();
+        let hi_off = 0x110 + 44 * 0xa0;
+        freq_reg_status[hi_off + 12..hi_off + 14].copy_from_slice(&2700u16.to_le_bytes());
+        freq_reg_status[hi_off + 16..hi_off + 20].copy_from_slice(&900_000u32.to_le_bytes());
+        let reg_off = 0x110 + 45 * 0xa0;
+        freq_reg_status[reg_off + 12..reg_off + 14].copy_from_slice(&2500u16.to_le_bytes());
+        freq_reg_status[reg_off + 16..reg_off + 20].copy_from_slice(&950_000u32.to_le_bytes());
+        assert_eq!(
+            ladder
+                .populate_from_curve(&rom, &fll_group, &freq_reg_status, rated, 152_000, 950_000,),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
+
+        // Rated anchor with an off-grid FLL clock (2005 MHz is not on the 405/16 MHz FLL grid:
+        // 79 -> 1999 MHz, 80 -> 2025 MHz) fails closed and empties any previously populated ladder.
+        let _ = ladder
+            .populate_from_curve(&rom, &fll_group, &status, rated, 152_000, 950_000)
+            .unwrap();
+        assert!(!ladder.is_empty());
         let mut narrow_xbar_rom = rom.clone();
         let xbar_co = 0x30a + (3 + 9 * 6) + 3 + 6; // P0 slot 1, domain 1 (XBAR)
         narrow_xbar_rom[xbar_co..xbar_co + 2].copy_from_slice(&2005u16.to_le_bytes());
-        // [2000, 2010] MHz has no 405/16 MHz FLL grid step (79 -> 1999 MHz, 80 -> 2025 MHz).
         let narrow_lim = 2000u32 | (2010u32 << 14);
         narrow_xbar_rom[xbar_co + 2..xbar_co + 6].copy_from_slice(&narrow_lim.to_le_bytes());
-        let mut narrow_rated = rated;
-        narrow_rated.clocks.xbar_khz = 2_005_000;
-        let n_narrow = ladder
-            .populate_from_curve(
+        let mut off_grid_rated = rated;
+        off_grid_rated.clocks.xbar_khz = 2_005_000;
+        assert_eq!(
+            ladder.populate_from_curve(
                 &narrow_xbar_rom,
                 &fll_group,
                 &status,
-                narrow_rated,
+                off_grid_rated,
+                152_000,
+                950_000,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(ladder.is_empty());
+
+        // When generated steps have slave ratio > 100% (xbar > gpc, rejected by
+        // `build_ladder_point`), a valid FLL-grid rated anchor is still preserved cleanly.
+        let mut high_ratio_rom = rom.clone();
+        high_ratio_rom[0x688 + 14] = 105; // XBAR ratio = 105% of GPC -> exceeds GPC on all steps
+        let n_kept = ladder
+            .populate_from_curve(
+                &high_ratio_rom,
+                &fll_group,
+                &status,
+                rated,
                 152_000,
                 950_000,
             )
             .unwrap();
-        assert_eq!(n_narrow, 1);
+        assert_eq!(n_kept, 1);
         assert_eq!(ladder.rated_idx(), 0);
-        assert_eq!(ladder.rated_point(), Some(narrow_rated));
+        assert_eq!(ladder.rated_point(), Some(rated));
 
         // Sub-rated points that pass raw `floor_gpc_mhz` (1139 MHz) but round down below it
         // on the FLL grid (405/16 = 25.3125 MHz -> 45*25.3125 = 1139.06 -> 1139, while 1139
@@ -1075,7 +1160,17 @@ mod tests {
         }
 
         // Rated anchor above requested board ceiling fails closed and empties ladder.
-        let above_ceiling = test_point(3_164_000, 843_750);
+        let above_ceiling = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 3_164_000,
+                xbar_khz: 3_062_000,
+                sys_khz: 2_835_000,
+            },
+            rail: LogicRail {
+                target_uv: 843_750,
+                minimum_uv: 781_250,
+            },
+        };
         assert_eq!(
             ladder.populate_from_curve_bounded(
                 &rom,
@@ -1146,7 +1241,8 @@ mod tests {
         assert!(ladder.is_empty());
 
         // Rated anchor above MAX_BOOST3_VOLTAGE_UV fails closed and empties ladder.
-        let over_volt_rated = test_point(2_600_000, MAX_BOOST3_VOLTAGE_UV + 6_250);
+        let mut over_volt_rated = rated;
+        over_volt_rated.rail.target_uv = MAX_BOOST3_VOLTAGE_UV + 6_250;
         assert_eq!(
             ladder.populate_from_curve(&rom, &fll_group, &status, over_volt_rated, 0, 1_200_000),
             Err(NvStatus::INVALID_ARGUMENT)
@@ -1558,7 +1654,7 @@ mod tests {
         assert!(above_rated(cur.upper_bound, rated));
 
         // Chained failure from sub-rated (800 mV) -> failed boost (1050 mV): `upper_bound` is
-        // 1050 mV, but `confirmed_min_rail` remains 800 mV (< rated 843.75 mV), so NEITHER
+        // 1050 mV, but `lower_bound.rail` remains 800 mV (< rated 843.75 mV), so NEITHER
         // clocks-first stage (direct `transition` nor two-phase `set_fll_at_current_rail`) may
         // run; recovery escalates directly to `restore_baseline`.
         let sub_rated = test_point(2_800_000, 800_000);
@@ -1798,8 +1894,8 @@ mod tests {
         assert_eq!(log, std::vec!["transition", "fll", "baseline"]);
 
         // 3c. Mixed-direction point (3300 MHz at 843.75 mV -> warm rated 3164 MHz at 862.5 mV)
-        // skips both clocks-first stages because `confirmed_min_rail` < warm rated rail,
-        // escalating straight to baseline restore; on baseline failure `confirmed_min_rail`
+        // skips both clocks-first stages because `lower_bound.rail` < warm rated rail,
+        // escalating straight to baseline restore; on baseline failure `lower_bound.rail`
         // is invalidated while `upper_bound` stays conservative.
         let warm_rated = test_point(3_164_000, 862_500);
         let mut cur = TrackedOperatingPoint::confirmed(test_point(3_300_000, 843_750));
@@ -1878,7 +1974,7 @@ mod tests {
         assert_eq!(bp8_cur, TrackedOperatingPoint::baseline(baseline));
         assert_eq!(bp8_log, std::vec!["baseline"]);
 
-        // 3d. Failed baseline restoration from boosted state invalidates `confirmed_min_rail`,
+        // 3d. Failed baseline restoration from boosted state invalidates `lower_bound.rail`,
         // so a subsequent recovery attempt cannot authorize either clocks-first stage.
         let mut cur = TrackedOperatingPoint::confirmed(boosted);
         let out1 = execute_fail_closed_step_down(
@@ -1924,7 +2020,7 @@ mod tests {
         // 3d-bis. Same-voltage boosted point (clocks above rated, rail equal to rated):
         // direct transition fails, FLL fallback lowers clocks to rated, voltage call fails,
         // and baseline restore partially fails. `upper_bound == rated` now, but `confirmed` is
-        // false and `confirmed_min_rail` is invalidated, so the next recovery MUST NOT return
+        // false and `lower_bound.rail` is invalidated, so the next recovery MUST NOT return
         // `AlreadyAtRated` and must run `restore_baseline`.
         let same_volt_boosted = test_point(3_400_000, rated.rail.target_uv);
         let mut sv = TrackedOperatingPoint::confirmed(same_volt_boosted);
