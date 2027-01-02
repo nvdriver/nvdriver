@@ -16,8 +16,8 @@ class ReportMetricsTests(unittest.TestCase):
             "references.json": {},
         }
         fields = {
-            "old": {"added": 9, "removed": 0, "unchanged": 0},
-            "new": {"added": 9, "introduced": 0, "unchanged": 0},
+            "1.0": {"added": 9, "removed": 0, "unchanged": 0},
+            "2.0": {"added": 9, "introduced": 0, "unchanged": 0},
         }
 
         def load(version, name):
@@ -32,7 +32,7 @@ class ReportMetricsTests(unittest.TestCase):
             cited_functions=lambda: {}, rpc_items=lambda *args: [],
         ):
             data["class-db.json"] = {}
-            items = profile.report_items("new", "old")
+            items = profile.report_items("2.0", "1.0")
         self.assertEqual([(item["id"], item["text"]) for item in items], [
             ("data:introduced", "`introduced`: None -> 0"),
             ("data:removed", "`removed`: 0 -> None"),
