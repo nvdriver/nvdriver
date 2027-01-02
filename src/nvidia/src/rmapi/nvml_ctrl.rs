@@ -9264,14 +9264,15 @@ const GP100_VPSTATES: [[[u16; 4]; 6]; 7] = {
     ]
 };
 
-/// Resolves one GP100 virtual P-state (`index` into `GP100_VPSTATES`), overlaying VBIOS base
-/// (vpstates 0, 1), boost (vpstate 2), CUDA_MAX (vpstate 3), and MCLK (slot 3 of vpstates 0, 4,
-/// 5, 6) when `clocks` is supplied (#5430). Resolved one vpstate at a time, as `gp100_p0_row`
-/// does, so the whole table is never copied (a `memcpy` the kernel module gate refuses).
-fn gp100_vpstate(clocks: Option<VbiosP0Clocks>, index: usize) -> [[u16; 4]; 6] {
-    let mut slots = GP100_VPSTATES[index];
+/// Resolves one slot of one GP100 virtual P-state (`index` into `GP100_VPSTATES`, `slot` 0..6),
+/// overlaying VBIOS base (vpstates 0, 1), boost (vpstate 2), CUDA_MAX (vpstate 3), and MCLK (slot 3
+/// of vpstates 0, 4, 5, 6) when `clocks` is supplied (#5430). Resolved one 8-byte slot at a time,
+/// as `gp100_p0_row` does, so no whole vpstate is copied (a 48-byte copy lowers to a `memcpy` the
+/// kernel module gate refuses).
+fn gp100_vpstate_slot(clocks: Option<VbiosP0Clocks>, index: usize, slot: usize) -> [u16; 4] {
+    let mut value = GP100_VPSTATES[index][slot];
     let Some(c) = clocks else {
-        return slots;
+        return value;
     };
     let boost_1x = if c.boost_gpc_khz != 0 {
         c.boost_gpc_khz
@@ -9289,14 +9290,14 @@ fn gp100_vpstate(clocks: Option<VbiosP0Clocks>, index: usize) -> [[u16; 4]; 6] {
         3 => u16::try_from(cuda_1x / 500).unwrap_or(0),
         _ => 0,
     };
-    if gpc_2x != 0 {
-        slots[0] = [gpc_2x; 4];
+    if slot == 0 && gpc_2x != 0 {
+        value = [gpc_2x; 4];
     }
     let mclk_mhz = u16::try_from(c.p0_mclk_khz / 1000).unwrap_or(0);
-    if matches!(index, 0 | 4 | 5 | 6) && mclk_mhz != 0 {
-        slots[3] = [mclk_mhz; 4];
+    if slot == 3 && matches!(index, 0 | 4 | 5 | 6) && mclk_mhz != 0 {
+        value = [mclk_mhz; 4];
     }
-    slots
+    value
 }
 
 fn put16(buf: &mut [u8], offset: usize, value: u16) {
@@ -9330,9 +9331,12 @@ pub fn perf_vpstates_info_gp100_with_clocks(
     ];
     apply_words(params, &HEADER);
     for index in 0..GP100_VPSTATES.len() {
-        let slots = gp100_vpstate(clocks, index);
         let entry = 0x4c + index * 0x108;
-        put_vpstate(params, entry, slots.iter().copied());
+        put_vpstate(
+            params,
+            entry,
+            (0..6).map(|slot| gp100_vpstate_slot(clocks, index, slot)),
+        );
     }
     status::OK
 }
@@ -9363,9 +9367,15 @@ pub fn perf_vpstates_control_gp100_with_clocks(
         put(params, 0x24, 1);
     }
     for index in 0..GP100_VPSTATES.len() {
-        let slots = gp100_vpstate(clocks, index);
         let entry = 0x28 + index * 0x88;
-        put_vpstate(params, entry, slots.iter().map(|v| [v[0], v[1]]));
+        put_vpstate(
+            params,
+            entry,
+            (0..6).map(|slot| {
+                let v = gp100_vpstate_slot(clocks, index, slot);
+                [v[0], v[1]]
+            }),
+        );
     }
     status::OK
 }
