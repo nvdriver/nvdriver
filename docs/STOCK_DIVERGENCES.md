@@ -6542,11 +6542,14 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Stock:** 580.178.04 `_nv057392rm` (flags `0x48`, 624 bytes) copies `OBJVBIOS+0xfdc..+0x124c` and returns `OK`, or
   `NOT_SUPPORTED` when the GPU has no OBJVBIOS (`GPU+0x20c8` is NULL). The VBIOS constructor `_nv059933rm` fills that
   block while it loads the image: byte 0 is the source it used (3 supplied, 4 cache, 6 ACPI, 7 PROM; 2, 8 and 9 for the
-  registry, legacy `0xc0000` and callback paths), then eight 0x58-byte records, one for each source, whose first byte is
-  0x34 until that source is tried and then 0 or an error code; the record of an image check also lists the images it
-  walked. The last record starts at `+0x1248`, the descriptor-parse diagnostic. On a GPU run by GSP-RM the control is
-  `ROUTE_TO_PHYSICAL`, so GSP-RM answers it from its own OBJVBIOS (580 `gsp_ga10x.bin` task VA `0x1445054`, copy from
-  `+0xf5c`; 620 `0x134ca34`, from `+0xfc4`), or refuses it with `NOT_SUPPORTED`.
+  registry, legacy `0xc0000` and callback paths), then eight 0x58-byte records whose first byte starts at 0x34; the
+  record of an image check also lists the images it walked. In reply offsets they are registry `+0x4`, cache `+0x5c`,
+  one the constructor only initialises `+0xb4`, PROM `+0x10c`, ACPI `+0x164`, legacy `+0x1bc`, callback `+0x214`, and
+  the descriptor-parse diagnostic `+0x26c` (`OBJVBIOS+0x1248`). A supplied image has no record of its own. 0x34 does not
+  prove that a source was not tried: the Linux registry query `_nv049791rm` always returns 0x56 and the constructor
+  then leaves `+0x4` at 0x34, and a callback image that is used leaves `+0x214` at 0x34. On a GPU run by GSP-RM the
+  control is `ROUTE_TO_PHYSICAL`, so GSP-RM answers it from its own OBJVBIOS (580 `gsp_ga10x.bin` task VA
+  `0x1445054`, copy from `+0xf5c`; 620 `0x134ca34`, from `+0xfc4`), or refuses it with `NOT_SUPPORTED`.
 - **nvdriver:** a GPU keeps the block in `GpuFacts::vbios_load_record`, taken from a finished `rom_acquire` run with
   `LoadRecord::capture`, and the control copies it. The activation of a Maxwell, Pascal or Volta GPU does not run
   `rom_acquire`: it reads the VBIOS facts from the PROM, then from ACPI `_ROM`, and keeps no record. The control then
@@ -6554,14 +6557,23 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   the answer (`gsp_not_supported_is_final`).
 - **Why:** nvdriver's own read does not follow stock's source sequence: it has no image cache, does not check the image
   with `_nv059839rm`, and reads single words instead of the whole image. A record built from it would describe checks
-  that were never made.
+  that were never made. `rom_acquire` also accepts GV100 only. For chip HAL indexes 0x18 (GM107) to 0x23 (GV100),
+  `_nv006018rm` gives GV100 its own function for two of the five OBJVBIOS hooks that the constructor calls directly
+  (`+0x118`, `+0x288` and `+0x2b0` are the same on all twelve):
+  - `OBJVBIOS+0x158`, the initial image buffer size: `_nv059974rm` (0x40000) on 0x18 to 0x22, `_nv059975rm` (0x80000)
+    on 0x23. It does not limit the PROM copy (`src/nvidia/src/gpu/rom.rs`).
+  - `OBJVBIOS+0x260`, the last step, called at `0x25e0b8` after the image is in the cache: `_nv059885rm` on 0x18 to
+    0x22 returns 0 and does nothing else. `_nv059886rm` on 0x23 copies the image into a new memory descriptor at
+    `OBJVBIOS+0x1720` (`src/nvidia/src/gpu/rom_fw.rs`). The constructor returns the hook's status. Neither
+    function writes the load record, and the copy is not part of a Maxwell or Pascal load.
 - **Stock's likely reason:** a diagnosis of why a board's VBIOS came from a given source (for example ACPI after a bad
   PROM checksum).
 - **Suspect it when:** a tool on a pre-GSP GPU reads `0x2080880a` and reports source 0 or every source as succeeded.
   Only `libnvidia-api.so.1` of the 580.178.04 userspace has the command number.
 - **Code:** `src/nvidia/src/rmapi/ctrl_ext.rs` (`CMD_BIOS_GET_TABLE_880A`, comment `stock divergence SD-167`),
   `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::vbios_load_record`), `src/nvidia/src/gpu/rom_acquire.rs` (`LoadRecord`).
-- **Status:** open, until the pre-GSP activation loads the VBIOS through `rom_acquire` and keeps its `LoadRecord`.
+- **Status:** open, until the pre-GSP activation loads the VBIOS through `rom_acquire` and keeps its `LoadRecord`. On
+  Maxwell and Pascal `rom_acquire` and its tail first need their own HAL selection, including the two hooks above.
 
 ### SD-124: a kernel caller cannot send an engine or class list above 1 MiB
 - **Stock:** `embeddedParamCopyIn` (580.178.04, `embedded_param_copy.c`) returns first for a kernel caller, so the
