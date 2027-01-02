@@ -77,6 +77,7 @@ fn vpstate_refuses_a_present_entry_after_a_gap() {
         &[(0x38, 0x400)],
         &[
             (0x400, &[0x20, 12, 2, 3, 4, 2][..]),
+            (0x408, &[2][..]),
             (0x40c, &[0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]),
             (0x416, &[0, 0, 0x00, 0x01, 0, 0, 0, 0, 0, 0][..]),
             (0x420, &[0, 0, 0x00, 0x02, 0, 0, 0, 0, 0, 0][..]),
@@ -104,7 +105,10 @@ fn vpstate_numbers_present_entries_by_their_vbios_position() {
     assert_eq!(u32_at(&buf, 4), 2);
     assert_eq!(buf[8], 0b11);
     assert_eq!(buf[0x28], 1);
-    assert_eq!(u32_at(&buf, 0x40 + usize::from(buf[0x28]) * 0x110 + 0x0c), 512);
+    assert_eq!(
+        u32_at(&buf, 0x40 + usize::from(buf[0x28]) * 0x110 + 0x0c),
+        512
+    );
     assert_eq!(u32_at(&buf, 0x40), 3);
     assert_eq!(u32_at(&buf, 0x48), 1);
     assert_eq!(u32_at(&buf, 0x150), 3);
@@ -121,8 +125,8 @@ fn pwr_sensors_name_their_i2c_device_by_vbios_index() {
         &[(0x28, 0x400)],
         &[
             (0x400, &[0x20, 4, 13, 2][..]),
-            (0x404, &[1, 1][..]),
-            (0x411, &[1, 2][..]),
+            (0x404, &[1, 1, 1][..]),
+            (0x411, &[1, 2, 1][..]),
         ],
     );
     rom[0x302] = 3;
@@ -194,11 +198,58 @@ fn pwr_sensor_refuses_a_type_it_has_no_layout_for() {
         image(
             1,
             &[(0x28, 0x400)],
-            &[(0x400, &[0x20, 4, 13, 1][..]), (0x404, &[ty][..])],
+            &[(0x400, &[0x20, 4, 13, 1][..]), (0x404, &[ty, 9][..])],
         )
     };
-    assert!(run(&with(0x02), 0x27).is_some());
+    let mut rom = with(0x02);
+    assert_eq!(u32_at(&run(&rom, 0x27).unwrap(), 0x20), 9);
+    rom[0x405] = 0xa9;
+    assert_eq!(u32_at(&run(&rom, 0x27).unwrap(), 0x20), 9);
+    rom[0x405] = 0;
+    assert!(run(&rom, 0x27).is_none());
     assert!(run(&with(0x09), 0x27).is_none());
+}
+
+#[test]
+fn ina3221_requires_fixed_point_shunts_and_preserves_scale() {
+    let mut rom = image(
+        2,
+        &[(0x28, 0x400)],
+        &[(0x400, &[0x20, 4, 21, 1][..]), (0x404, &[1, 0, 2][..])],
+    );
+    assert!(run(&rom, 0x27).is_none());
+    rom[0x406] = 3;
+    for (size, scale, expected) in [
+        (21, 0, 0x1000),
+        (21, 0x2000, 0x2000),
+        (13, 0x2000, 0x1000),
+    ] {
+        rom[0x402] = size;
+        rom[0x415..0x417].copy_from_slice(&u16::to_le_bytes(scale));
+        let buf = run(&rom, 0x27).unwrap();
+        assert_eq!(u32_at(&buf, 0x44), expected);
+        for c in 0..3 {
+            assert_eq!(u32_at(&buf, 0x2e + 4 * c), 1);
+        }
+    }
+}
+
+#[test]
+fn pwr_device_refuses_missing_synthetic_targets() {
+    let mut rom = image(
+        1,
+        &[(0x3c, 0x400)],
+        &[
+            (0x400, &[0x20, 4, 16, 3][..]),
+            (0x404, &[1][..]),
+            (0x424, &[2][..]),
+            (0x432, &[0, 1][..]),
+        ],
+    );
+    assert!(run(&rom, 0x28).is_none());
+    assert!(pwr_device_status_shape(&vbios(&rom)).is_none());
+    rom[0x414] = 1;
+    assert!(run(&rom, 0x28).is_some());
 }
 
 #[test]
@@ -280,6 +331,9 @@ fn vfe_refuses_a_header_without_byte_6_and_a_type_it_has_no_layout_for() {
             &[(0x400, &[0, hdr, 22, 1, 24, 1][..]), (v, &var), (e, &equ)],
         )
     };
+    let short = image(1, &[(0x20, 0x400)], &[(0x400, &[1, 1, 22, 0, 24, 1][..])]);
+    assert!(run(&short, 0x1a).is_none());
+    assert!(run(&vfe_rom(6, 0, 1), 0x1a).is_some());
     // Byte 6 is the group-header field, so a 6-byte header would read variable 0's type there.
     assert!(run(&vfe_rom(6, 0, 0), 0x19).is_none());
     assert!(run(&vfe_rom(7, 0, 0), 0x19).is_some());
@@ -295,7 +349,7 @@ fn pwr_sensor_refuses_a_device_that_emits_no_i2c_object() {
         let mut rom = image(
             2,
             &[(0x28, 0x400)],
-            &[(0x400, &[0x20, 4, 13, 1][..]), (0x404, &[1, 0][..])],
+            &[(0x400, &[0x20, 4, 13, 1][..]), (0x404, &[1, 0, 1][..])],
         );
         rom[0x304] = ty;
         rom

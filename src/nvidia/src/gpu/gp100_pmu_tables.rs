@@ -256,7 +256,7 @@ fn vfe(vb: &Vbios<'_>) -> Option<Vfe> {
         equ_n: usize::from(vb.b(at + 5)?),
         ne: 0,
     };
-    if v.var_sz < 22 || v.equ_sz < 24 || v.var_n > 16 {
+    if v.hdr < 6 || v.var_sz < 22 || v.equ_sz < 24 || v.var_n > 16 {
         return None;
     }
     // [O] stock's count is every non-zero entry, and the serializers index entries
@@ -822,23 +822,26 @@ fn pwr_sensor<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
                     }
                     o.u32(e, u32::from(dev_ty))?;
                     o.u32(e + 4, 0x1000)?;
-                    o.u8(e + 0x0c, dev as u8)?; // the I2C device slot (its VBIOS index)
-                                                // Three INA3221 channel records at +0x0e + 4c: u16 1 ([O] constant),
-                                                // then VBIOS bytes 5+2c / 6+2c; config word (VBIOS 11..12) at +0x1a.
-                                                // The PMU constructor (fw ~0x1165f) reads exactly these u16 offsets.
+                    o.u8(e + 0x0c, dev as u8)?;
+                    // Bit 0 selects FXP8.8 shunts. Only this format is observed on GP100.
+                    let fxp8_8 = u16::from(vb.b(v + 2)? & 1);
+                    if fxp8_8 == 0 {
+                        return None;
+                    }
                     let mut c = 0;
                     while c < 3 {
-                        o.u16(e + 0x0e + 4 * c, 1)?;
+                        o.u16(e + 0x0e + 4 * c, fxp8_8)?;
                         o.copy(e + 0x10 + 4 * c, vb, v + 5 + 2 * c, 2)?;
                         c += 1;
                     }
                     o.copy(e + 0x1a, vb, v + 11, 2)?;
-                    // [O] stock 0x1000 (FXP4.12 1.0); [D] PMU firmware 0x116c8 executes
-                    // `exit` (halts) when this u16 is zero. Source field still unknown.
-                    o.u16(e + 0x24, 0x1000)?;
+                    // [O] unity on P100. As on GV100, default only absent or zero scales.
+                    // [D] PMU firmware 0x116c8 halts on zero.
+                    let scale = if es >= 21 { vb.u16(v + 17)? } else { 0 };
+                    o.u16(e + 0x24, if scale == 0 { 0x1000 } else { scale })?;
                 }
-                0x02 => {
-                    o.u32(e, u32::from(vb.b(v + 1)?))?; // [O] ambiguous
+                0x02 if vb.b(v + 1)? & 0x0f == 9 => {
+                    o.u32(e, 9)?;
                     o.u32(e + 4, 0x1000)?;
                     // [O] AMBIGUOUS on one card: +0x0c = vb[2], +0x0e = vb[12], +0x10 =
                     // vb[10], +0x14 = 0xa00007ef (not in the VBIOS), +0x20 = 0x1000,
@@ -921,7 +924,8 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
             0x02 => {
                 mask |= 1 << i;
                 let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
-                if a >= 32 || b >= 32 || (rel_n > 0 && (a as usize >= rel_n || b as usize >= rel_n)) {
+                if a >= 32 || b >= 32 || (rel_n > 0 && (a as usize >= rel_n || b as usize >= rel_n))
+                {
                     return None;
                 }
             }
@@ -969,6 +973,10 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
             let v = t + hs + i * es;
             if vb.b(v)? == 0x02 {
                 let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
+                // The fallback names channels 1 and 0 and uses dependency mask 3.
+                if a != 0 || b != 1 || mask & 3 != 3 {
+                    return None;
+                }
                 if claimed[a as usize] || claimed[b as usize] {
                     subgroup_safe = false;
                 }
