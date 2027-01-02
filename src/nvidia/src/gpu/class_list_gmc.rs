@@ -60,11 +60,9 @@ impl Eng {
     pub fn class_query_instance(self) -> Option<u32> {
         match self {
             Self::Gr(t) if t != GR0 => Some(t),
-            Self::Ce(t)
-            | Self::Nvdec(t)
-            | Self::Nvenc(t)
-            | Self::Nvjpeg(t)
-            | Self::Ofa(t) => Some(t),
+            Self::Ce(t) | Self::Nvdec(t) | Self::Nvenc(t) | Self::Nvjpeg(t) | Self::Ofa(t) => {
+                Some(t)
+            }
             Self::Sec2 => Some(SEC2),
             Self::Reported(ReportedEngine::Fifo(t) | ReportedEngine::Caps(t)) => Some(t),
             _ => None,
