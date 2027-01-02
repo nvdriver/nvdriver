@@ -1,14 +1,14 @@
-//! GV100 and GP104 clock-gating table loads. The Graphics PreInitLocked body
-//! _nv033667rm calls _nv033505rm, which writes two families of per-engine
+//! GV100, GP104 and GP102 clock-gating table loads. The Graphics PreInitLocked
+//! body _nv033667rm calls _nv033505rm, which writes two families of per-engine
 //! register tables kept in the original object's data:
 //!
 //! - (register, value) pairs found through GPU+740 (GV100 `_nv030423rm`, GP104
-//!   `_nv030421rm`), written by `_nv030976rm` and zeroed by `_nv030310rm`,
-//!   governed by feature 7;
+//!   and GP102 `_nv030421rm`), written by `_nv030976rm` and zeroed by
+//!   `_nv030310rm`, governed by feature 7;
 //! - (register, first, second) triples found through GPU+748 (GV100
-//!   `_nv030728rm`, GP104 `_nv030726rm`), written by the function at GPU+5c8
-//!   (`_nv030977rm`), governed by feature 0x13. Their registers are the dwords
-//!   after those of the first family.
+//!   `_nv030728rm`, GP104 and GP102 `_nv030726rm`), written by the function at
+//!   GPU+5c8 (`_nv030977rm`), governed by feature 0x13. Their registers are the
+//!   dwords after those of the first family.
 //!
 //! The binary carries no names. The first family is called BLCG and the second
 //! SLCG here after the usual names of such register pairs; that naming is an
@@ -16,9 +16,12 @@
 //!
 //! Also implemented: the Graphics functions at +d10 (`_nv033245rm`), +1478
 //! (`_nv033738rm`) and +1480 (`_nv033764rm`), and the GPU-object functions at
-//! +750 (GV100 `_nv030519rm`, GP104 `_nv030518rm`), +758 (GV100 `_nv030891rm`,
-//! GP104 `_nv030890rm`), +760 (GV100 `_nv030902rm`, GP104 `_nv030901rm`) and
-//! +768 (`_nv030894rm`).
+//! +750 (GV100 `_nv030519rm`, GP104 and GP102 `_nv030518rm`), +758 (GV100
+//! `_nv030891rm`, GP104 and GP102 `_nv030890rm`), +760 (GV100 `_nv030902rm`,
+//! GP104 and GP102 `_nv030901rm`) and +768 (`_nv030894rm`).
+//!
+//! GP102 (`chip HAL 0x1e`) binds the same table descriptors and GPU-object
+//! functions as GP104, so both chips share `clock_gating_gp104_tables`.
 //!
 //! GM200's HAL 0x1a table data is retained only in the `#[cfg(test)]`
 //! `clock_gating_gm200_tables` module and checked against the stock-loader
@@ -117,43 +120,45 @@ pub enum ChipTable {
     Gv100,
     /// GP104 (`chip HAL 0x1f`): `_nv030421rm`/`_nv030726rm`/`_nv030518rm`/`_nv030890rm`/`_nv030901rm`.
     Gp104,
+    /// GP102 (`chip HAL 0x1e`): same tables and GPU-object functions as GP104.
+    Gp102,
 }
 
 impl ChipTable {
     const fn blcg_tables(self) -> &'static [Table<(u32, u32)>] {
         match self {
             Self::Gv100 => BLCG,
-            Self::Gp104 => clock_gating_gp104_tables::BLCG,
+            Self::Gp104 | Self::Gp102 => clock_gating_gp104_tables::BLCG,
         }
     }
 
     const fn slcg_tables(self) -> &'static [Table<(u32, u32, u32)>] {
         match self {
             Self::Gv100 => SLCG,
-            Self::Gp104 => clock_gating_gp104_tables::SLCG,
+            Self::Gp104 | Self::Gp102 => clock_gating_gp104_tables::SLCG,
         }
     }
 
     const fn engine_descriptors(self) -> &'static [(u32, u32)] {
         match self {
             Self::Gv100 => ENGINE_DESCRIPTORS,
-            Self::Gp104 => clock_gating_gp104_tables::ENGINE_DESCRIPTORS,
+            Self::Gp104 | Self::Gp102 => clock_gating_gp104_tables::ENGINE_DESCRIPTORS,
         }
     }
 
-    /// `GPU+0x758`: `_nv030891rm` (`table == 0x9a0000`) on GV100, `_nv030890rm` (`false`) on GP104.
+    /// `GPU+0x758`: `_nv030891rm` (`table == 0x9a0000`) on GV100, `_nv030890rm` (`false`) on GP104 and GP102.
     const fn matches_slot_758(self, table: u32) -> bool {
         match self {
             Self::Gv100 => table == TABLE_9A0000,
-            Self::Gp104 => false,
+            Self::Gp104 | Self::Gp102 => false,
         }
     }
 
-    /// `GPU+0x760`: `_nv030902rm` (`table == 0x240000`) on GV100, `_nv030901rm` (`false`) on GP104.
+    /// `GPU+0x760`: `_nv030902rm` (`table == 0x240000`) on GV100, `_nv030901rm` (`false`) on GP104 and GP102.
     const fn matches_slot_760(self, table: u32) -> bool {
         match self {
             Self::Gv100 => table == TABLE_240000,
-            Self::Gp104 => false,
+            Self::Gp104 | Self::Gp102 => false,
         }
     }
 }
@@ -446,6 +451,42 @@ pub fn graphics_clock_gating<S: Services>(
     graphics: GraphicsInputs,
 ) -> Result<NvStatus, NvStatus> {
     graphics_clock_gating_for(services, ChipTable::Gv100, inputs, graphics)
+}
+
+/// Tables the GP102 Falcon start paths have already programmed by the time the
+/// signed runtime resets GR: PMU (0x10a000) and SEC2 (0x87000). Stock loads
+/// their tables before those Falcons start; rewriting them while the Falcon
+/// runs is not part of Graphics PreInitLocked.
+const GP102_RUNNING_FALCON_TABLES: [u32; 2] = [0x10a000, 0x87000];
+
+/// GP102 counterpart of `graphics_clock_gating`: the four Graphics tables and
+/// 0x13b000 exactly as _nv033505rm loads them, then the remaining GP102 BLCG
+/// and SLCG tables whose engines the signed runtime brings up without the
+/// stock per-engine PreInitLocked/load routines. Returns the executed status,
+/// which is always success; a provider failure is the outer error.
+pub fn gp102_clock_gating<S: Services>(
+    services: &mut S,
+    inputs: Inputs,
+    graphics: GraphicsInputs,
+) -> Result<NvStatus, NvStatus> {
+    // stock divergence SD-4796: stock writes each engine's BLCG/SLCG table from
+    // its own PreInitLocked; the signed runtime replaces those routines and
+    // applies the GP102 tables in this bulk pass (except running Falcon tables).
+    graphics_clock_gating_for(services, ChipTable::Gp102, inputs, graphics)?;
+    for &(table, _) in ChipTable::Gp102.blcg_tables() {
+        if !is_graphics_table(table)
+            && table != TABLE_13B000
+            && !GP102_RUNNING_FALCON_TABLES.contains(&table)
+        {
+            load_blcg_for(services, ChipTable::Gp102, inputs, table)?;
+        }
+    }
+    for &(table, _) in ChipTable::Gp102.slcg_tables() {
+        if !is_graphics_table(table) && !GP102_RUNNING_FALCON_TABLES.contains(&table) {
+            load_slcg_for(services, ChipTable::Gp102, inputs, table)?;
+        }
+    }
+    Ok(NvStatus::OK)
 }
 
 #[cfg(test)]
@@ -1099,6 +1140,83 @@ mod tests {
         let cleared: Vec<&String> = clear.trace.iter().filter(|e| has_prefix(e, b'g')).collect();
         assert_eq!(cleared.len(), 53);
         assert!(cleared.iter().all(|e| e.ends_with(":0")));
+    }
+
+    #[test]
+    fn gp102_loader_uses_shared_gp104_tables_and_skips_running_falcons() {
+        // GP102 HAL 0x1e carries the same tables as GP104 HAL 0x1f.
+        assert_eq!(ChipTable::Gp102.blcg_tables().len(), 0x12);
+        assert_eq!(ChipTable::Gp102.slcg_tables().len(), 0x15);
+        assert_eq!(ChipTable::Gp102.engine_descriptors().len(), 0x12);
+        assert_eq!(
+            ChipTable::Gp102.blcg_tables().as_ptr(),
+            ChipTable::Gp104.blcg_tables().as_ptr()
+        );
+        assert_eq!(
+            ChipTable::Gp102.slcg_tables().as_ptr(),
+            ChipTable::Gp104.slcg_tables().as_ptr()
+        );
+        assert_eq!(
+            ChipTable::Gp102.engine_descriptors().as_ptr(),
+            ChipTable::Gp104.engine_descriptors().as_ptr()
+        );
+        assert_eq!(
+            engine_descriptor_for(ChipTable::Gp102, 0x400000),
+            GRAPHICS_DESCRIPTOR
+        );
+        assert_eq!(
+            engine_descriptor_for(ChipTable::Gp102, 0x1b0000),
+            0xed0b6500
+        );
+        assert_eq!(
+            engine_descriptor_for(ChipTable::Gp102, 0x240000),
+            UNLISTED_DESCRIPTOR
+        );
+        assert_eq!(
+            blcg_table_for(ChipTable::Gp102, 0x100000),
+            [
+                (0x100d10, 0xc242),
+                (0x100d30, 0xc242),
+                (0x100d3c, 0x242),
+                (0x100d48, 0xc242),
+                (0x100c98, 0x4242),
+            ]
+        );
+        assert!(!ChipTable::Gp102.matches_slot_758(TABLE_9A0000));
+        assert!(!ChipTable::Gp102.matches_slot_760(TABLE_240000));
+        let mut model = Model {
+            reads: [0x1fec_dff1].into(),
+            c78: 6,
+            ..Model::default()
+        };
+        assert_eq!(
+            gp102_clock_gating(&mut model, PRESENT, BOTH),
+            Ok(NvStatus::OK)
+        );
+        let wrote = |target: &str| model.trace.iter().any(|entry| entry == target);
+        // GP102's Graphics tables, including the 0x419fd0 rows GV100 does not carry.
+        assert!(wrote("g:4041f0:c646"));
+        assert!(wrote("g:419a40:c242"));
+        assert!(wrote("g:419fd0:c044"));
+        assert!(!wrote("g:419c80:4048"));
+        // Non-Graphics blocks the signed runtime leaves unconfigured.
+        assert!(wrote("w:100d10:c242"));
+        assert!(wrote("w:1c8f20:c042"));
+        assert!(wrote("w:1b8018:1ff"));
+        // 0x13b000 is loaded once, through _nv033505rm.
+        assert_eq!(
+            model
+                .trace
+                .iter()
+                .filter(|entry| *entry == "w:13c820:1004a")
+                .count(),
+            1
+        );
+        // PMU (0x10a000) and SEC2 (0x87000) are running at this point.
+        assert!(!model
+            .trace
+            .iter()
+            .any(|entry| { entry.starts_with("w:10a") || entry.starts_with("w:87") }));
     }
 
     #[test]

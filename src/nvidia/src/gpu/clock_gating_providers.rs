@@ -586,7 +586,7 @@ pub struct PreInitState {
 }
 
 /// The `clock_gating` services of Graphics instance 0 without MIG. The
-/// functions no GV100 or GP104 first-open input reaches are unavailable.
+/// functions no GV100, GP104 or GP102 first-open input reaches are unavailable.
 struct Loader<'a, S> {
     services: &'a mut S,
     chip: ChipTable,
@@ -629,7 +629,7 @@ impl<S: PreInitServices> clock_gating::Services for Loader<'_, S> {
     fn graphics_select(&mut self) -> Result<(), NvStatus> {
         let mig = match self.chip {
             ChipTable::Gv100 => GV100_MIG,
-            ChipTable::Gp104 => GP104_MIG,
+            ChipTable::Gp104 | ChipTable::Gp102 => GP104_MIG,
         };
         let inputs = LookupInputs {
             gpu_1fb8: true,
@@ -677,7 +677,8 @@ impl<S: PreInitServices> clock_gating::Services for Loader<'_, S> {
 /// The Graphics PreInitLocked body `_nv033667rm(gpu, graphics)` for Graphics
 /// instance 0 of a GPU on which `mig_in_use` is false (`GV100_MIG`/`GP104_MIG`),
 /// with the `GPU+1fb8` object present, selecting the chip's clock-gating tables
-/// (`ChipTable::Gv100` or `ChipTable::Gp104`). Returns the executed original status.
+/// (`ChipTable::Gv100`, `ChipTable::Gp104` or `ChipTable::Gp102`). Returns the
+/// executed original status.
 ///
 /// On a path where the original would call through a missing object the
 /// outer error is returned instead.
@@ -762,7 +763,8 @@ pub const GV100_OBJECT_22C8: Object22c8 = Object22c8 {
 /// `+183/+184` zero and stores `+189 = 0`, `+18b = 0`.
 pub const GP104_OBJECT_22C8: Object22c8 = GV100_OBJECT_22C8;
 
-/// Shared first-open `PreInitState` builder for GV100 and GP104 (`chip HAL 0x1f`).
+/// Shared first-open `PreInitState` builder for GV100, GP104 (`chip HAL 0x1f`)
+/// and GP102 (`chip HAL 0x1e`, which shares GP104's values).
 pub fn first_open_for(
     chip: ChipTable,
     registry: RegistryOverrides,
@@ -774,7 +776,7 @@ pub fn first_open_for(
 ) -> PreInitState {
     let (object_22c8, registers) = match chip {
         ChipTable::Gv100 => (GV100_OBJECT_22C8, GV100_GRAPHICS_REGISTERS),
-        ChipTable::Gp104 => (GP104_OBJECT_22C8, GP104_GRAPHICS_REGISTERS),
+        ChipTable::Gp104 | ChipTable::Gp102 => (GP104_OBJECT_22C8, GP104_GRAPHICS_REGISTERS),
     };
     PreInitState {
         words: registry.words,

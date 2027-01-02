@@ -41,8 +41,11 @@ pub struct ChipGr {
     pub gpc_nr: u32,
     /// Maximum TPCs per GPC (`func->tpc_nr`; stride of the `0x4041c4` mask).
     pub tpc_nr: u32,
-    /// Maximum PPCs per GPC (`func->ppc_nr`).
+    /// Maximum PPCs per GPC (`func->ppc_nr`), the layout stride.
     pub ppc_nr: usize,
+    /// PPCs per GPC that the attribute-buffer allocation counts. Equal to `ppc_nr` except on
+    /// GP106, which allocates two PPCs per GPC with a three-PPC layout stride.
+    pub alloc_ppc_nr: u32,
     /// Alpha circular-buffer entry count (`grctx->alpha_nr`).
     pub alpha: u32,
     /// Maximum alpha circular-buffer entry count (`grctx->alpha_nr_max`).
@@ -55,34 +58,46 @@ pub struct ChipGr {
     pub token_limit: u32,
     /// Whether the chip requires the `r408840` post-`r419a3c` context hook (`GP102`).
     pub r408840: bool,
+    /// KernelGraphics+1a8: `GP102` and `GP104` add 0x10000 to the attribute CB.
+    pub kgr_1a8: bool,
 }
 
 pub const GP107_GR: ChipGr = ChipGr {
     gpc_nr: 2,
     tpc_nr: 3,
     ppc_nr: 1,
+    alloc_ppc_nr: 1,
     alpha: 0x800,
     alpha_max: 0xc00,
     beta: 0x540,
     gfxp: 0xe94,
     token_limit: 0x300,
     r408840: false,
+    kgr_1a8: false,
 };
 
 pub const GP104_GR: ChipGr = ChipGr {
     gpc_nr: 6,
     tpc_nr: 5,
     ppc_nr: 3,
+    alloc_ppc_nr: 3,
     alpha: 0x800,
     alpha_max: 0xc00,
     beta: 0x320,
     gfxp: 0xba8,
     token_limit: 0x900,
     r408840: false,
+    kgr_1a8: true,
 };
 
 pub const GP102_GR: ChipGr = ChipGr {
     r408840: true,
+    ..GP104_GR
+};
+
+pub const GP106_GR: ChipGr = ChipGr {
+    alloc_ppc_nr: 2,
+    kgr_1a8: false,
     ..GP104_GR
 };
 
@@ -91,7 +106,8 @@ pub const GP102_GR: ChipGr = ChipGr {
 pub const fn chip_gr(chip: ChipId) -> Option<ChipGr> {
     match chip {
         ChipId::Gp102 => Some(GP102_GR),
-        ChipId::Gp104 | ChipId::Gp106 => Some(GP104_GR),
+        ChipId::Gp104 => Some(GP104_GR),
+        ChipId::Gp106 => Some(GP106_GR),
         ChipId::Gp107 => Some(GP107_GR),
         _ => None,
     }
@@ -101,6 +117,27 @@ pub const BUNDLE_BYTES: u32 = 0x3000;
 pub const PAGEPOOL_BYTES: u32 = 0x20000;
 pub const PAGE_BYTES: usize = 0x1000;
 pub const LEAF_BYTES: usize = 0x200000;
+
+impl ChipGr {
+    /// Attribute CB bytes for a topology of `gpcs` GPCs, `tpcs` TPCs and `ppc_tpc_max` TPCs per
+    /// PPC, using this chip's alpha, gfxp and allocation PPC counts and its `kgr_1a8` adjustment.
+    pub const fn attribute_bytes(self, gpcs: u32, tpcs: u32, ppc_tpc_max: u32) -> Option<u32> {
+        let Some(bytes) = attribute_bytes(
+            self.alpha_max,
+            self.gfxp,
+            gpcs,
+            self.alloc_ppc_nr,
+            tpcs,
+            ppc_tpc_max,
+        ) else {
+            return None;
+        };
+        if !self.kgr_1a8 {
+            return Some(bytes);
+        }
+        bytes.checked_add(0x10000)
+    }
+}
 
 /// Computes the 128-byte-aligned GR attribute buffer size in bytes for the supplied topology,
 /// returning `None` on arithmetic overflow.
@@ -215,6 +252,10 @@ mod tests {
                 );
                 assert_eq!(chip_gr(chip).unwrap().gfxp, gr.gfxp);
                 assert_eq!(chip_gr(chip).unwrap().r408840, chip == ChipId::Gp102);
+                assert_eq!(
+                    chip_gr(chip).unwrap().kgr_1a8,
+                    matches!(chip, ChipId::Gp102 | ChipId::Gp104)
+                );
             }
             let (gpcs, tpcs, ppcs, beta, gfxp, tokens) = if chip == ChipId::Gp107 {
                 (2, 3, 1, 0x540, 0xe94, 0x300)
@@ -242,11 +283,14 @@ mod tests {
             attribute_bytes(gp102.alpha_max, gp102.gfxp, 6, gp102.ppc_nr as u32, 28, 2),
             Some(0x5e7400)
         );
+        // The chip method adds the KernelGraphics+1a8 0x10000 that GP102 carries.
+        assert_eq!(gp102.attribute_bytes(6, 28, 2), Some(0x5f7400));
+        // GP106 allocates two PPCs per GPC (3 x 2 and 2 x 3 would hide this in the old test).
         let gp106 = chip_gr(ChipId::Gp106).unwrap();
+        assert_eq!(gp106.alloc_ppc_nr, 2);
+        assert_eq!(gp106.attribute_bytes(2, 10, 3), Some(0x207c00));
         assert_eq!(
-            attribute_bytes(gp106.alpha_max, gp106.gfxp, 2, gp106.ppc_nr as u32, 10, 2).unwrap()
-                + BUNDLE_BYTES
-                + PAGEPOOL_BYTES,
+            gp106.attribute_bytes(2, 10, 3).unwrap() + BUNDLE_BYTES + PAGEPOOL_BYTES,
             0x22ac00
         );
     }
@@ -289,6 +333,23 @@ mod tests {
         assert_eq!(instance_bytes(0x2000, 0x1fbf_f000), Some(7 * PAGE_BYTES));
         // Crossing a 512 MiB PDE0 boundary requires an extra PDE0 page: 8 pages.
         assert_eq!(instance_bytes(0x2000, 0x1fff_f000), Some(8 * PAGE_BYTES));
+    }
+
+    #[test]
+    fn instance_bytes_counts_level2_and_level1_directory_pages() {
+        // An 8 KiB mapping straddling 256 GiB spans two 2 MiB leaves, two 512 MiB
+        // directories, and two 256 GiB level-2 directories.
+        assert_eq!(instance_bytes(0x2000, 0x3fff_fff000), Some(9 * PAGE_BYTES));
+        // The same mapping ending exactly at 256 GiB stays below the boundary.
+        assert_eq!(instance_bytes(0x2000, 0x3fff_ffe000), Some(6 * PAGE_BYTES));
+        // Straddling 128 TiB adds a level-1 directory page on top of the lower levels.
+        assert_eq!(
+            instance_bytes(0x2000, 0x7fff_ffff_f000),
+            Some(10 * PAGE_BYTES)
+        );
+        // Zero-length mappings at either boundary do not underflow.
+        assert_eq!(instance_bytes(0, 0x3fff_fff000), Some(5 * PAGE_BYTES));
+        assert_eq!(instance_bytes(0, 0x7fff_ffff_f000), Some(5 * PAGE_BYTES));
     }
 
     #[test]

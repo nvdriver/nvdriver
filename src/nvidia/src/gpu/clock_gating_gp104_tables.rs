@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
-//! Stock 580.178.04 GP104 (`chip HAL 0x1f`) clock-gating tables extracted from
-//! `nv-kernel.o_binary` (`_nv005982rm` -> `_nv030421rm` BLCG at `.data+0x45400`,
-//! `_nv030726rm` SLCG at `.data+0x46000`, `_nv030518rm` descriptors at `.rodata+0x4ce0e60`).
+//! Stock 580.178.04 GP104 (`chip HAL 0x1f`) and GP102 (`chip HAL 0x1e`) clock-gating
+//! tables extracted from `nv-kernel.o_binary` (`_nv005982rm` -> `_nv030421rm` BLCG at
+//! `.data+0x45400`, `_nv030726rm` SLCG at `.data+0x46000`, `_nv030518rm` descriptors at
+//! `.rodata+0x4ce0e60`). GP102 binds the same tables and functions; the GP102 object's
+//! copies are checked by `tools/check_gpu_clock_gating_gp102_tables.py`.
 
 use super::clock_gating_tables::Table;
 
-/// The 18 BLCG tables `_nv030421rm` (`GPU+0x740`, HAL `0x1f`) searches: `(register, value)`.
+/// The 18 BLCG tables `_nv030421rm` (`GPU+0x740`, HAL `0x1f`/`0x1e`) searches: `(register, value)`.
 #[rustfmt::skip]
 pub const BLCG: &[Table<(u32, u32)>] = &[
     (0x1000, &[(0x1c00, 0x42)]),
@@ -54,7 +56,7 @@ pub const BLCG: &[Table<(u32, u32)>] = &[
     ]),
 ];
 
-/// The 21 SLCG tables `_nv030726rm` (`GPU+0x748`, HAL `0x1f`) searches: `(register, prod, disable)`.
+/// The 21 SLCG tables `_nv030726rm` (`GPU+0x748`, HAL `0x1f`/`0x1e`) searches: `(register, prod, disable)`.
 #[rustfmt::skip]
 pub const SLCG: &[Table<(u32, u32, u32)>] = &[
     (0x1000, &[(0x1c04, 0x0, 0x3fe)]),
@@ -130,7 +132,7 @@ pub const SLCG: &[Table<(u32, u32, u32)>] = &[
     ]),
 ];
 
-/// The 18 `(table, engine_descriptor)` pairs `_nv030518rm` (`GPU+0x750`, HAL `0x1f`) searches.
+/// The 18 `(table, engine_descriptor)` pairs `_nv030518rm` (`GPU+0x750`, HAL `0x1f`/`0x1e`) searches.
 #[rustfmt::skip]
 pub const ENGINE_DESCRIPTORS: &[(u32, u32)] = &[
     (0x400000, 0xd334df00), (0x104000, 0x793ceb00), (0x10a000, 0xf3d72200),
