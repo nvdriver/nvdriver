@@ -178,7 +178,10 @@ esac
 # Keep all harness messages in steps.log so running on tty1 cannot scroll the ruler.
 show_ruler() {
     [ -n "${RULER:-}" ] || return 0
-    step "$1" 30 sudo -n python3 "$ROOT/tools/kepler_text_ruler.py" /dev/tty1 >/dev/null
+    step "$1" 30 sudo -n python3 "$ROOT/tools/kepler_text_ruler.py" /dev/tty1 >"$LOG/$1.step.log" 2>&1 || {
+        cat "$LOG/$1.step.log"
+        exit 1
+    }
     cat "$LOG/$1.log" >>"$LOG/steps.log"
     echo "holding the ruler for ${RULER_HOLD:-45} s" >>"$LOG/steps.log"
     sleep "${RULER_HOLD:-45}"
