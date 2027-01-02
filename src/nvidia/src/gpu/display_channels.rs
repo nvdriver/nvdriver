@@ -3948,6 +3948,24 @@ mod tests {
     }
 
     #[test]
+    fn kepler_gk104_evo_channels_use_v0201_numbering_and_evo_user_area() {
+        let mut disp = DisplayEngineState::new_headless();
+        disp.configure_display(ArchFamily::Kepler, 4, 0xff, 0x01, &[]);
+
+        // Core sits at the EVO user area (0x640000), not NvDisplay (0x680000).
+        let core = disp.alloc_object(0x2001, 0x917d, 0, 0).unwrap();
+        assert_eq!(core.channel_num, 0);
+        assert_eq!(core.user_area_offset, 0x64_0000);
+        let base = disp.alloc_object(0x2002, 0x917c, 3, 0).unwrap();
+        assert_eq!(base.channel_num, 4);
+        // v02_01 numbering: OverlayImm instance 1 is 10 (v02_05 would give 14).
+        let ovl_imm = disp.alloc_object(0x2003, 0x917b, 1, 0).unwrap();
+        assert_eq!(ovl_imm.channel_num, 10);
+        let cur_imm = disp.alloc_object(0x2004, 0x917a, 3, 0).unwrap();
+        assert_eq!(cur_imm.channel_num, 16);
+    }
+
+    #[test]
     fn evo_and_nvdisp_channel_numbers_and_user_areas() {
         assert_eq!(evo_v0201_channel_num(DispChannelClass::Core, 0), Ok(0));
         assert_eq!(evo_v0201_channel_num(DispChannelClass::Base, 3), Ok(4));
