@@ -4479,6 +4479,10 @@ impl LiveEngine {
         }
     }
 
+    pub(crate) fn pci_ptr(&self) -> *mut c_void {
+        self.pci
+    }
+
     fn pci_read32_checked(&self, offset: u64) -> Result<u32, NvStatus> {
         pci_read32_checked(self.pci, offset)
     }

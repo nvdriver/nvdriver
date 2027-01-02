@@ -7898,6 +7898,8 @@ struct nv_rs_dma_check_ctx {
  * On Linux 5.15, `dma_need_sync()` returns true for coherent, trusted IOMMU devices simply
  * because `iommu_dma_ops` installs sync callbacks, even though those callbacks are no-ops
  * when `dev_is_dma_coherent(dev)` and the IOVA resolves directly to `page_to_phys(page)`. */
+static bool nv_rs_dev_dma_skip_sync_safe(struct device *dev);
+
 static bool nv_rs_dma_addr_needs_sync(struct device *dev, dma_addr_t dma_addr,
                                       struct page *page, u64 in_page_off)
 {
@@ -7925,6 +7927,17 @@ static bool nv_rs_dma_addr_needs_sync(struct device *dev, dma_addr_t dma_addr,
             }
         }
     }
+#endif
+#if defined(__KERNEL__) && !defined(NV_RS_GPL_IOMMU) && defined(NV_RS_HAVE_DMA_DEV_NEED_SYNC)
+    /* Without NV_RS_GPL_IOMMU we cannot inspect translating IOMMU domains via
+     * iommu_iova_to_phys(), and IOVAs never equal page_to_phys(page). Treating
+     * every IOVA as needing sync marks shared mappings needs_sync=true, which
+     * breaks cross-process CUDA IPC event shm mapping and PRIME dmabuf export
+     * (nv_rs_rmapi_sgt_needs_sync). On Linux 6.10+, nv_rs_dev_dma_skip_sync_safe()
+     * checks coherence, !swiotlb_force_bounce, !untrusted, and !dma_dev_need_sync()
+     * without GPL-only symbols. */
+    if (nv_rs_dev_dma_skip_sync_safe(dev))
+        return false;
 #endif
     return (dma_addr & PAGE_MASK) != (dma_addr_t)expected_page_phys;
 }
@@ -8047,6 +8060,18 @@ static bool nv_rs_dev_dma_skip_sync_safe(struct device *dev)
 #endif
 }
 
+static bool nv_rs_dma_mapped_addr_needs_sync(const struct nv_rs_rmapi_dma_map *dm,
+                                             const struct nv_rs_rmapi_alloc *alloc,
+                                             u64 pg, dma_addr_t addr, u64 in_page_off)
+{
+#if defined(__KERNEL__) && !defined(NV_RS_GPL_IOMMU)
+    if (dm->needs_sync)
+        return true;
+#endif
+    return pg >= alloc->count ||
+           nv_rs_dma_addr_needs_sync(dm->dev, addr, alloc->pages[pg], in_page_off);
+}
+
 /* Checks whether any active non-coherent / bounced (SWIOTLB) streaming DMA mapping
  * of `dm` covering `[ctx->offset, ctx->offset + ctx->length)` requires explicit sync. */
 static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
@@ -8104,8 +8129,8 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
         while (nv_rs_dma_sg_walk_next(&walk)) {
             u64 pg = walk.offset >> PAGE_SHIFT;
 
-            if (pg >= alloc->count ||
-                nv_rs_dma_addr_needs_sync(dm->dev, walk.addr, alloc->pages[pg], walk.offset & ~PAGE_MASK)) {
+            if (nv_rs_dma_mapped_addr_needs_sync(dm, alloc, pg, walk.addr,
+                                                 walk.offset & ~PAGE_MASK)) {
                 ctx->needs_sync = true;
                 return;
             }
@@ -8128,8 +8153,7 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
                 u64 in_page_off = ov_start - page_base;
                 dma_addr_t addr = base + (dma_addr_t)ov_start;
 
-                if (p >= alloc->count ||
-                    nv_rs_dma_addr_needs_sync(dm->dev, addr, alloc->pages[p], in_page_off)) {
+                if (nv_rs_dma_mapped_addr_needs_sync(dm, alloc, p, addr, in_page_off)) {
                     ctx->needs_sync = true;
                     return;
                 }
@@ -8155,8 +8179,7 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
                 u64 in_page_off = ov_start - page_base;
                 dma_addr_t addr = (dma_addr_t)(dm->encoded[p] - 1) + (dma_addr_t)in_page_off;
 
-                if (p >= alloc->count ||
-                    nv_rs_dma_addr_needs_sync(dm->dev, addr, alloc->pages[p], in_page_off)) {
+                if (nv_rs_dma_mapped_addr_needs_sync(dm, alloc, p, addr, in_page_off)) {
                     ctx->needs_sync = true;
                     return;
                 }
@@ -14186,7 +14209,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                      id != 0x2080a637 && id != 0x20808165 &&
                      !(id == 0x00000215u && st == 0x1fu && *(u32 *)(top + 24) == 128u) &&
                      !(id == 0x20809037u && st == 0x1fu && *(u32 *)(top + 24) == 1u) &&
-                     !((id == 0x2080012fu || id == 0x20808546u) && st == 0x56u) &&
+                     !((id == 0x00003d0eu || id == 0x2080012fu || id == 0x20808546u) && st == 0x56u) &&
                      !((id == 0x90960101u || id == 0x90960102u ||
                         id == 0x90960104u || id == 0x90960105u) && st == 0x80u))
                 pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_CONTROL cmd=0x%x status=0x%x size=%u\n", current->comm, current->pid,
