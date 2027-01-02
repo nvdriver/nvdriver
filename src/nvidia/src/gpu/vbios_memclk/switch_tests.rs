@@ -115,6 +115,7 @@ fn boards() -> Vec<Recorded> {
                     slot_at_load: number(),
                     load_mhz: number(),
                     display: number() != 0,
+                    active_heads: 0,
                     train_config_dll: 0,
                     train_config_data: 0,
                     stop_delay_us: 0,
@@ -129,6 +130,10 @@ fn boards() -> Vec<Recorded> {
                     regs,
                     steps,
                 });
+            }
+            "heads" => {
+                let case = board.cases.last_mut().expect(line);
+                case.state.active_heads = hex(next()) as u8;
             }
             "reg" => {
                 let case = board.cases.last_mut().expect(line);
@@ -342,7 +347,7 @@ fn the_steps_are_those_of_stock() {
             cases += 1;
         }
     }
-    assert_eq!(cases, 2 * 17);
+    assert_eq!(cases, 2 * 19);
 }
 
 /// `run_in` checks that no register is asked twice. A register that the reader does not have, early or late in the
@@ -560,6 +565,29 @@ fn refused_stop_delay() {
     let mut setup = down();
     setup.case.state.stop_delay_us = 1;
     assert_eq!(setup.refusal(), SwitchRefusal::StopDelay);
+}
+
+#[test]
+fn refused_display_heads() {
+    let mut setup = down();
+    setup.case.state.display = true;
+    for (heads, result) in [(0xf, Ok(())), (0x10, Err(SwitchRefusal::DisplayHeads))] {
+        setup.case.state.active_heads = heads;
+        assert_eq!(setup.run().0, result);
+    }
+}
+
+#[test]
+fn refused_picture_wait() {
+    let mut setup = down();
+    setup.target().strap[2] |= 1;
+    setup.case.state.active_heads = 1;
+    // A P40 has no display object, and without an active head stock does not wait.
+    assert_eq!(setup.run().0, Ok(()));
+    setup.case.state.display = true;
+    assert_eq!(setup.refusal(), SwitchRefusal::PictureWait);
+    setup.case.state.active_heads = 0;
+    assert_eq!(setup.run().0, Ok(()));
 }
 
 #[test]
