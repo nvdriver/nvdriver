@@ -1,0 +1,26 @@
+# NVIDIA 580.178.04 maps the PMU program, the super surface and a system memory buffer for the PMU of a GTX 750 Ti
+# (GM107): the writes in a recording. A write that repeats the one before it is left out.
+# d:OFFSET:VALUE is an entry of the page directory, t:OFFSET:VALUE an entry of the page table, r:REGISTER:VALUE a
+# register. The directory is at 0x7fd81000 and the table at 0x7fc48000. Both were filled with zeros before.
+# the program, 0x1d700 bytes
+d:8:7fc4810000000c t:0:7fd201 t:8:7fd211 t:10:7fd221 t:18:7fd231 t:20:7fd241 t:28:7fd251 t:30:7fd261 t:38:7fd271
+t:40:7fd281 t:48:7fd291 t:50:7fd2a1 t:58:7fd2b1 t:60:7fd2c1 t:68:7fd2d1 t:70:7fd2e1 t:78:7fd2f1 t:80:7fd301
+t:88:7fd311 t:90:7fd321 t:98:7fd331 t:a0:7fd341 t:a8:7fd351 t:b0:7fd361 t:b8:7fd371 t:c0:7fd381 t:c8:7fd391
+t:d0:7fd3a1 t:d8:7fd3b1 t:e0:7fd3c1 t:e8:7fd3d1 r:100cb8:7fd810 r:100cbc:80000001
+# the super surface, 0x79500 bytes
+t:f0:7fca61 t:f8:7fca71 t:100:7fca81 t:108:7fca91 t:110:7fcaa1 t:118:7fcab1 t:120:7fcac1 t:128:7fcad1 t:130:7fcae1
+t:138:7fcaf1 t:140:7fcb01 t:148:7fcb11 t:150:7fcb21 t:158:7fcb31 t:160:7fcb41 t:168:7fcb51 t:170:7fcb61 t:178:7fcb71
+t:180:7fcb81 t:188:7fcb91 t:190:7fcba1 t:198:7fcbb1 t:1a0:7fcbc1 t:1a8:7fcbd1 t:1b0:7fcbe1 t:1b8:7fcbf1 t:1c0:7fcc01
+t:1c8:7fcc11 t:1d0:7fcc21 t:1d8:7fcc31 t:1e0:7fcc41 t:1e8:7fcc51 t:1f0:7fcc61 t:1f8:7fcc71 t:200:7fcc81 t:208:7fcc91
+t:210:7fcca1 t:218:7fccb1 t:220:7fccc1 t:228:7fccd1 t:230:7fcce1 t:238:7fccf1 t:240:7fcd01 t:248:7fcd11 t:250:7fcd21
+t:258:7fcd31 t:260:7fcd41 t:268:7fcd51 t:270:7fcd61 t:278:7fcd71 t:280:7fcd81 t:288:7fcd91 t:290:7fcda1 t:298:7fcdb1
+t:2a0:7fcdc1 t:2a8:7fcdd1 t:2b0:7fcde1 t:2b8:7fcdf1 t:2c0:7fce01 t:2c8:7fce11 t:2d0:7fce21 t:2d8:7fce31 t:2e0:7fce41
+t:2e8:7fce51 t:2f0:7fce61 t:2f8:7fce71 t:300:7fce81 t:308:7fce91 t:310:7fcea1 t:318:7fceb1 t:320:7fcec1 t:328:7fced1
+t:330:7fcee1 t:338:7fcef1 t:340:7fcf01 t:348:7fcf11 t:350:7fcf21 t:358:7fcf31 t:360:7fcf41 t:368:7fcf51 t:370:7fcf61
+t:378:7fcf71 t:380:7fcf81 t:388:7fcf91 t:390:7fcfa1 t:398:7fcfb1 t:3a0:7fcfc1 t:3a8:7fcfd1 t:3b0:7fcfe1 t:3b8:7fcff1
+t:3c0:7fd001 t:3c8:7fd011 t:3d0:7fd021 t:3d8:7fd031 t:3e0:7fd041 t:3e8:7fd051 t:3f0:7fd061 t:3f8:7fd071 t:400:7fd081
+t:408:7fd091 t:410:7fd0a1 t:418:7fd0b1 t:420:7fd0c1 t:428:7fd0d1 t:430:7fd0e1 t:438:7fd0f1 t:440:7fd101 t:448:7fd111
+t:450:7fd121 t:458:7fd131 t:460:7fd141 t:468:7fd151 t:470:7fd161 t:478:7fd171 t:480:7fd181 t:488:7fd191 t:490:7fd1a1
+t:498:7fd1b1 t:4a0:7fd1c1 t:4a8:7fd1d1 t:4b0:7fd1e1 t:4b8:7fd1f1 r:100cb8:7fd810 r:100cbc:80000001
+# the buffer in system memory, two pages
+t:4c0:700ff5da1 t:4c8:700ff5db1 r:100cb8:7fd810 r:100cbc:80000001
