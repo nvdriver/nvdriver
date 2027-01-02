@@ -124,6 +124,9 @@ pub struct Gk104IrqServicer {
     /// read + restore succeeds, so a transient failure retries on the next pass even
     /// when `PGRAPH_INTR` is already `0`.
     pub pending_fifo_restore: bool,
+    /// Set when a FECS error record is captured and cleared only after `PGRAPH_INTR` is
+    /// acknowledged, so a retry of the same interrupt re-captures instead of deferring.
+    fecs_record_in_flight: bool,
     /// Acknowledged work retained across an error return so callers can still observe
     /// supervisor stops and FECS error details cleared in hardware before a later failure.
     pending_outcome: Gk104IrqOutcome,
@@ -136,6 +139,7 @@ impl Gk104IrqServicer {
             stuck_mask: 0,
             total_serviced: 0,
             pending_fifo_restore: false,
+            fecs_record_in_flight: false,
             pending_outcome: Gk104IrqOutcome {
                 pfifo_serviced: 0,
                 pgraph_serviced: 0,
@@ -318,12 +322,14 @@ impl Gk104IrqServicer {
             let gr_intr = read_checked(io, PGRAPH_INTR)?;
             if gr_intr != 0 {
                 let is_fecs = (gr_intr & PGRAPH_INTR_FECS_ERROR) != 0;
-                if is_fecs && outcome.fecs_err_info != 0 {
-                    // Defer a second FECS error until the caller consumes the first record
-                    // instead of acknowledging and discarding it.
+                // A record from an already-acknowledged interrupt defers a second FECS error until
+                // the caller consumes it. A record whose interrupt is still unacknowledged is this
+                // interrupt's own retry, so it is captured again rather than deferred.
+                if is_fecs && outcome.fecs_err_info != 0 && !self.fecs_record_in_flight {
                     pgraph_deferred = true;
                 } else {
                     if is_fecs {
+                        self.fecs_record_in_flight = true;
                         // Capture FECS ctxctl error registers BEFORE acknowledging `0x409004`/`0x409c20`
                         // (`nouveau` `v7.0` `gr/gf100.c:1567-1589`, `gf100_gr_ctxctl_isr`).
                         let fecs_intr = read_checked(io, PGRAPH_FECS_INTR)?;
@@ -366,6 +372,7 @@ impl Gk104IrqServicer {
                     // failure reading or writing `PGRAPH_FIFO` retries even when `PGRAPH_INTR == 0`.
                     self.pending_fifo_restore = true;
                     io.write32(PGRAPH_INTR, gr_intr)?;
+                    self.fecs_record_in_flight = false;
                     outcome.pgraph_serviced |= gr_intr;
                     self.pending_outcome.pgraph_serviced |= gr_intr;
                 }
@@ -1000,5 +1007,35 @@ mod tests {
         assert_eq!(out.display_stops, 0x1);
         assert_eq!(svc.pending_outcome().display_stops, 0);
         assert_eq!(svc.total_serviced, 1);
+    }
+
+    #[test]
+    fn retry_after_fecs_irq_stat_fault_acks_and_reports_error_once() {
+        let mut gpu = MockGk104::new();
+        gpu.regs.insert(PMC_INTR_EN_0, 1);
+        gpu.regs.insert(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+        gpu.regs.insert(PGRAPH_FECS_INTR, 1);
+        gpu.regs.insert(PGRAPH_FECS_CTXCTL_CODE, 0x0002);
+        gpu.regs.insert(PGRAPH_FIFO, PGRAPH_FIFO_ENABLE_ALL);
+        gpu.inject_read = Some((PGRAPH_FECS_IRQ_STAT, 0xbadf_130a));
+
+        let mut svc = Gk104IrqServicer::new(PMC_BIT_PGRAPH);
+        assert_eq!(svc.thread_service(&mut gpu), Err(NvStatus(0x40)));
+        assert_eq!(svc.pending_outcome().fecs_err_info, FECS_ERR_VALID | 2);
+        assert_eq!(gpu.regs[&PGRAPH_INTR], PGRAPH_INTR_FECS_ERROR);
+
+        // The retry re-captures the same unacknowledged interrupt and acknowledges it,
+        // instead of deferring it on the retained record.
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.fecs_err_info, FECS_ERR_VALID | 2);
+        assert_eq!(out.pgraph_serviced, PGRAPH_INTR_FECS_ERROR);
+        assert_eq!(gpu.regs[&PGRAPH_INTR], 0);
+        assert_eq!(gpu.regs[&PGRAPH_FECS_INTR], 0);
+        assert_eq!(gpu.regs[&PMC_INTR_EN_0], 1);
+
+        // The error is not reported a second time.
+        let again = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(again.fecs_err_info, 0);
+        assert_eq!(again.pgraph_serviced, 0);
     }
 }
