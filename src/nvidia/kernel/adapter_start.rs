@@ -2791,6 +2791,9 @@ const NOTE_GM107_GR_SETUP: u32 = 0x4c47_000c;
 /// The GM107 PGRAPH setup did not run to the end: its status, or `u32::MAX` when the netlist has
 /// no `sw_nonctx` region. The Falcons are then not started from the netlist.
 const NOTE_GM107_GR_SETUP_FAIL: u32 = 0x4c47_000e;
+/// The status of the GM107 golden GR context save after activation
+/// ([`crate::rmapi_node::create_legacy_gm107_golden`]); 0 when it was saved.
+const NOTE_GM107_GOLDEN: u32 = 0x4c47_000d;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 /// The start of the power counter of a GM107: 0, or the status that explains why it does not run. After the
 /// end of the runtime: the status with which its registers could not be put back.
@@ -4916,6 +4919,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     failure.retirement.is_ok(),
                 );
                 return Err(failure.error);
+            }
+            // GM107 saves its golden GR context now that the runtime owns VRAM; without it the
+            // runtime runs, but no channel gets a GR context.
+            #[cfg(not(nv_rs_edu_guest))]
+            if gm107_netlist_booted && let Some(netlist) = gm107_netlist.as_ref() {
+                let st = crate::rmapi_node::create_legacy_gm107_golden(pci, netlist.bytes());
+                nv_rs_bringup_note(pci, NOTE_GM107_GOLDEN, st.0);
             }
             let (mut legacy_ina3221, power_topology) = crate::rmapi_node::legacy_power_tables(pci);
             let mut pmu_i2c_err: Option<i32> = None;

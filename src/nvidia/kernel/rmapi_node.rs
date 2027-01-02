@@ -13934,6 +13934,37 @@ pub(crate) unsafe fn arm_legacy_pgraph_irq(pci: *mut core::ffi::c_void, session_
     }
 }
 
+/// Saves the GM107 golden GR context of an activated legacy runtime
+/// ([`LiveEngine::create_gm107_golden`]) from the netlist FECS was booted from.
+///
+/// # Safety
+/// `pci` is a live PCI handle. Caller holds the RM API lock and may take the node lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn create_legacy_gm107_golden(
+    pci: *mut core::ffi::c_void,
+    netlist: &[u8],
+) -> nv_rs_abi::NvStatus {
+    // SAFETY: Caller holds the RM API lock, keeping the node and PCI registration live;
+    // the node guard serializes access to `LIVE_ENGINES`.
+    unsafe {
+        if pci.is_null() {
+            return nv_rs_core::rmapi::status::INVALID_STATE;
+        }
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if RMAPI_NODE_PTR.is_null() || gpu_id == u32::MAX {
+            return nv_rs_core::rmapi::status::INVALID_STATE;
+        }
+        match (*ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(gpu_id)
+            .filter(|e| e.pci == pci)
+        {
+            Some(engine) => engine.create_gm107_golden(netlist),
+            None => nv_rs_core::rmapi::status::INVALID_STATE,
+        }
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn with_runtime_bar1_engines<T>(run: impl FnOnce(&mut LiveEnginePool) -> T) -> T {
     unsafe { nv_rs_rm_api_unlock() };
