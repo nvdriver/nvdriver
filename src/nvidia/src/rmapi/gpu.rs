@@ -7839,6 +7839,23 @@ fn ce_all_caps_loaded(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     }
 }
 
+#[cfg(test)]
+mod kepler_ce_caps_tests {
+    use super::*;
+
+    #[test]
+    fn kepler_ce_all_caps_loaded_returns_not_supported() {
+        let mut gpu = GpuFacts::new(0x0e40_00a1, 0x11b4_10de, 0x1096_10de, 0xa1);
+        let mut params = [0xa5u8; 136];
+        assert_eq!(ce_all_caps_loaded(&gpu, &mut params), status::NOT_SUPPORTED);
+        assert!(params.iter().all(|&b| b == 0xa5));
+
+        gpu.ce = CeState::Loaded(CeMapping::default_for_arch(gpu.arch()).unwrap());
+        assert_eq!(ce_all_caps_loaded(&gpu, &mut params), status::NOT_SUPPORTED);
+        assert!(params.iter().all(|&b| b == 0xa5));
+    }
+}
+
 /// The R580 COPY0..9 and COMP_DECOMP_COPY0..9 names of the ten slots
 /// retained by [`crate::gpu::gsp_split_turing::filter_ce_caps`].
 pub fn ce_caps_v2_index(engine: u32) -> Option<usize> {
@@ -24406,17 +24423,5 @@ mod lowest_indexed_slot_tests {
             );
             assert_eq!(word(&params, 24), 1 << 27, "parent {parent:#x}");
         }
-    }
-
-    #[test]
-    fn kepler_ce_all_caps_loaded_returns_not_supported() {
-        let mut gpu = GpuFacts::new(0x0e40_00a1, 0x11b4_10de, 0x1096_10de, 0xa1);
-        let mut params = [0xa5u8; 136];
-        assert_eq!(ce_all_caps_loaded(&gpu, &mut params), status::NOT_SUPPORTED);
-        assert!(params.iter().all(|&b| b == 0xa5));
-
-        gpu.ce = CeState::Loaded(CeMapping::default_for_arch(gpu.arch()).unwrap());
-        assert_eq!(ce_all_caps_loaded(&gpu, &mut params), status::NOT_SUPPORTED);
-        assert!(params.iter().all(|&b| b == 0xa5));
     }
 }
