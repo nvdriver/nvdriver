@@ -28045,6 +28045,47 @@ mod tests {
         assert!(mock_writes_to(0x259c).is_empty());
     }
 
+    /// A freed block whose MMU fault cleanup is not confirmed keeps its address out of reuse. The
+    /// next instance free tries the cleanup again, cancels the RC records queued for the block while
+    /// it waited, and only then releases it. A new arena start drops what is still waiting.
+    #[test]
+    fn a_quarantined_instance_block_is_released_only_after_its_cleanup() {
+        const INST: u64 = 0x1_2345 << 12;
+        const NEXT: u64 = 0x2_2345 << 12;
+        const LAST: u64 = 0x3_2345 << 12;
+        let video = |address| Instance { address, aperture: Aperture::Video };
+        let mock = MockPraminGuard::install();
+        // The units word does not read, so the free cannot confirm the cleanup.
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x259c, 0xbadf_1100)]);
+        // The arena grows down from the top of VRAM; the blocks were allocated above its cursor.
+        eng.vram_cursor = 0x1000_0000;
+        eng.instance_free(0x100, 0, video(INST));
+        assert!(!eng.free_blocks.as_slice().contains(&INST));
+        assert_eq!(eng.unconfirmed_blocks.as_slice(), [INST]);
+        // A fault of the block that the IRQ thread queued while it waited.
+        SCHEDULED_RC.with(|v| v.borrow_mut().push((INST, 31, 0, 0, 0)));
+        // The units read again, with none pending.
+        mock.with(|m| {
+            m.plain_regs.insert(0x259c, 0);
+        });
+        eng.instance_free(0x100, 1, video(NEXT));
+        assert!(eng.unconfirmed_blocks.is_empty());
+        assert!(eng.free_blocks.as_slice().contains(&INST));
+        assert!(SCHEDULED_RC.with(|v| v.borrow().iter().all(|f| f.0 != INST)));
+        // Waiting again when the arena starts over: the old address must not reach the new arena.
+        mock.with(|m| {
+            m.plain_regs.insert(0x259c, 0xbadf_1100);
+        });
+        eng.instance_free(0x100, 2, video(LAST));
+        assert_eq!(eng.unconfirmed_blocks.as_slice(), [LAST]);
+        eng.active = false;
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let window = nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000);
+        let _ = eng.activate_legacy(0x100, mock.pci(), gp100, 0x1000, window, false, None);
+        assert!(eng.unconfirmed_blocks.is_empty());
+        eng.clear_and_free();
+    }
+
     /// A switch timeout that the PFIFO poll of a Pascal GPU sees while a chained interrupt service
     /// has PFIFO quarantined is an Xid 8; when it cannot be read, bit 8 stays pending. With PFIFO
     /// live in the interrupt service, that service reports it and the poll does not.
