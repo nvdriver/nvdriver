@@ -2014,6 +2014,9 @@ pub(crate) unsafe fn live_irq_top_status(ctx: *mut c_void) -> (u32, Option<u32>)
 }
 
 unsafe extern "C" fn live_irq_thread(ctx: *mut c_void, _vector: u32) {
+    // SAFETY: the IRQ binding keeps a non-null `ctx` valid as a `LiveIrqContext` until
+    // the callback returns. The batch is local to this pass and exclusively borrowed
+    // for scheduling with the GPU ID and runtime generation returned by `thread_service`.
     unsafe {
         if ctx.is_null() {
             return;
