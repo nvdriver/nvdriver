@@ -62,6 +62,32 @@ class TestArchGate(unittest.TestCase):
                     self.assertEqual(verdict["passed"], rc == 0)
                     self.assertEqual(verdict["implementation"], 2)
 
+    def test_forbid_impl_refuses_a_value_outside_the_4_bit_field(self):
+        # No PMC_BOOT_42 word decodes to such a value, so the check could never fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "inventory.json"
+            report.write_text(json.dumps({"inventory": {"000a00": "1bb000a1"}}))
+            # run_hardware_first_open.py takes the same option. Its --pci value here is
+            # refused too, so no version of the tool gets past its argument checks.
+            commands = {
+                "arch_gate.py": [report],
+                "run_hardware_first_open.py": ["--pci", "none", "--confirm", "none", "--label", "x"],
+            }
+            for tool, arguments in commands.items():
+                for value in ("16", "0x1b", "0xb0", "-1"):
+                    with self.subTest(tool=tool, value=value):
+                        result = subprocess.run(
+                            [sys.executable, REPO / "tools" / tool, *arguments, f"--forbid-impl={value}"],
+                            check=False, capture_output=True, text=True, timeout=60)
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn("argument --forbid-impl: invalid choice", result.stderr)
+            for value, rc in (("0", 0), ("0xb", 1), ("15", 0)):
+                with self.subTest(value=value):
+                    result = subprocess.run(
+                        [sys.executable, REPO / "tools/arch_gate.py", report, "--forbid-impl", value],
+                        check=False, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+
     def test_cli_handles_missing_and_corrupt_report(self):
         proc = subprocess.run(
             [sys.executable, str(REPO / "tools/arch_gate.py"), "/nonexistent/report.json"],

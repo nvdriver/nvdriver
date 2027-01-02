@@ -118,7 +118,7 @@ def main():
     parser.add_argument("report", type=Path, help="a hardware-first-open-*.json report")
     parser.add_argument("--expect-arch", type=lambda text: int(text, 0), metavar="N",
                         help="require this 6-bit PMC_BOOT_42 architecture (0x1b = Blackwell2)")
-    parser.add_argument("--forbid-impl", type=lambda text: int(text, 0), metavar="N",
+    parser.add_argument("--forbid-impl", type=lambda text: int(text, 0), metavar="N", choices=range(16),
                         help="fail if the implementation is N (0xb = GB20y/Tegra)")
     parser.add_argument("--expect-boot0-chip", type=lambda text: int(text, 0), metavar="N",
                         help="check the 9-bit PMC_BOOT_0 chipset (0x108 = GK208)")

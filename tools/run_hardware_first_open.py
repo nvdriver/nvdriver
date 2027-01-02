@@ -56,7 +56,7 @@ parser.add_argument("--label", required=True)
 parser.add_argument("--expect-arch", type=integer, metavar="N",
                     help="fail the run unless the inventory's 000a00 decodes to this "
                          "6-bit PMC_BOOT_42 architecture (0x1b for GB207)")
-parser.add_argument("--forbid-impl", type=integer, metavar="N",
+parser.add_argument("--forbid-impl", type=integer, metavar="N", choices=range(16),
                     help="fail the run if 000a00 decodes to this implementation "
                          "(0xb is the GB20y/Tegra variant)")
 parser.add_argument("--expect-impl", type=integer, metavar="N", choices=range(16),
