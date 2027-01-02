@@ -183,7 +183,11 @@ fn optional_perf_table<'a>(
     rom.get(ptr as usize..).map(Some).ok_or(err)
 }
 
+/// Parse the Factory OC v1.0 GPC delta (`BIT 'P' +0x98`), matching the dual-array table layout
+/// decoded by stock `nvml_ctrl::factory_oc` (`[ver=0x10, hsz>=6, delta_esz, delta_cnt,
+/// target_esz, target_cnt]` followed by `deltas` then `targets`).
 fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refusal> {
+    const MAX_FACTORY_OC_ROWS: usize = 32;
     let Some(tbl) = optional_perf_table(
         rom,
         perf,
@@ -193,9 +197,39 @@ fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refu
     else {
         return Ok(0);
     };
-    let (_, entries, esz) =
-        checked_vbios_table(tbl, 0x10, 6, 5, false, Boost3Refusal::FactoryOcTable)?;
-    let entry0 = &entries[..esz];
+    if tbl.len() < 6 || tbl[0] != 0x10 {
+        return Err(Boost3Refusal::FactoryOcTable);
+    }
+    let hsz = usize::from(tbl[1]);
+    let delta_esz = usize::from(tbl[2]);
+    let delta_cnt = usize::from(tbl[3]);
+    let target_esz = usize::from(tbl[4]);
+    let target_cnt = usize::from(tbl[5]);
+    if hsz < 6
+        || delta_cnt > MAX_FACTORY_OC_ROWS
+        || target_cnt > MAX_FACTORY_OC_ROWS
+        || (delta_cnt > 0 && delta_esz < 5)
+        || (target_cnt > 0 && target_esz < 5)
+    {
+        return Err(Boost3Refusal::FactoryOcTable);
+    }
+    let deltas_bytes = delta_cnt
+        .checked_mul(delta_esz)
+        .ok_or(Boost3Refusal::FactoryOcTable)?;
+    let targets_bytes = target_cnt
+        .checked_mul(target_esz)
+        .ok_or(Boost3Refusal::FactoryOcTable)?;
+    let total_bytes = hsz
+        .checked_add(deltas_bytes)
+        .and_then(|n| n.checked_add(targets_bytes))
+        .ok_or(Boost3Refusal::FactoryOcTable)?;
+    if total_bytes > tbl.len() {
+        return Err(Boost3Refusal::FactoryOcTable);
+    }
+    if delta_cnt == 0 {
+        return Ok(0);
+    }
+    let entry0 = &tbl[hsz..hsz + delta_esz];
     if entry0[0] == 0 {
         return Ok(0);
     }
@@ -248,14 +282,17 @@ fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boo
     found.ok_or(Boost3Refusal::PowerPolicyTable)
 }
 
-/// Parse the Thermal Policy v1.0 target temperature.
+/// Parse the Thermal Policy v1.0 target temperature (`BIT 'P' +0x50`, stock `_nv013046rm`
+/// layout: header `>= 6` bytes, entries `>= 24` bytes, `header[4]` target index, entry bytes
+/// `0` class and `2..4` signed 11.5 °C rated target).
 ///
 /// Validates the full declared table extent before returning `Ok(None)` when the VBIOS
-/// explicitly omits a thermal policy target (`perf.len() <= 0x50`, `BIT 'P' +0x50 == 0`,
-/// zero entries, or `target_idx == 0xff`, as on passive datacenter Tesla P40 boards).
-/// Rejects partially truncated pointers (`0x51..=0x53`) and enforces the scaled S11.5
-/// fixed-point range `[MIN_THERMAL_TARGET_C << 5, DEFAULT_THERMAL_TARGET_C << 5]` before
-/// converting to whole degrees.
+/// explicitly omits a thermal policy target (`BIT 'P' +0x50 == 0`, zero entries, or
+/// `target_idx == 0xff`, as on passive datacenter Tesla P40 boards). Note that
+/// [`Boost3VbiosConfig::from_rom`] requires the mandatory `VoltRailTable` pointer at
+/// `BIT 'P' +0x68`, so shortened BIT `'P'` tokens (`len < 0x6c`) fail earlier with
+/// [`Boost3Refusal::VoltRailTable`]. Enforces the scaled S11.5 fixed-point range
+/// `[MIN_THERMAL_TARGET_C << 5, DEFAULT_THERMAL_TARGET_C << 5]` before converting to whole degrees.
 fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<Option<u32>, Boost3Refusal> {
     let Some(tbl) = optional_perf_table(
         rom,
@@ -267,7 +304,7 @@ fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<Option<u32>, Boost3
         return Ok(None);
     };
     let (header, entries, esz) =
-        checked_vbios_table(tbl, 0x10, 6, 28, true, Boost3Refusal::ThermalPolicyTable)?;
+        checked_vbios_table(tbl, 0x10, 6, 24, true, Boost3Refusal::ThermalPolicyTable)?;
     let cnt = usize::from(header[3]);
     let target_idx_raw = header[4];
     if cnt == 0 || target_idx_raw == u8::MAX {
@@ -870,18 +907,27 @@ mod tests {
             Err(Boost3Refusal::ThermalPolicyTable)
         );
 
-        // Case 5: Partially truncated BIT 'P' thermal pointer (len 0x52) fails closed even on P40.
-        let rom_trunc_th_ptr = make_synthetic_gp102_rom(0, 250_000, 84, 5);
-        let perf_short = &rom_trunc_th_ptr[0x200..0x252];
-        assert_eq!(
-            parse_thermal_target_c(&rom_trunc_th_ptr, perf_short),
-            Err(Boost3Refusal::ThermalPolicyTable)
-        );
-        // Whole omission (len 0x50) returns Ok(None) for P40 fallback.
-        assert_eq!(
-            parse_thermal_target_c(&rom_trunc_th_ptr, &rom_trunc_th_ptr[0x200..0x250]),
-            Ok(None)
-        );
+        // Case 5: Shortened BIT 'P' tokens (< 0x6c, including 0x50 and 0x52) cannot satisfy the
+        // mandatory VoltRailTable pointer at +0x68 and fail closed with VoltRailTable through
+        // `from_rom` (both GTX 1080 Ti and Tesla P40).
+        for short_len in [0x50u16, 0x52u16] {
+            let mut rom_short_p = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+            rom_short_p[0x010e..0x0110].copy_from_slice(&short_len.to_le_bytes());
+            assert_eq!(
+                Boost3VbiosConfig::from_rom(&rom_short_p, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+                Err(Boost3Refusal::VoltRailTable)
+            );
+            assert_eq!(
+                Boost3VbiosConfig::from_rom(&rom_short_p, GP102_BOOT0, PCI_ID_TESLA_P40),
+                Err(Boost3Refusal::VoltRailTable)
+            );
+        }
+        // Complete 24-byte Thermal Policy v1.0 entries (stock `_nv013046rm` minimum) parse cleanly.
+        let mut rom_th24 = make_synthetic_gp102_rom(0, 250_000, 82, 5);
+        rom_th24[0x0702] = 24;
+        let cfg_th24 =
+            Boost3VbiosConfig::from_rom(&rom_th24, GP102_BOOT0, PCI_ID_GTX_1080_TI).unwrap();
+        assert_eq!(cfg_th24.thermal_target_c, 82);
 
         // Case 6: Corrupt Thermal Policy header fails closed even on Tesla P40.
         let mut rom_corrupt = make_synthetic_gp102_rom(0, 250_000, 84, 5);
@@ -926,5 +972,231 @@ mod tests {
                 Err(Boost3Refusal::PowerPolicyTable)
             );
         }
+    }
+
+    #[test]
+    fn non_default_values_and_factory_oc_dual_array_validation() {
+        // Non-default thermal target (82 C != DEFAULT_THERMAL_TARGET_C 84 C) and non-zero
+        // VoltRail rel_vfe_idx (3 != 0) confirm neither field is hardcoded.
+        let mut rom = make_synthetic_gp102_rom(152_000, 250_000, 82, 5);
+        rom[0x0809] = 3;
+        let cfg = Boost3VbiosConfig::from_rom(&rom, GP102_BOOT0, PCI_ID_GTX_1080_TI).unwrap();
+        assert_eq!(cfg.thermal_target_c, 82);
+        assert_eq!(cfg.rel_vfe_idx, 3);
+
+        // Complete empty Factory OC delta array `[0x10, 6, 5, 0, 5, 0]` returns 0 instead of failing.
+        let mut empty_oc = rom.clone();
+        empty_oc[0x0880..0x0886].copy_from_slice(&[0x10, 6, 5, 0, 5, 0]);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&empty_oc, GP102_BOOT0, PCI_ID_GTX_1080_TI)
+                .unwrap()
+                .factory_delta_khz,
+            0
+        );
+
+        // Truncated secondary Factory OC target array (header bytes 4..6) must fail closed even
+        // when the primary delta array is empty or complete.
+        let mut trunc_sec = rom.clone();
+        let oc_pos = trunc_sec.len() - 11; // 6B header + 5B delta0, missing 2x5B targets
+        trunc_sec[0x200 + BIT_P_FACTORY_OC_PTR..0x200 + BIT_P_FACTORY_OC_PTR + 4]
+            .copy_from_slice(&(oc_pos as u32).to_le_bytes());
+        trunc_sec[oc_pos..oc_pos + 6].copy_from_slice(&[0x10, 6, 5, 1, 5, 2]);
+        trunc_sec[oc_pos + 6] = 1;
+        trunc_sec[oc_pos + 7..oc_pos + 11].copy_from_slice(&152_000i32.to_le_bytes());
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&trunc_sec, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::FactoryOcTable)
+        );
+        // Undersized secondary target stride (< 5 when target_cnt > 0) fails closed.
+        let mut bad_sec_stride = rom.clone();
+        bad_sec_stride[0x0880..0x0886].copy_from_slice(&[0x10, 6, 5, 0, 4, 1]);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&bad_sec_stride, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::FactoryOcTable)
+        );
+        // Shortened BIT 'P' token at 0x98 cleanly omits optional Factory OC -> delta 0;
+        // partially truncated pointer at 0x9a fails closed with FactoryOcTable.
+        let mut omit_oc_len = rom.clone();
+        omit_oc_len[0x010e..0x0110].copy_from_slice(&0x98u16.to_le_bytes());
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&omit_oc_len, GP102_BOOT0, PCI_ID_GTX_1080_TI)
+                .unwrap()
+                .factory_delta_khz,
+            0
+        );
+        let mut partial_oc_len = rom.clone();
+        partial_oc_len[0x010e..0x0110].copy_from_slice(&0x9au16.to_le_bytes());
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&partial_oc_len, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::FactoryOcTable)
+        );
+    }
+
+    #[test]
+    fn independent_stock_vbios_image_oracle_matches_gp102_multi_entry_layout() {
+        use super::super::vbios_image::{Shape, TableRule, VbiosImage};
+
+        // Construct a standalone GP102 ROM image matching the real 10de:1b06 table geometry
+        // (multi-entry ICCSENSE v2.0 7x21B, Power Policy v3.0 20x46B with TOTAL_GPU at entry[2],
+        // Thermal Policy v1.0 4x28B with target_idx=2, VoltRail v1.0 1x11B, Factory OC v1.0
+        // 2x5B deltas + 2x5B targets, DCB 4.1 hsz=0x23, CCB 4.1 15x4B defs=0x02, EXTDEV 4.0
+        // 15x4B) and cross-check every BIT 'P' table independently via `vbios_image::VbiosImage`.
+        let mut rom = std::vec![0u8; 0x3000];
+        rom[0..2].copy_from_slice(&[0x55, 0xaa]);
+        rom[0x18..0x1a].copy_from_slice(&0x0040u16.to_le_bytes());
+        rom[0x36..0x38].copy_from_slice(&0x0a00u16.to_le_bytes());
+        // Minimal PCIR header at 0x40 (image length = 0x3000 / 512 = 24 blocks, last_image = 0x80).
+        rom[0x40..0x44].copy_from_slice(b"PCIR");
+        rom[0x44..0x46].copy_from_slice(&0x10deu16.to_le_bytes());
+        rom[0x46..0x48].copy_from_slice(&0x1b06u16.to_le_bytes());
+        rom[0x4a..0x4c].copy_from_slice(&0x001cu16.to_le_bytes());
+        rom[0x50..0x52].copy_from_slice(&24u16.to_le_bytes());
+        rom[0x55] = 0x80;
+
+        // BIT header @ 0x01e0 with one 'P' v2 token (len 0x9c @ 0x02ee).
+        let bit = 0x01e0usize;
+        rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[bit + 8] = 12;
+        rom[bit + 9] = 6;
+        rom[bit + 10] = 1;
+        let sum = rom[bit..bit + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit + 11] = 0u8.wrapping_sub(sum);
+        let tok = bit + 12;
+        rom[tok] = b'P';
+        rom[tok + 1] = 2;
+        rom[tok + 2..tok + 4].copy_from_slice(&0x9cu16.to_le_bytes());
+        rom[tok + 4..tok + 6].copy_from_slice(&0x02eeu16.to_le_bytes());
+
+        let perf_off = 0x02eeusize;
+        rom[perf_off + 0x28..perf_off + 0x2c].copy_from_slice(&0x1000u32.to_le_bytes());
+        rom[perf_off + 0x2c..perf_off + 0x30].copy_from_slice(&0x1200u32.to_le_bytes());
+        rom[perf_off + 0x50..perf_off + 0x54].copy_from_slice(&0x1800u32.to_le_bytes());
+        rom[perf_off + 0x68..perf_off + 0x6c].copy_from_slice(&0x1900u32.to_le_bytes());
+        rom[perf_off + 0x98..perf_off + 0x9c].copy_from_slice(&0x1a00u32.to_le_bytes());
+
+        // DCB 4.1 @ 0x0a00 (hsz=0x23, 1x8B entry), CCB 4.1 @ 0x0b00 (hsz=6, 15x4B, defs=0x02),
+        // EXTDEV 4.0 @ 0x0c00 (hsz=5, 15x4B, ext[0]=INA3221 @ 0x80 bus 0).
+        rom[0x0a00..0x0a04].copy_from_slice(&[0x41, 0x23, 1, 8]);
+        rom[0x0a04..0x0a06].copy_from_slice(&0x0b00u16.to_le_bytes());
+        rom[0x0a06..0x0a0a].copy_from_slice(&DCB_SIGNATURE.to_le_bytes());
+        rom[0x0a12..0x0a14].copy_from_slice(&0x0c00u16.to_le_bytes());
+        rom[0x0b00..0x0b06].copy_from_slice(&[0x41, 6, 15, 4, 0x02, 0]);
+        for idx in 0..15usize {
+            let o = 0x0b06 + idx * 4;
+            let word = if idx == 2 {
+                0x3000_03e2u32
+            } else {
+                0x1000_03ffu32
+            };
+            rom[o..o + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        rom[0x0c00..0x0c05].copy_from_slice(&[0x40, 5, 15, 4, 0]);
+        rom[0x0c05..0x0c09].copy_from_slice(&[EXTDEV_TYPE_INA3221, 0x80, 0x00, 0x00]);
+        for idx in 1..15usize {
+            rom[0x0c05 + idx * 4] = 0xff;
+        }
+
+        // ICCSENSE v2.0 @ 0x1000: 7x21B entries; entry[0]=I2C extdev 0 shunts [5,5,5];
+        // entry[5..7]=type 2 (non-I2C).
+        rom[0x1000..0x1008].copy_from_slice(&[0x20, 8, 21, 7, 0, 0, 0, 0]);
+        rom[0x1008..0x1008 + 11].copy_from_slice(&[1, 0, 1, 0, 0, 0, 5, 0, 5, 0, 5]);
+        rom[0x1008 + 5 * 21] = 2;
+        rom[0x1008 + 6 * 21] = 2;
+
+        // Power Policy v3.0 @ 0x1200: hsz=38, esz=46, cnt=20; entry[2]=TOTAL_GPU ch 0.
+        rom[0x1200..0x1204].copy_from_slice(&[0x30, 38, 46, 20]);
+        let pp2 = 0x1200 + 38 + 2 * 46;
+        rom[pp2] = POWER_POLICY_TYPE_TOTAL_GPU;
+        rom[pp2 + 1] = 0;
+        rom[pp2 + 2..pp2 + 6].copy_from_slice(&125_000u32.to_le_bytes());
+        rom[pp2 + 6..pp2 + 10].copy_from_slice(&250_000u32.to_le_bytes());
+        rom[pp2 + 10..pp2 + 14].copy_from_slice(&300_000u32.to_le_bytes());
+
+        // Thermal Policy v1.0 @ 0x1800: hsz=6, esz=28, cnt=4, target_idx=2 -> 83 C.
+        rom[0x1800..0x1806].copy_from_slice(&[0x10, 6, 28, 4, 2, 0xff]);
+        let tp2 = 0x1806 + 2 * 28;
+        rom[tp2] = 1;
+        rom[tp2 + 2..tp2 + 4].copy_from_slice(&(83u16 << 5).to_le_bytes());
+
+        // VoltRail v1.0 @ 0x1900: hsz=5, esz=11, cnt=1, entry0[4]=2.
+        rom[0x1900..0x1905].copy_from_slice(&[0x10, 5, 11, 1, 0]);
+        rom[0x1905..0x1905 + 11].copy_from_slice(&[0, 53, 12, 0, 2, 1, 3, 0, 2, 4, 0xff]);
+
+        // Factory OC v1.0 @ 0x1a00: 2x5B deltas + 2x5B targets; delta0 = +152_000 kHz.
+        rom[0x1a00..0x1a06].copy_from_slice(&[0x10, 6, 5, 2, 5, 2]);
+        rom[0x1a06] = 1;
+        rom[0x1a07..0x1a0b].copy_from_slice(&152_000i32.to_le_bytes());
+
+        // Independently decode the ROM through `vbios_image::VbiosImage` (stock table engine).
+        let read_word = |off: u32| -> Option<u32> {
+            let i = off as usize;
+            Some(u32::from_le_bytes(rom.get(i..i + 4)?.try_into().ok()?))
+        };
+        let mut img = VbiosImage::open(read_word, false).expect("VbiosImage::open");
+        let th_rule = TableRule {
+            sizes: |v| (v == 0x10).then_some((6, 24)),
+            max_count: 16,
+        };
+        let th_tbl = img
+            .perf_table(0x50, &th_rule)
+            .expect("perf_table(0x50)")
+            .expect("thermal policy present");
+        let th_idx = img.u8(th_tbl.at + 4).unwrap();
+        let th_row = th_tbl.entry(th_idx).unwrap();
+        let oracle_temp_c = u32::try_from((img.u16(th_row + 2).unwrap() as i16) >> 5).unwrap();
+
+        let vr_rule = TableRule {
+            sizes: |v| (v == 0x10).then_some((5, 11)),
+            max_count: 4,
+        };
+        let vr_tbl = img
+            .perf_table(0x68, &vr_rule)
+            .expect("perf_table(0x68)")
+            .expect("volt rail present");
+        let oracle_rel_vfe = img.u8(vr_tbl.entry(0).unwrap() + 4).unwrap();
+
+        let perf_tok = img.token(rom_bit::BitTokenId::Perf, 2..=2, 0x9c).unwrap();
+        let foc_at = img.pointer(&perf_tok, 0x98).unwrap();
+        let foc_deltas = img
+            .header(foc_at, Shape::Plain, |v| (v == 0x10).then_some((6, 0)))
+            .unwrap();
+        let foc_targets = img.second_rows(foc_deltas).unwrap().whole().unwrap();
+        assert_eq!((foc_deltas.count, foc_targets.count), (2, 2));
+        let oracle_delta_khz = img.u32(foc_deltas.entry(0).unwrap() + 1).unwrap() as i32;
+
+        let cfg = Boost3VbiosConfig::from_rom(&rom, GP102_BOOT0, PCI_ID_GTX_1080_TI).unwrap();
+        assert_eq!(cfg.thermal_target_c, oracle_temp_c);
+        assert_eq!(cfg.rel_vfe_idx, oracle_rel_vfe);
+        assert_eq!(cfg.factory_delta_khz, oracle_delta_khz);
+        assert_eq!(
+            (cfg.min_power_mw, cfg.rated_power_mw, cfg.max_power_mw),
+            (125_000, 250_000, 300_000)
+        );
+        assert_eq!(
+            cfg.ina3221,
+            Ina3221Config {
+                port: 2,
+                addr_7bit: 0x40,
+                shunt_mohm: [5, 5, 5],
+            }
+        );
+    }
+
+    #[test]
+    fn real_gp102_rom_fixture_parses_when_present() {
+        let Some(path) = std::env::var_os("NVDRIVER_TEST_GP102_ROM") else {
+            return;
+        };
+        let rom = std::fs::read(&path).expect("read NVDRIVER_TEST_GP102_ROM");
+        let cfg = Boost3VbiosConfig::from_rom(&rom, GP102_BOOT0, PCI_ID_GTX_1080_TI)
+            .expect("parse real GP102 ROM");
+        assert!(cfg.min_power_mw <= cfg.rated_power_mw);
+        assert!(cfg.rated_power_mw <= cfg.max_power_mw);
+        assert!(cfg.thermal_target_c <= DEFAULT_THERMAL_TARGET_C);
+        assert!((0x40..=0x43).contains(&cfg.ina3221.addr_7bit));
+        assert!(cfg.ina3221.shunt_mohm.iter().any(|&s| s != 0));
     }
 }
