@@ -59,21 +59,25 @@ fallback reconcile path is `gsp_route.rs`. There is no chip gate.
 `sync_clock_overrides_locked()` (`ga10x.rs`), which runs at boot from `publish_facts()`
 (`ga10x.rs`) and again on live sysfs generation changes (the queued work in `gpu_owner.c`), on
 the `ga10x*.rs` path that TU102 uses with default `ga10x_gsp=1`
-(`kernel-open/nvidia/ga10x_adapter.c`). There is **no chip-family or GSP-release gate**; the
-conditions are:
+(`kernel-open/nvidia/ga10x_adapter.c`). There is **no chip-family gate**, and the only GSP-release gate is the
+`0x2080_9029` block size below. The conditions are:
 - no pending domain sync for either offset → skip before any RPC (`ga10x.rs`), so the default
   path sends nothing (per-domain applied/uncertain state lives in `ClkDomainTracker`,
   `src/nvidia/src/gpu/gsp_clk_offset.rs`);
 - the three control IDs must have the expected parameter size in the active ABI's table
   (`ctrl_size_matches`, `ga10x.rs`): on the 580 path `0x2080_9029` (904 bytes),
-  `0x2080_9030` (1544) and `0x2080_d031` (1544) are all present at those sizes; in GMCAPI/615 mode an
-  absent table entry is tolerated;
+  `0x2080_9030` (1544) and `0x2080_d031` (1544) are all present at those sizes; in GMCAPI mode (615 and later)
+  an absent table entry is tolerated. `0x2080_9029` is 904 bytes on 615 and 908 on 620, whose domain records start
+  at `+0x0c` instead of `+0x08` (`gsp_clk_offset::get_info_bytes`). Its size on 621 is not known, so offsets are not
+  sent there and the log says so;
+- on 620, GET_INFO byte `+0x08` must select client controls. Zero selects domain-group controls,
+  so the sysfs offset sequence stops after GET_INFO and the log says so;
 - a live client/subdevice (`ga10x.rs`).
 
 The sequence is pure GSP-RM RPCs (no BAR0 writes):
-1. `0x2080_9029` GET_INFO (`904 B`) → `parse_prog_domains` (`gsp_clk_offset.rs`) takes
+1. `0x2080_9029` GET_INFO (`904 B`; `908 B` on 620) → `parse_prog_domains` (`gsp_clk_offset.rs`) takes
    `progMask = reply.progMask & objMask` (`+0x00`/`+0x04`) and parses only selected domain descriptors
-   (`+0x08 + i*28`), recording per-domain VBIOS `[min_khz, max_khz]` (`+0x10` maximum, `+0x14` minimum)
+   (`+0x08 + i*28`; `+0x0c + i*28` on 620), recording per-domain VBIOS `[min_khz, max_khz]` (`+0x10` maximum, `+0x14` minimum)
    for GPCCLK (`0x1`) and MCLK (`0x10`);
 2. `0x2080_9030` GET_CONTROL (`1544 B`) → `prepare_get_control` (`gsp_clk_offset.rs`) writes
    `progMask` at `+0x04` in the zeroed request; `patch_control_offsets_with_reset`

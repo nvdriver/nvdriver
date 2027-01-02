@@ -719,6 +719,37 @@ Existing entries keep their original numbers.
   SD-286`.
 - **Status:** open.
 
+### SD-3719: clock offsets are not sent to a 621 GSP-RM
+
+- **Stock:** `0x20809029` takes one block size per release: 904 bytes in 580.178.04 and 908 in 620.73.04 (RM export
+  tables of `gsp_ga10x.bin`). The size in 621 has not been read from a stock binary or a capture.
+- **nvdriver:** on a native GSP-RM release whose size is not known (621), `gpc_clk_offset_mhz` and
+  `mem_clk_offset_mhz` are not applied and the kernel log says so. Clock-domain discovery before a userspace
+  `0x2080d031` is skipped too; the userspace control itself is still forwarded.
+- **Why:** GSP-RM refuses any other size, and a guessed layout could put an offset on the wrong clock domain.
+- **Stock's likely reason:** not applicable; the gap is in what nvdriver knows about 621.
+- **Suspect it when:** the offset parameters have no effect on 621 and the log has `GSP clock offsets not applied`.
+- **Code:** `src/nvidia/kernel/ga10x.rs` (`apply_clock_offsets_locked`), comment `stock divergence SD-3719`; the sizes are
+  in `src/nvidia/src/gpu/gsp_clk_offset.rs` (`get_info_bytes`).
+- **Status:** open, until the 621 size is known.
+
+### SD-3719b: clock offsets are not applied where 620 GSP-RM selects the domain-group controls
+
+- **Stock:** 620 GSP-RM's `0x20809029` answer has a selector byte at `+0x08`. When it is zero, the VF-offset getters of
+  `libnvidia-ml.so.620.85.02` (`0x119c1d`) do not use the client controls (`0x20809030`) and their caller falls back to
+  the domain-group controls `0x20809019` / `0x2080901b`.
+- **nvdriver:** with the byte zero, the `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` sequence stops after `0x20809029`. No
+  offset is applied, no retry is made and the kernel log says so.
+- **Why:** the parameters are implemented only through the client controls; the domain-group path is not implemented
+  for them.
+- **Stock's likely reason:** guess: these chips take VF offsets only through the domain group.
+- **Suspect it when:** the offset parameters have no effect on a native 620 GSP-RM and the log has
+  `GSP clock offsets not applied: GSP-RM selects the domain-group controls`, for example on a TU10x, whose GSP-RM
+  answers zero by static analysis (`BootId::clk_client_vf_offsets`).
+- **Code:** `src/nvidia/kernel/ga10x.rs` (`apply_clock_offsets_locked`), comment `stock divergence SD-3719b`; the test of
+  the byte is in `src/nvidia/src/gpu/gsp_clk_offset.rs` (`uses_client_controls`).
+- **Status:** open.
+
 ### SD-287: GET_SURFACE_PHYS_ATTR refuses a `memOffset` past the end of the memory
 
 - **Stock:** `memCtrlCmdGetSurfacePhysAttrLvm_IMPL` -> `memdescFillMemdescForPhysAttr` (620.85.02 `mem_ctrl.c:278`,

@@ -9,6 +9,7 @@
 //!     - `+0x04`: `domain: u32` (`0x01` = GPCCLK, `0x10` = MCLK)
 //!     - `+0x10`: `freq_delta_max_khz: i32`
 //!     - `+0x14`: `freq_delta_min_khz: i32`
+//!   - 620 GSP-RM takes 908 B, with the same records 4 bytes further on ([`get_info_bytes`]).
 //! - `0x2080_9030` (`NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_CONTROL`, 1544 B) /
 //!   `0x2080_d031` (`NV2080_CTRL_CMD_CLK_CLK_DOMAINS_SET_CONTROL`, 1544 B):
 //!   - `+0x00`: `objMask: u32`, `+0x04`: `progMask: u32`
@@ -18,6 +19,10 @@
 use crate::gpu::hbm_clock::{parse_bdf_clock_override_bytes, parse_bdf_signed_override_bytes};
 use crate::le::{get, idx, set};
 use crate::rmapi::nvml_ctrl;
+use crate::rmapi::r620_translate::{
+    CLK_CLIENT_DOMAINS_RECORDS_580, CLK_CLIENT_DOMAINS_RECORDS_620,
+    SIZE_620_CLK_CLIENT_DOMAINS_INFO,
+};
 
 pub const CMD_CLK_DOMAINS_GET_INFO: u32 = 0x2080_9029;
 pub const CMD_CLK_DOMAINS_GET_CONTROL: u32 = 0x2080_9030;
@@ -143,12 +148,34 @@ pub struct AppliedOffsets {
     pub patched_mask: u32,
 }
 
-/// Parses `0x2080_9029` (`GET_INFO`, 904 B) and returns programmable GPCCLK/MCLK ranges.
+/// The `0x2080_9029` (`GET_INFO`) block size a GSP-RM takes: GSP-RM refuses any other. `gmc_major` is the major
+/// release of a GMCAPI-release GSP-RM, `None` for 580. `None` for a release whose size is not known (621).
+/// - 580.178.04 and 615.71.09: 904 B (615 observed on an RTX 4050 Laptop,
+///   `docs/FIELD-REPORT-rtx-4050-laptop-ad107-615.md`).
+/// - 620.73.04 and 620.85.02: 908 B (the RM export tables of their `gsp_ga10x.bin`, and stock 620.73.04's request on
+///   an RTX 4090). `0x2080_9030` and `0x2080_d031` stay 1544 B, with the same records.
+pub const fn get_info_bytes(gmc_major: Option<u32>) -> Option<usize> {
+    match gmc_major {
+        None | Some(615) => Some(GET_INFO_BYTES),
+        Some(620) => Some(SIZE_620_CLK_CLIENT_DOMAINS_INFO),
+        Some(_) => None,
+    }
+}
+
+/// Only 620 has a selector. A zero byte selects the domain-group controls.
+pub fn uses_client_controls(info: &[u8]) -> bool {
+    info.len() != SIZE_620_CLK_CLIENT_DOMAINS_INFO || info[CLK_CLIENT_DOMAINS_RECORDS_580] != 0
+}
+
+/// Parses `0x2080_9029` (`GET_INFO`) in the layout of its size ([`get_info_bytes`]) and returns programmable
+/// GPCCLK/MCLK ranges.
 #[inline(never)]
 pub fn parse_prog_domains(info: &[u8]) -> Option<ProgDomains> {
-    if info.len() < GET_INFO_BYTES {
-        return None;
-    }
+    let records = match info.len() {
+        SIZE_620_CLK_CLIENT_DOMAINS_INFO => CLK_CLIENT_DOMAINS_RECORDS_620,
+        len if len >= GET_INFO_BYTES => CLK_CLIENT_DOMAINS_RECORDS_580,
+        _ => return None,
+    };
     let obj_mask = get::u32(info, 0)?;
     let prog_mask = get::u32(info, 4)? & obj_mask;
     let mut out = ProgDomains {
@@ -159,7 +186,7 @@ pub fn parse_prog_domains(info: &[u8]) -> Option<ProgDomains> {
     let mut i = 0usize;
     while i < MAX_DOMAINS {
         if (prog_mask & (1u32 << i)) != 0 {
-            let base = HEADER_BYTES + i * INFO_STRIDE;
+            let base = records + i * INFO_STRIDE;
             let domain = get::u32(info, base + 0x04)?;
             let max_khz = get::u32(info, base + 0x10)? as i32;
             let min_khz = get::u32(info, base + 0x14)? as i32;
@@ -724,6 +751,49 @@ mod tests {
         // Must match exact observed NVML diff offsets: 0x0010 and 0x0040.
         assert_eq!(get::u32(&ctrl, 0x0010), Some(150_000));
         assert_eq!(get::u32(&ctrl, 0x0040), Some(250_000));
+    }
+
+    /// The first bytes of stock 620.73.04's `0x2080_9029` answer (908 B, the rest zero) on an RTX 4090
+    /// (`10de:2684`), recorded with `tools/ioctl_capture`. NVML gave the same bounds: core -1000..1000, memory
+    /// -2000..6000.
+    #[rustfmt::skip]
+    const RTX4090_620_INFO: [u32; 17] = [
+        0xff, 0x3, 0x1,
+        0x0101, CLK_DOMAIN_GPCCLK, 0x1, 0x0, 1_000_000, 0xfff0_bdc0, 0x7e00,
+        0x0101, CLK_DOMAIN_MCLK, 0x4, 0x0, 3_000_000, 0xfff0_bdc0, 0x837f,
+    ];
+
+    #[test]
+    fn parses_the_620_block_of_an_rtx4090_like_the_580_one() {
+        let mut info = [0u8; SIZE_620_CLK_CLIENT_DOMAINS_INFO];
+        for (i, word) in RTX4090_620_INFO.into_iter().enumerate() {
+            set::u32(&mut info, i * 4, word);
+        }
+        assert_eq!(
+            parse_prog_domains(&info),
+            parse_prog_domains(&rtx4060_info_fixture())
+        );
+        assert_eq!(
+            parse_prog_domains(&info).and_then(|d| d.mclk),
+            Some(DomainRange {
+                index: 1,
+                min_khz: -1_000_000,
+                max_khz: 3_000_000,
+            })
+        );
+        // the last record ends with the block
+        assert_eq!(
+            CLK_CLIENT_DOMAINS_RECORDS_620 + MAX_DOMAINS * INFO_STRIDE,
+            info.len()
+        );
+    }
+
+    #[test]
+    fn info_block_size_follows_the_gsp_rm_release() {
+        assert_eq!(get_info_bytes(None), Some(904));
+        assert_eq!(get_info_bytes(Some(615)), Some(904));
+        assert_eq!(get_info_bytes(Some(620)), Some(908));
+        assert_eq!(get_info_bytes(Some(621)), None, "size not known");
     }
 
     #[test]
