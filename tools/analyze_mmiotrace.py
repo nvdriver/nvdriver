@@ -73,6 +73,9 @@ def bars(pci, *, resource_file=None):
             continue
         if end > start and flags & type_mask == memory and not flags & (disabled | unset):
             ranges.append((index, start, end))
+    if not ranges:
+        # Without a BAR no access can be attributed, so every count would be a false zero.
+        raise SystemExit(f"no assigned memory BAR in PCI resource map {path}")
     return ranges
 
 

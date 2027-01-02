@@ -78,6 +78,32 @@ class RecordedResourceTests(unittest.TestCase):
                 "values": ["00000007", "00000009"],
             }])
 
+    def test_resource_map_without_a_memory_bar_is_an_error_not_an_empty_result(self):
+        maps = {
+            "empty": "",
+            "all zero": "0x0 0x0 0x0\n" * 6,
+            "I/O ports only": "0x1000 0x10ff 0x101\n",
+            "disabled": "0x1000 0x1fff 0x10000200\n",
+        }
+        for name, text in maps.items():
+            for extra in ([], ["--find", "w:8:9"]):
+                with self.subTest(name, extra=extra), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    resources, trace, out = root / "resource", root / "trace", root / "out.json"
+                    resources.write_text(text)
+                    trace.write_text("MARK 1.0 start\nW 4 1.1 1 0x1008 0x9 0x0 1\n")
+                    run = subprocess.run(
+                        [sys.executable, str(SCRIPT), str(trace), "--pci", "0000:00:00.0",
+                         "--resource-file", str(resources), "--out", str(out), *extra],
+                        capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT,
+                    )
+                    self.assertEqual(run.returncode, 1, run.stdout)
+                    self.assertEqual(run.stdout, "")
+                    self.assertEqual(
+                        run.stderr, f"no assigned memory BAR in PCI resource map {resources}\n"
+                    )
+                    self.assertFalse(out.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
