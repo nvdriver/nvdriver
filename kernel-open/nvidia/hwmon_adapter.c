@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /*
  * Native Linux /sys/class/hwmon interface for nvidia_rs.ko.
  *
@@ -7,7 +7,8 @@
  *   - temp2_input / temp2_label ("hotspot", GPU hotspot millidegrees C when present)
  *   - temp3_input / temp3_label ("mem", VRAM junction millidegrees C when present)
  *   - temp1_max_alarm (PCIe GV100, THERMAL_1 when it supplies temp1_max)
- *   - power1_average (microwatts), power1_cap (active TGP limit microwatts)
+ *   - power1_input (PCIe GV100 worker), power1_average (legacy providers),
+ *     power2_input (PCIe slot), power3_input (external), power1_cap (reported cap), all in microwatts
  *   - in0_input (millivolts)
  *   - opt-in (`hwmon_12vhpwr_pins=1|2`): curr1..6 (mA, labels, 9500 mA crit on
  *     12V-2x6 monitors) and in1..6 (mV, labels) from allowlisted 12V-2x6 I2C
@@ -106,7 +107,15 @@ static_assert(sizeof(struct nv_rs_hwmon_sample) == 128,
  * convenience view over RM data that already exists -- compile it out and let the
  * Rust side mirror telemetry into nothing rather than refusing to build.
  */
-#if IS_ENABLED(CONFIG_HWMON)
+/* stock divergence SD-5221: Linux hwmon registration and sysfs_emit are EXPORT_SYMBOL_GPL;
+ * default non-GPL module builds use the disabled stub unless -DNV_RS_GPL_HWMON=1 is set. */
+#if IS_ENABLED(CONFIG_HWMON) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_HWMON))
+
+#ifdef KBUILD_MODNAME
+#define nv_rs_hwmon_emit(buf, fmt, ...) scnprintf((buf), PAGE_SIZE, fmt, ##__VA_ARGS__)
+#else
+#define nv_rs_hwmon_emit(buf, fmt, ...) sysfs_emit((buf), fmt, ##__VA_ARGS__)
+#endif
 
 static unsigned int hwmon_poll_ms = 500;
 module_param(hwmon_poll_ms, uint, 0644);
@@ -395,7 +404,7 @@ static bool nv_rs_hwmon_worker_gv100(struct device *dev)
  * literal: no allocation, no lifetime. No kernel-version guard is needed:
  * struct hwmon_ops.read_string and HWMON_T_LABEL predate the supported
  * kernel floor (present in v5.4, support starts at 5.15). */
-#if IS_ENABLED(CONFIG_HWMON)
+#if IS_ENABLED(CONFIG_HWMON) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_HWMON))
 static const char *nv_rs_hwmon_label_for(u16 vendor, u16 device)
 {
     if (vendor == PCI_VENDOR_ID_NVIDIA && device == 0x15f8)
@@ -950,6 +959,24 @@ static void nv_rs_hwmon_observe_fn(struct work_struct *work)
     nv_rs_hwmon_refresh(slot, false);
 }
 
+static const struct nv_rs_hwmon_pcie_rail {
+    enum nv_rs_hwmon_worker_channel worker;
+    const char *label;
+} nv_rs_hwmon_pcie_rails[] = {
+    { NV_RS_HWMON_WORKER_PCIE_SLOT, "pcie_slot_12v" },
+    { NV_RS_HWMON_WORKER_PCIE_EXT, "external_12v" },
+};
+
+static const struct nv_rs_hwmon_pcie_rail *
+nv_rs_hwmon_pcie_power_rail(const struct nv_rs_hwmon_slot *slot, int channel)
+{
+    unsigned int rail = (unsigned int)channel - 1;
+
+    if (!slot || !slot->worker_gv100 || rail >= ARRAY_SIZE(nv_rs_hwmon_pcie_rails))
+        return NULL;
+    return &nv_rs_hwmon_pcie_rails[rail];
+}
+
 static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
                                       enum hwmon_sensor_types type,
                                       u32 attr,
@@ -974,8 +1001,12 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
         }
         return 0;
     case hwmon_power:
+        if ((attr == hwmon_power_input || attr == hwmon_power_label) &&
+            nv_rs_hwmon_pcie_power_rail(slot, channel))
+            return 0444;
         if (channel == 0 &&
-            (attr == hwmon_power_average || attr == hwmon_power_cap))
+            (attr == hwmon_power_average || attr == hwmon_power_cap ||
+             (attr == hwmon_power_input && slot && slot->worker_gv100)))
             return 0444;
         return 0;
     case hwmon_in:
@@ -1258,14 +1289,28 @@ static int nv_rs_hwmon_read(struct device *dev,
         if (attr == hwmon_temp_crit)
             return nv_rs_hwmon_read_limit(slot, NV_RS_HWMON_VALID_TEMP_CRIT, val);
         return -EOPNOTSUPP;
-    case hwmon_power:
-        if (channel != 0)
-            return -EINVAL;
-        if (attr == hwmon_power_average)
+    case hwmon_power: {
+        const struct nv_rs_hwmon_pcie_rail *rail = nv_rs_hwmon_pcie_power_rail(slot, channel);
+
+        if (channel != 0) {
+            if (!rail)
+                return -EINVAL;
+            if (attr != hwmon_power_input)
+                return -EOPNOTSUPP;
+            return nv_rs_hwmon_read_worker(slot, rail->worker, val);
+        }
+        if (attr == hwmon_power_input && slot->worker_gv100)
+            return nv_rs_hwmon_read_worker(slot, NV_RS_HWMON_WORKER_POWER, val);
+        if (attr == hwmon_power_average) {
+            /* No qualified averaging window for the PCIe GV100 worker. */
+            if (slot->worker_gv100)
+                return -ENODATA;
             return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_POWER, val);
+        }
         if (attr == hwmon_power_cap)
             return nv_rs_hwmon_read_limit(slot, NV_RS_HWMON_VALID_POWER_CAP, val);
         return -EOPNOTSUPP;
+    }
     case hwmon_in:
         if (channel == 0) {
             if (attr == hwmon_in_input)
@@ -1371,6 +1416,14 @@ static int nv_rs_hwmon_read_string(struct device *dev,
         *str = nv_rs_hwmon_pin_label(slot, (unsigned int)(channel - 1));
         return 0;
     }
+    if (type == hwmon_power && attr == hwmon_power_label) {
+        const struct nv_rs_hwmon_pcie_rail *rail = nv_rs_hwmon_pcie_power_rail(slot, channel);
+
+        if (rail) {
+            *str = rail->label;
+            return 0;
+        }
+    }
     return -EOPNOTSUPP;
 }
 
@@ -1379,7 +1432,9 @@ static const struct hwmon_channel_info *nv_rs_hwmon_info[] = {
                        HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT | HWMON_T_LABEL | HWMON_T_MAX_ALARM,
                        HWMON_T_INPUT | HWMON_T_LABEL,
                        HWMON_T_INPUT | HWMON_T_LABEL),
-    HWMON_CHANNEL_INFO(power, HWMON_P_AVERAGE | HWMON_P_CAP),
+    HWMON_CHANNEL_INFO(power, HWMON_P_INPUT | HWMON_P_AVERAGE | HWMON_P_CAP,
+                       HWMON_P_INPUT | HWMON_P_LABEL,
+                       HWMON_P_INPUT | HWMON_P_LABEL),
     HWMON_CHANNEL_INFO(in,
                        HWMON_I_INPUT,
                        HWMON_I_INPUT | HWMON_I_LABEL,
@@ -1425,7 +1480,7 @@ static ssize_t gpc_clock_mhz_show(struct device *dev,
     rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_GPC_CLK, &v);
     if (rc)
         return rc;
-    return sysfs_emit(buf, "%d\n", (int)v);
+    return nv_rs_hwmon_emit(buf, "%d\n", (int)v);
 }
 static DEVICE_ATTR_RO(gpc_clock_mhz);
 
@@ -1443,7 +1498,7 @@ static ssize_t mem_clock_mhz_show(struct device *dev,
     rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_MEM_CLK, &v);
     if (rc)
         return rc;
-    return sysfs_emit(buf, "%d\n", (int)v);
+    return nv_rs_hwmon_emit(buf, "%d\n", (int)v);
 }
 static DEVICE_ATTR_RO(mem_clock_mhz);
 
@@ -1461,7 +1516,7 @@ static ssize_t gpu_util_pct_show(struct device *dev,
     rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_GPU_UTIL, &v);
     if (rc)
         return rc;
-    return sysfs_emit(buf, "%d\n", (int)v);
+    return nv_rs_hwmon_emit(buf, "%d\n", (int)v);
 }
 static DEVICE_ATTR_RO(gpu_util_pct);
 
@@ -1479,7 +1534,7 @@ static ssize_t mem_util_pct_show(struct device *dev,
     rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_MEM_UTIL, &v);
     if (rc)
         return rc;
-    return sysfs_emit(buf, "%d\n", (int)v);
+    return nv_rs_hwmon_emit(buf, "%d\n", (int)v);
 }
 static DEVICE_ATTR_RO(mem_util_pct);
 
@@ -1497,7 +1552,7 @@ static ssize_t pstate_show(struct device *dev,
     rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_PSTATE, &v);
     if (rc)
         return rc;
-    return sysfs_emit(buf, "P%d\n", (int)v);
+    return nv_rs_hwmon_emit(buf, "P%d\n", (int)v);
 }
 static DEVICE_ATTR_RO(pstate);
 
@@ -1749,6 +1804,11 @@ void nv_rs_hwmon_invalidate_volt(u32 gpu_id)
     nv_rs_hwmon_invalidate_live(gpu_id, NV_RS_HWMON_LIVE_VOLT);
 }
 
+void nv_rs_hwmon_invalidate_temp(u32 gpu_id)
+{
+    nv_rs_hwmon_invalidate_live(gpu_id, NV_RS_HWMON_LIVE_TEMP);
+}
+
 static struct nv_rs_hwmon_slot *nv_rs_hwmon_lock_worker(struct device *dev,
                                                        unsigned long *flags)
 {
@@ -1860,9 +1920,13 @@ void nv_rs_hwmon_worker_update(u32 gpu_id, enum nv_rs_hwmon_worker_channel chann
     if (sample->pending == acquisition) {
         sample->pending = 0;
         sample->acquired_ns = acquired_ns;
-        /* HBM arrives in whole degrees, die and hotspot in millidegrees, alarm as 0 or 1. */
+        /* HBM arrives in degrees C, die and hotspot in mC, alarm as 0 or 1, power in mW. */
         if (channel == NV_RS_HWMON_WORKER_HBM)
             value = (s64)(u8)value * 1000;
+        else if (channel == NV_RS_HWMON_WORKER_POWER ||
+                 channel == NV_RS_HWMON_WORKER_PCIE_SLOT ||
+                 channel == NV_RS_HWMON_WORKER_PCIE_EXT)
+            value = (s64)(u32)value * 1000;
         sample->value = value;
         sample->valid = valid;
     }
@@ -2029,6 +2093,22 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
     nv_rs_hwmon_update_sample(gpu_id, &s);
 }
 
+void nv_rs_hwmon_invalidate_temp_limits(u32 gpu_id)
+{
+    const u32 mask = NV_RS_HWMON_VALID_TEMP_MAX | NV_RS_HWMON_VALID_TEMP_CRIT;
+    unsigned long flags;
+    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_lock_slot(gpu_id, &flags);
+
+    if (!slot)
+        return;
+    atomic_andnot(mask, &slot->valid_mask);
+    slot->limits_live_bits &= ~mask;
+    atomic_set(&slot->temp_max_mc, 0);
+    atomic_set(&slot->temp_crit_mc, 0);
+    slot->mirror_seq++;
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 /*
@@ -2079,6 +2159,11 @@ void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
 }
 
 void nv_rs_hwmon_invalidate_volt(u32 gpu_id)
+{
+    (void)gpu_id;
+}
+
+void nv_rs_hwmon_invalidate_temp(u32 gpu_id)
 {
     (void)gpu_id;
 }
@@ -2134,6 +2219,11 @@ void nv_rs_hwmon_mark_polled(u32 gpu_id)
 void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
 {
     (void)gpu_id; (void)power_cap_mw; (void)temp_max_c; (void)temp_crit_c;
+}
+
+void nv_rs_hwmon_invalidate_temp_limits(u32 gpu_id)
+{
+    (void)gpu_id;
 }
 
 u32 nv_rs_hwmon_12vhpwr_pins(void)

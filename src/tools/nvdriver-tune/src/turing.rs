@@ -1,4 +1,6 @@
 //! Per-board NVML VF offsets. No PLL, voltage, power-limit or P-state writes.
+//!
+//! Raising offsets after calibration and rolling them back after faults is stock divergence SD-1962.
 use std::{io, path::Path};
 
 use crate::bench::ProbeOutcome;
