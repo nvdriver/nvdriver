@@ -118,6 +118,7 @@ FUNCTIONS = [
     "compute_startup_gpc_and_volt",
     "wake_pwm_fallback_cap",
     "active_pwm_allows_retune",
+    "thermal_pwm_ceiling",
     "runtime_boost_with_pwm_cap",
     "retry_pending_idle_volt_drop",
     "runtime_apply_p8_clock",

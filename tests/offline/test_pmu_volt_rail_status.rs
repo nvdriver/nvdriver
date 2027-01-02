@@ -168,6 +168,9 @@ struct Reg {
     pending_pwm_reads: usize,
     pwm_writes: usize,
     fail_read: Option<u32>,
+    fail_read_once: Option<u32>,
+    /// The PWM register reads that fail, by their number in `pwm_reads`.
+    fail_pwm_samples: Vec<usize>,
     gpc_read_fault: Option<(u16, u8)>,
     pwm_writes_at_gpc_fault: usize,
     temp_reads: usize,
@@ -246,6 +249,8 @@ impl Default for Reg {
             pending_pwm_reads: 0,
             pwm_writes: 0,
             fail_read: None,
+            fail_read_once: None,
+            fail_pwm_samples: Vec::new(),
             gpc_read_fault: None,
             pwm_writes_at_gpc_fault: 0,
             temp_reads: 0,
@@ -332,8 +337,13 @@ impl Reg {
     fn read32(&mut self, off: u32) -> Result<u32, NvStatus> {
         if matches!(off, VID0_PWM_0 | VID0_PWM_1) {
             self.pwm_reads.push(off);
+            let number = self.pwm_reads.len();
+            if let Some(at) = self.fail_pwm_samples.iter().position(|n| *n == number) {
+                self.fail_pwm_samples.remove(at);
+                return Err(pmu_fbq::INVALID_STATE);
+            }
         }
-        if self.fail_read == Some(off) {
+        if self.fail_read == Some(off) || self.fail_read_once.take_if(|r| *r == off).is_some() {
             return Err(pmu_fbq::INVALID_STATE);
         }
         Ok(match off {
@@ -4909,7 +4919,8 @@ fn a_tick_without_a_power_reading_takes_the_clock_to_the_floor() {
             ask(|asked| asked.gpc_ndiv = ndiv);
             seconds(io, &mut run, 1);
         }
-        assert!(io.registers.gpc_writes.iter().all(|(ndiv, _)| *ndiv <= 74), "{:?}", io.registers.gpc_writes);
+        let writes = &io.registers.gpc_writes;
+        assert!(writes.iter().all(|(ndiv, _)| *ndiv <= 74), "{writes:?}");
     });
 }
 
@@ -4938,6 +4949,105 @@ fn a_tick_that_asks_nothing_empties_the_message_queue() {
         }
         assert_eq!(io.posts.len(), asked);
         assert!(!io.state.transport.borrow().has_failed());
+    });
+}
+
+fn halt_on_message_ack(io: &mut PmuIo<'_, '_>, run: &mut Runtime) {
+    enqueue_limit_messages(io);
+    io.next_ack_error = Some(pmu_fbq::INVALID_STATE);
+    io.registers.cpuctl.set(0x10);
+    tick_once(io, run);
+    assert!(io.state.transport.borrow().is_falcon_halted());
+    assert!(!run.p0_state.pmu_volt_loaded);
+    assert_eq!(run.tick_aux.live_volt_uv, None);
+    assert!(run.p0_state.pending_pmu_volt.is_some());
+}
+
+#[test]
+fn a_halt_at_tick_entry_cannot_authorize_a_retune_from_cached_voltage() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        io.copy_out_power = vec![(0, 100_000)];
+        ask(|asked| asked.gpc_ndiv = 192);
+        seconds(io, &mut run, 3);
+        assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.live_volt_uv), (192, Some(843_750)));
+
+        ask(|asked| asked.gpc_ndiv = 186);
+        io.registers.gpc_writes.clear();
+        io.set_synced_uv(812_500);
+        // The fallback misses the PWM sample, but the boost itself can read the lower rail.
+        io.registers.fail_read_once = Some(VID0_PWM_0);
+        halt_on_message_ack(io, &mut run);
+        assert_eq!(io.registers.fail_read_once, None);
+        assert!(!io.registers.gpc_writes.is_empty());
+        for &(ndiv, uv) in &io.registers.gpc_writes {
+            assert!(pmu_volt::target_volt_uv_for_ndiv(ndiv) <= uv, "{ndiv} at {uv}");
+        }
+    });
+}
+
+#[test]
+fn a_missed_pwm_read_after_a_halt_cannot_raise_the_clock_on_the_idle_rail() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        ask(|asked| (asked.gpc_ndiv, asked.power_limit_mw) = (74, 0));
+        seconds(io, &mut run, 1);
+        assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.applied_gpc_ndiv), (74, 74));
+        assert_eq!(run.tick_aux.wake_fallback_cap, u16::MAX);
+        assert!(run.volt_raised && run.p0_state.pmu_volt_loaded);
+
+        ask(|asked| asked.gpc_ndiv = 172);
+        io.registers.gpc_writes.clear();
+        io.set_synced_uv(650_000);
+        io.registers.fail_read_once = Some(VID0_PWM_0);
+        halt_on_message_ack(io, &mut run);
+        assert_eq!(io.registers.fail_read_once, None);
+        let writes = &io.registers.gpc_writes;
+        assert!(writes.iter().all(|(ndiv, _)| *ndiv <= 74), "{writes:?}");
+        assert_eq!(io.registers.gpc_ndiv(), 74);
+        // The missed read saved no cap. The next 1 Hz tick reads the rail and saves one.
+        seconds(io, &mut run, 1);
+        assert_eq!((run.tick_aux.wake_fallback_cap, io.registers.gpc_ndiv()), (74, 74));
+    });
+}
+
+#[test]
+fn a_halt_and_missed_retune_sample_block_both_clock_directions() {
+    for (from, to) in [(74, 172), (172, 74)] {
+        runtime_case(693_750, |io| {
+            let mut run = started(io, 750_000);
+            ask(|a| (a.gpc_ndiv, a.power_limit_mw) = (from, 0));
+            seconds(io, &mut run, 3);
+            assert_eq!(io.registers.gpc_ndiv(), from);
+            ask(|a| a.gpc_ndiv = to);
+            io.registers.gpc_writes.clear();
+            // This rail carries more than 555 MHz, so the raise also gets as far as the retune check.
+            io.set_synced_uv(718_750);
+            // Without a temperature the thermal tick does not lower the clock on its own.
+            io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, u32::MAX);
+            // Fail VID0_PWM_0 at the tick entry and in the retune, but not in the preliminary pair between them.
+            let reads = io.registers.pwm_reads.len();
+            io.registers.fail_pwm_samples = vec![reads + 1, reads + 5];
+            halt_on_message_ack(io, &mut run);
+            assert!(io.registers.fail_pwm_samples.is_empty());
+            assert_eq!(run.tick_aux.wake_fallback_cap, u16::MAX);
+            assert!(io.registers.gpc_writes.is_empty());
+            assert_eq!(io.registers.gpc_ndiv(), from);
+        });
+    }
+}
+
+#[test]
+fn thermal_recovery_checks_the_failed_transport_rail_without_a_saved_cap() {
+    runtime_case(693_750, |io| {
+        let run = started(io, 750_000);
+        assert_eq!(run.tick_aux.wake_fallback_cap, u16::MAX);
+        io.state.transport.borrow_mut().mark_falcon_halted();
+        io.set_synced_uv(650_000);
+        let ceiling = 172u16.min(run.tick_aux.wake_fallback_cap);
+        let failed = io.state.transport.borrow().has_failed();
+        let capped = thermal_pwm_ceiling(&mut io.registers, run.boot_volt_cap, failed, ceiling, 74);
+        assert_eq!(capped, 74);
     });
 }
 
@@ -5541,8 +5651,15 @@ fn active_retune_latches_the_failed_pmu_cap_and_requires_clock_preflight() {
                 io.registers.clocks.insert(NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ, 0xbad0_0001);
             }
             io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, u32::MAX);
-            io.registers.fail_read = Some(VID0_PWM_0);
             io.registers.pwm_reads.clear();
+            if pmu_failed {
+                // The tick entry, the preliminary pair and the retune check read the idle rail. Then the boost
+                // cannot read the PWM: at the saved floor it still lowers the clocks (SD-200).
+                io.set_synced_uv(650_000);
+                io.registers.fail_pwm_samples = vec![7];
+            } else {
+                io.registers.fail_read = Some(VID0_PWM_0);
+            }
             io.registers.p0_register_writes.clear();
             let posts = io.set_rpcs.len();
             assert!(run.tick_aux.tick_pace.start());
@@ -5556,7 +5673,8 @@ fn active_retune_latches_the_failed_pmu_cap_and_requires_clock_preflight() {
             assert_eq!((io.registers.gpc_ndiv(), io.set_rpcs.len()), (expected_gpc, posts));
             assert_eq!(run.tick_aux.wake_fallback_cap, if pmu_failed { 74 } else { u16::MAX });
             if pmu_failed && clocks_readable {
-                io.registers.fail_read = None;
+                assert!(io.registers.fail_pwm_samples.is_empty());
+                io.set_synced_uv(750_000);
                 ask(|asked| asked.lock = (GpcClockLock::UNLOCKED, 2));
                 seconds(io, &mut run, 2);
                 assert_eq!((run.tick_aux.wake_fallback_cap, io.registers.gpc_ndiv()), (74, 74));
