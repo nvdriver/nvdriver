@@ -2001,6 +2001,16 @@ pub fn first_fit(
 
 /// The scan with `PMA_ALLOCATE_REVERSE_ALLOC` (request flag FORCE_REVERSE_ALLOC): the
 /// highest such address.
+fn fit_dma_va_excluding_kernel_ctx(gap_lo: u64, gap_hi: u64, align: u64, span: u64) -> Option<u64> {
+    let mut cand = gap_lo.checked_add(align - 1)? & !(align - 1);
+    let mut end = cand.checked_add(span - 1)?;
+    if cand <= 0x0000_00ff_ffff_ffff && end >= 0x0000_00f0_0000_0000 {
+        cand = 0x0000_0100_0000_0000u64.checked_add(align - 1)? & !(align - 1);
+        end = cand.checked_add(span - 1)?;
+    }
+    (end <= gap_hi).then_some(cand)
+}
+
 pub fn last_fit(
     first: u64,
     last: u64,
@@ -2995,10 +3005,21 @@ impl System {
         pages: OsToken,
         size: u64,
     ) -> Result<DynVec<u64, A>, NvStatus> {
+        /// 16 MiB: the OS holds a lock for each part.
+        const PART: usize = 4096;
+        let count = size / 4096;
         let mut dma = DynVec::new();
-        for i in 0..size / 4096 {
-            if !dma.try_push(os.page_dma(gpu, pages, i)?) {
-                return Err(status::INSUFFICIENT_RESOURCES);
+        if !dma.reserve_total(count as usize) || !(0..count).all(|_| dma.try_push(0)) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        for (part, out) in dma.as_mut_slice().chunks_mut(PART).enumerate() {
+            let first = (part * PART) as u64;
+            // Alone: if the pages have no mapping, this makes it and charges its scatterlist, which a batch leaves out.
+            out[0] = os.page_dma(gpu, pages, first)?;
+            if os.page_dma_batch(gpu, pages, first, out).is_err() {
+                for (page, dma) in (first..).zip(out) {
+                    *dma = os.page_dma(gpu, pages, page)?;
+                }
             }
         }
         if !os.gtt_coherent(gpu, pages) {
@@ -3032,6 +3053,18 @@ impl System {
             shared: false,
             pte_kind,
         }
+    }
+}
+
+/// `memSetSysmemCacheAttrib`: the sysmem cache type is fixed at allocation from the
+/// coherency bits of `NV_MEMORY_ALLOCATION_PARAMS.attr[31:29]` (0 uncached, 1 cached,
+/// 2 write-combined). The NVOS33 mmap flags do not retroactively change it.
+/// `NV_MEMORY_CACHED` is 0, `UNCACHED` 1, `WRITECOMBINED` 2.
+pub fn sysmem_cache(coherency: u32) -> u32 {
+    match coherency {
+        0 => 1,
+        2 => 2,
+        _ => 0,
     }
 }
 
@@ -3073,12 +3106,7 @@ pub fn system_for_geom(
     params.set_physicality(if contiguous { 2 } else { 1 });
     params.offset = 0;
     params.limit = params.size - 1;
-    // memSetSysmemCacheAttrib: NV_MEMORY_CACHED is 0, UNCACHED 1, WRITECOMBINED 2.
-    let cache = match params.coherency() {
-        0 => 1,
-        2 => 2,
-        _ => 0,
-    };
+    let cache = sysmem_cache(params.coherency());
     let request = System {
         size: params.size,
         page,
@@ -3998,6 +4026,16 @@ pub trait OsMemory {
     fn page_dma(&mut self, _gpu: u32, _pages: OsToken, _page_index: u64) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
+    /// [`Self::page_dma`] of the pages from `first` on in one call. It can fail where single calls do not.
+    fn page_dma_batch(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _first: u64,
+        _out: &mut [u64],
+    ) -> Result<(), NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
     /// Number of 4 KiB pages of a system-memory allocation, at most `max`; stores their `struct page *` at the
     /// kernel address `out` unless it is 0.
     fn page_structs(&mut self, _pages: OsToken, _out: u64, _max: u32) -> Result<u32, NvStatus> {
@@ -4614,6 +4652,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     video_use: DynVec<u64, A>,
     // Only displaced grants that have never been exposed through their host token.
     promotions: DynVec<(usize, OsToken, Backing), A>,
+    /// [`Table::watch`]: the memory, and whether it got another user since.
+    watched: Option<(u32, Backing, bool)>,
     /// Per-`objects`-slot count of live `dma_mappings` referencing that object (as `dma` or
     /// `memory`) and of the binds of it by memory mappers, allowing `remove()` to skip scanning `dma_mappings` when zero.
     dma_refs: DynVec<u32, A>,
@@ -4841,6 +4881,7 @@ impl<A: RmAlloc> Table<A> {
             video_clock: 0,
             video_use: DynVec::new(),
             promotions: DynVec::new(),
+            watched: None,
             dma_refs: DynVec::new(),
             dma_refs_disabled: false,
             virt_stamps: DynVec::new(),
@@ -5045,6 +5086,30 @@ impl<A: RmAlloc> Table<A> {
         Ok(self.scratch.as_slice())
     }
 
+    /// Video memory in the pieces `extents`, which no object has.
+    #[cfg(test)]
+    pub(super) fn test_video_of(&mut self, extents: &[Extent]) -> Backing {
+        let mut next = 0;
+        let mut logical_offset: u64 = extents.iter().map(|e| e.last - e.base + 1).sum();
+        let bytes = logical_offset;
+        for &extent in extents.iter().rev() {
+            logical_offset -= extent.last - extent.base + 1;
+            let segment = ScatterSegment {
+                logical_offset,
+                extent,
+                next,
+            };
+            next = self.scatter_segments.insert(segment).unwrap() as u32 + 1;
+        }
+        Backing::Video {
+            offset: extents[0].base,
+            bytes,
+            page: 4096,
+            pte_kind: 0,
+            scatter_id: next,
+        }
+    }
+
     /// Visits every physical extent of a video allocation in logical order.
     pub fn visit_video_extents(
         &self,
@@ -5081,8 +5146,29 @@ impl<A: RmAlloc> Table<A> {
             self.export_pin_index.insert(k0, k1, idx);
             self.export_pins_live += 1;
         }
+        self.note_user(gpu, backing);
         self.video_cache_on_change(gpu, backing, true);
         true
+    }
+
+    /// Notes from now on whether the memory `backing` on `gpu` gets another user: an object, pin or mapping, also one that
+    /// goes again. `None`: no longer.
+    pub(super) fn watch(&mut self, memory: Option<(u32, Backing)>) {
+        self.watched = memory.map(|(gpu, backing)| (gpu, backing, false));
+    }
+
+    fn note_user(&mut self, gpu: u32, backing: Backing) {
+        if let Some((on, memory, used)) = &mut self.watched {
+            *used |= backing_shares_resource(*on, *memory, gpu, backing);
+        }
+    }
+
+    /// The number of the RM API's mappings of `source`, unless it has changed or got another user since [`Self::watch`].
+    pub(super) fn watched_users(&self, source: &Object) -> Option<u32> {
+        let slot = self.obj_slot(source.client, source.handle)?;
+        let unused = self.watched.is_some_and(|(.., used)| !used);
+        (unused && self.objects[slot].as_ref() == Some(source) && !self.dma_refs_disabled)
+            .then(|| self.dma_refs.get(slot).copied().unwrap_or(0))
     }
 
     /// A free slot for a CPU map pin, taken before the OS makes the map: the OS record
@@ -5097,6 +5183,7 @@ impl<A: RmAlloc> Table<A> {
         if let Some(entry) = self.cpu_map_pins.get_mut(slot) {
             *entry = Some((owner, gpu, backing));
             self.end_return(backing);
+            self.note_user(gpu, backing);
             self.video_cache_on_change(gpu, backing, true);
         }
     }
@@ -8723,15 +8810,7 @@ impl<A: RmAlloc> Table<A> {
             DYN_VA_LIMIT,
             &self.scratch.as_slice()[..merged_len],
             false,
-            |gap_lo, gap_hi| {
-                let cand = gap_lo.checked_add(align - 1)? & !(align - 1);
-                let end = cand.checked_add(span - 1)?;
-                if end <= gap_hi {
-                    Some(cand)
-                } else {
-                    None
-                }
-            },
+            |gap_lo, gap_hi| fit_dma_va_excluding_kernel_ctx(gap_lo, gap_hi, align, span),
         )?;
         let last = base + span - 1;
         let slot = self.insert_dma_mapping(DmaMapping {
@@ -8805,15 +8884,7 @@ impl<A: RmAlloc> Table<A> {
             DYN_VA_LIMIT,
             &self.scratch.as_slice()[..merged_len],
             false,
-            |gap_lo, gap_hi| {
-                let cand = gap_lo.checked_add(align - 1)? & !(align - 1);
-                let end = cand.checked_add(span - 1)?;
-                if end <= gap_hi {
-                    Some(cand)
-                } else {
-                    None
-                }
-            },
+            |gap_lo, gap_hi| fit_dma_va_excluding_kernel_ctx(gap_lo, gap_hi, align, span),
         )?;
         let last = base + span - 1;
         let slot = self.insert_dma_mapping(DmaMapping {
@@ -9267,6 +9338,7 @@ impl<A: RmAlloc> Table<A> {
         if object.client != 0 {
             self.end_return(object.backing);
         }
+        self.note_user(object.gpu, object.backing);
         self.video_cache_on_change(object.gpu, object.backing, true);
         match object.backing {
             Backing::Virtual {
@@ -9993,6 +10065,11 @@ impl<A: RmAlloc> Table<A> {
     }
     pub fn add_mapping(&mut self, mapping: Mapping) -> Result<(), NvStatus> {
         // First: some callers have mapped the pages already and go on without the record.
+        if self.watched.is_some()
+            && let Some(object) = self.find(mapping.client, mapping.memory)
+        {
+            self.note_user(object.gpu, object.backing);
+        }
         if !self.video_use.is_empty() {
             if let Some(slot) = self.obj_slot(mapping.client, mapping.memory) {
                 self.touch_video(slot);
@@ -10486,6 +10563,15 @@ pub fn resolve_mapping_pte_attrs(
     Ok((pte_kind, read_only, volatile))
 }
 
+/// Only DEFAULT in bits 28:27 takes the validated Device override ([S] video_mem.c).
+pub(super) fn default_physicality(attr: u32, device_override: u32) -> u32 {
+    if attr >> 27 & 3 == 0 {
+        attr | device_override << 27
+    } else {
+        attr
+    }
+}
+
 /// The mapping kind field (16:15) of a system memory mapping: REFLECTED alone is refused;
 /// the result is DIRECT.
 pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
@@ -10551,6 +10637,21 @@ pub(super) mod tests {
     use super::*;
     use crate::rmapi::channel::NoEngine;
     extern crate std;
+
+    #[test]
+    fn only_a_default_physicality_takes_the_device_override() {
+        let other = 0x0600_0101;
+        for device_override in 0..4u32 {
+            assert_eq!(
+                default_physicality(other, device_override),
+                other | device_override << 27
+            );
+            for explicit in 1..4u32 {
+                let attr = other | explicit << 27;
+                assert_eq!(default_physicality(attr, device_override), attr);
+            }
+        }
+    }
 
     /// `video_epoch` moves with every change of occupied video memory, on any GPU, and with retired pages; reads,
     /// system and virtual memory leave it alone (RUSD's `pmaMemoryInfo` is written again only when it moves).
