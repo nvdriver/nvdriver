@@ -544,27 +544,30 @@ fn visit_gpc_vf_points(
     status: &[u8],
     mut on_point: impl FnMut(VfPair) -> Result<(), NvStatus>,
 ) -> Result<(), NvStatus> {
-    let mut pending: Option<(u8, VfPair)> = None;
+    // Track `(program_index, first_sat_uv)` once a program saturates at `program.max_mhz`.
+    // Within a single program, trailing LUT rows repeating `program.max_mhz` at `>= first_sat_uv`
+    // are ceiling-clamped entries rather than higher voltage requirements for `program.max_mhz`,
+    // so skip them after VF validation. All interior rows (`pt.frequency_mhz < program.max_mhz`)
+    // — including equal-frequency rows with rising or descending voltages — are forwarded
+    // untouched so Pass 1 / Pass 2 always enforce the conservative running-max voltage envelope.
+    let mut ceiling_sat: Option<(u8, u32)> = None;
     visit_validated_vf_points(domains, programs, status, GPC_DOMAIN, |program, pt, _| {
-        // Within a single program, equal-frequency plateau rows are all validated above, and only
-        // the minimum-voltage row of each equal-frequency run is forwarded (handling both
-        // ascending and descending voltage plateaus).
-        if let Some((prev_prog, ref mut prev_pt)) = pending {
-            if prev_prog == program && prev_pt.frequency_mhz == pt.frequency_mhz {
-                prev_pt.voltage_uv = prev_pt.voltage_uv.min(pt.voltage_uv);
-                return Ok(());
+        if pt.frequency_mhz == program.max_mhz {
+            match ceiling_sat {
+                Some((sat_prog, first_uv)) if sat_prog == program.program_index => {
+                    if pt.voltage_uv >= first_uv {
+                        return Ok(());
+                    }
+                }
+                _ => {
+                    ceiling_sat = Some((program.program_index, pt.voltage_uv));
+                }
             }
-            let emit = *prev_pt;
-            pending = Some((program, pt));
-            return on_point(emit);
+        } else {
+            ceiling_sat = None;
         }
-        pending = Some((program, pt));
-        Ok(())
-    })?;
-    if let Some((_, emit)) = pending {
-        on_point(emit)?;
-    }
-    Ok(())
+        on_point(pt)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1075,7 +1078,15 @@ impl Boost3Ladder {
             let rounded_gpc_mhz = gpc_scale.round_down(eff_mhz);
             let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
 
-            let Ok(vid_uv) = regulator.round_up_uv(pt.voltage_uv) else {
+            let Some(next_max_uv) = regulator
+                .round_up_uv(pt.voltage_uv)
+                .ok()
+                .map(|vid_uv| boost_running_max_uv.max(vid_uv))
+                .filter(|&uv| uv <= max_uv)
+            else {
+                // Unclipped boost row collapsing onto the last emitted boost rung with a voltage
+                // above `max_uv` (or above regulator ceiling): pop that rung so it cannot stay
+                // selectable at the earlier lower voltage, then stop admitting further rungs.
                 if raw_gpc_khz > rated_peak.clocks.gpc_khz
                     && !clipped_to_ceiling
                     && len - 1 > rated_idx
@@ -1086,34 +1097,14 @@ impl Boost3Ladder {
                 stop_admitting = true;
                 return Ok(());
             };
-            boost_running_max_uv = boost_running_max_uv.max(vid_uv);
-            if boost_running_max_uv > max_uv {
-                if raw_gpc_khz > rated_peak.clocks.gpc_khz
-                    && !clipped_to_ceiling
-                    && len - 1 > rated_idx
-                    && gpc_khz <= self.points[len - 1].clocks.gpc_khz
-                {
-                    len -= 1;
-                }
-                stop_admitting = true;
-                return Ok(());
-            }
+            boost_running_max_uv = next_max_uv;
             if raw_gpc_khz <= rated_peak.clocks.gpc_khz
                 || boost_running_max_uv < rated_peak.rail.target_uv
             {
                 return Ok(());
             }
+            // Both `boost_running_max_uv` and `self.points[len - 1].rail.target_uv` are `<= max_uv`.
             let target_uv = boost_running_max_uv.max(self.points[len - 1].rail.target_uv);
-            if target_uv > max_uv {
-                if !clipped_to_ceiling
-                    && len - 1 > rated_idx
-                    && gpc_khz <= self.points[len - 1].clocks.gpc_khz
-                {
-                    len -= 1;
-                }
-                stop_admitting = true;
-                return Ok(());
-            }
             if gpc_khz <= self.points[len - 1].clocks.gpc_khz {
                 // `rated_idx` is already proven covered at `rated_peak.rail.target_uv` by Pass 1;
                 // a strictly higher raw frequency that rounds down to `rated_peak` does not
@@ -1176,9 +1167,15 @@ pub enum RatedRefreshOutcome {
     /// No candidate sample was supplied (`None`); caller may retain `current_rated`.
     Unavailable(OperatingPoint),
     /// An evaluated candidate violated ceiling, baseline, peak-clock, or VID invariants (for
-    /// example a warm VF curve requiring `> MAX_BOOST3_VOLTAGE_UV` at rated clocks). Callers MUST
-    /// NOT treat `current_rated` as verified and must force fail-closed P8 recovery.
-    Invalidated(NvStatus),
+    /// example a warm VF curve requiring `> MAX_BOOST3_VOLTAGE_UV` at rated clocks or requiring a
+    /// higher rail at `baseline` clocks). Callers MUST invalidate confirmed bounds and pass
+    /// `recovery_rated` and `required_baseline` to [`execute_fail_closed_step_down`] so an
+    /// undervolted pre-refresh baseline is never marked confirmed.
+    Invalidated {
+        err: NvStatus,
+        required_baseline: OperatingPoint,
+        recovery_rated: OperatingPoint,
+    },
 }
 
 /// Validate a candidate live rated operating point against the boot-time per-domain frequency
@@ -1187,8 +1184,9 @@ pub enum RatedRefreshOutcome {
 ///
 /// Distinguishes [`RatedRefreshOutcome::Unavailable`] (`candidate == None`) from
 /// [`RatedRefreshOutcome::Invalidated`] (an evaluated candidate that exceeds the ceiling or
-/// breaks baseline/VID invariants), so callers can force fail-closed P8 recovery instead of
-/// silently keeping a stale, potentially undervolted `current_rated`.
+/// breaks baseline/VID invariants), carrying `required_baseline` and `recovery_rated` so
+/// fail-closed recovery preserves any higher voltage requirement established at baseline clocks
+/// and refuses to confirm an undervolted baseline.
 pub fn select_refreshed_rated_point(
     current_rated: OperatingPoint,
     candidate: Option<OperatingPoint>,
@@ -1199,13 +1197,43 @@ pub fn select_refreshed_rated_point(
     let Some(live) = candidate else {
         return RatedRefreshOutcome::Unavailable(current_rated);
     };
+    let invalidated = |live_rail: Option<LogicRail>| {
+        // When a well-formed candidate touches or under-clocks `baseline` on any domain, fold its
+        // rail requirement into `required_baseline` and `recovery_rated` so `restore_baseline`
+        // returning the stale lower-voltage baseline is rejected rather than marked confirmed.
+        let touches_or_below_baseline = validate_operating_point(live)
+            && (live.clocks.gpc_khz <= baseline.clocks.gpc_khz
+                || live.clocks.xbar_khz <= baseline.clocks.xbar_khz
+                || live.clocks.sys_khz <= baseline.clocks.sys_khz);
+        let (required_baseline, recovery_rated) =
+            if touches_or_below_baseline && let Some(rail) = live_rail {
+                let baseline_rail = merge_rails(baseline.rail, rail);
+                (
+                    OperatingPoint {
+                        clocks: baseline.clocks,
+                        rail: baseline_rail,
+                    },
+                    OperatingPoint {
+                        clocks: current_rated.clocks,
+                        rail: merge_rails(current_rated.rail, baseline_rail),
+                    },
+                )
+            } else {
+                (baseline, current_rated)
+            };
+        RatedRefreshOutcome::Invalidated {
+            err: NvStatus::INVALID_ARGUMENT,
+            required_baseline,
+            recovery_rated,
+        }
+    };
     if !validate_operating_point(live)
         || slaves_exceed_gpc(live.clocks)
         || !clocks_at_or_below(live.clocks, peak_clocks)
         || !vid_valid(live.rail.target_uv)
         || !vid_valid(live.rail.minimum_uv)
     {
-        return RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT);
+        return invalidated(validate_operating_point(live).then_some(live.rail));
     }
     // Conservatively join the rail requirements (`max(target_uv)`, `max(minimum_uv)`) across both
     // incomparable directions (higher target / lower floor OR lower target / higher floor), then
@@ -1221,7 +1249,7 @@ pub fn select_refreshed_rated_point(
         || !vid_valid(merged.rail.target_uv)
         || !vid_valid(merged.rail.minimum_uv)
     {
-        return RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT);
+        return invalidated(Some(merged.rail));
     }
     RatedRefreshOutcome::Accepted(merged)
 }
@@ -2668,10 +2696,30 @@ mod tests {
             .unwrap();
         assert_eq!(ladder.get(ladder.len() - 1), Some(rated_3164));
 
-        // Descending-voltage equal-frequency plateau (Astra regression): rows 38 and 39 both
-        // report 3164 MHz at 900 mV then 840 mV (both >= LUT floors 830 mV and 840 mV). The
-        // plateau deduplicator must forward the minimum voltage (840 mV -> 843.75 mV) so the
-        // valid rated anchor is accepted rather than rejected on the higher leading row.
+        // Interior equal-frequency rows (< program.max_mhz) MUST NOT collapse to their minimum
+        // voltage (Grok regression):
+        // 1) Rows 29 and 30 both at exact 2430 MHz (790 mV then 820 mV) MUST store 825 mV (never 793.75 mV).
+        let mut same_freq_asc = status.clone();
+        same_freq_asc[off29 + 12..off29 + 14].copy_from_slice(&2430u16.to_le_bytes());
+        same_freq_asc[off29 + 16..off29 + 20].copy_from_slice(&790_000u32.to_le_bytes());
+        same_freq_asc[off30 + 12..off30 + 14].copy_from_slice(&2430u16.to_le_bytes());
+        same_freq_asc[off30 + 16..off30 + 20].copy_from_slice(&820_000u32.to_le_bytes());
+        ladder
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &same_freq_asc,
+                &test_regulator(),
+                rated_3164,
+                0,
+                950_000,
+            )
+            .unwrap();
+        let idx_sf = ladder.index_at_or_below(2_430_000).unwrap();
+        assert_eq!(ladder.get(idx_sf).unwrap().rail.target_uv, 825_000);
+        // 2) Rows 38 and 39 both at interior 3164 MHz (< program.max_mhz 3822) with 900 mV then
+        //    840 mV MUST fail closed (`INVALID_ARGUMENT`) rather than accepting 843.75 mV while
+        //    a 900 mV row exists at the rated frequency.
         let mut desc_plateau = status.clone();
         let off38 = 0x110 + 38 * 0xa0;
         let off39 = 0x110 + 39 * 0xa0;
@@ -2679,8 +2727,8 @@ mod tests {
         desc_plateau[off38 + 16..off38 + 20].copy_from_slice(&900_000u32.to_le_bytes());
         desc_plateau[off39 + 12..off39 + 14].copy_from_slice(&3164u16.to_le_bytes());
         desc_plateau[off39 + 16..off39 + 20].copy_from_slice(&840_000u32.to_le_bytes());
-        let n_desc = ladder
-            .populate_from_curve(
+        assert_eq!(
+            ladder.populate_from_curve(
                 &rom,
                 &fll_group,
                 &desc_plateau,
@@ -2688,10 +2736,9 @@ mod tests {
                 rated_3164,
                 0,
                 950_000,
-            )
-            .unwrap();
-        assert!(n_desc > ladder.rated_idx() + 1);
-        assert_eq!(ladder.rated_point(), Some(rated_3164));
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
 
         // Board-ceiling clipped rows must NOT inflate the ceiling rung's voltage (CodeRabbit
         // regression): on Tesla P4 ceiling (3062 MHz) with +152 MHz delta and vrel = 950 mV,
@@ -2892,7 +2939,7 @@ mod tests {
             RatedRefreshOutcome::Unavailable(current)
         );
         let faster = test_point(3_177_000, 862_500);
-        assert_eq!(
+        assert!(matches!(
             select_refreshed_rated_point(
                 current,
                 Some(faster),
@@ -2900,30 +2947,39 @@ mod tests {
                 baseline,
                 test_vid_grid_ok
             ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
-        );
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                ..
+            }
+        ));
         // Voltage above Boost 3.0 ceiling -> Invalidated (never silently returns old 843.75 mV);
         // caller invalidates confirmed bounds and forces fail-closed P8 recovery rather than
         // returning AlreadyAtRated.
         let over_volt = test_point(3_164_000, MAX_BOOST3_VOLTAGE_UV + 6_250);
-        assert_eq!(
-            select_refreshed_rated_point(
-                current,
-                Some(over_volt),
-                peak.clocks,
-                baseline,
-                test_vid_grid_ok
-            ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
-        );
+        let RatedRefreshOutcome::Invalidated {
+            err: NvStatus::INVALID_ARGUMENT,
+            required_baseline: ov_req_base,
+            recovery_rated: ov_rec_rated,
+        } = select_refreshed_rated_point(
+            current,
+            Some(over_volt),
+            peak.clocks,
+            baseline,
+            test_vid_grid_ok,
+        )
+        else {
+            panic!("expected Invalidated for over_volt");
+        };
+        assert_eq!(ov_req_base, baseline);
+        assert_eq!(ov_rec_rated, current);
         let mut over_cur = TrackedOperatingPoint::confirmed(current);
         over_cur.invalidate_confirmed_bounds();
         assert_eq!(
             execute_fail_closed_step_down(
                 &mut (),
                 &mut over_cur,
-                current,
-                baseline,
+                ov_rec_rated,
+                ov_req_base,
                 |_| false,
                 |_, _| unreachable!("invalidated state must escalate straight to P8"),
                 |_, _| unreachable!("invalidated state must escalate straight to P8"),
@@ -2936,7 +2992,7 @@ mod tests {
 
         // Off-grid VID target or minimum voltage -> Invalidated.
         let off_grid = test_point(3_164_000, 860_000);
-        assert_eq!(
+        assert!(matches!(
             select_refreshed_rated_point(
                 current,
                 Some(off_grid),
@@ -2944,11 +3000,14 @@ mod tests {
                 baseline,
                 test_vid_grid_ok
             ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
-        );
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                ..
+            }
+        ));
         let mut off_grid_min = warmer;
         off_grid_min.rail.minimum_uv = 781_251;
-        assert_eq!(
+        assert!(matches!(
             select_refreshed_rated_point(
                 current,
                 Some(off_grid_min),
@@ -2956,8 +3015,11 @@ mod tests {
                 baseline,
                 test_vid_grid_ok
             ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
-        );
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                ..
+            }
+        ));
 
         // Slave clock exceeding candidate GPC (even while <= boot peak slave) -> Invalidated.
         let xbar_over_gpc = OperatingPoint {
@@ -2968,7 +3030,7 @@ mod tests {
             },
             rail: warmer.rail,
         };
-        assert_eq!(
+        assert!(matches!(
             select_refreshed_rated_point(
                 current,
                 Some(xbar_over_gpc),
@@ -2976,8 +3038,11 @@ mod tests {
                 baseline,
                 test_vid_grid_ok
             ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
-        );
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                ..
+            }
+        ));
         let sys_over_gpc = OperatingPoint {
             clocks: FllClocks {
                 gpc_khz: 2_000_000,
@@ -2986,7 +3051,7 @@ mod tests {
             },
             rail: warmer.rail,
         };
-        assert_eq!(
+        assert!(matches!(
             select_refreshed_rated_point(
                 current,
                 Some(sys_over_gpc),
@@ -2994,13 +3059,16 @@ mod tests {
                 baseline,
                 test_vid_grid_ok
             ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
-        );
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                ..
+            }
+        ));
 
         // Per-domain slave bounds > peak.xbar/sys -> Invalidated.
         let mut bad_xbar = warmer;
         bad_xbar.clocks.xbar_khz = peak.clocks.xbar_khz + 1_000;
-        assert_eq!(
+        assert!(matches!(
             select_refreshed_rated_point(
                 current,
                 Some(bad_xbar),
@@ -3008,11 +3076,14 @@ mod tests {
                 baseline,
                 test_vid_grid_ok
             ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
-        );
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                ..
+            }
+        ));
         let mut bad_sys = warmer;
         bad_sys.clocks.sys_khz = peak.clocks.sys_khz + 1_000;
-        assert_eq!(
+        assert!(matches!(
             select_refreshed_rated_point(
                 current,
                 Some(bad_sys),
@@ -3020,13 +3091,16 @@ mod tests {
                 baseline,
                 test_vid_grid_ok
             ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
-        );
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                ..
+            }
+        ));
 
         // Zero clocks or invalid rail -> Invalidated.
         let mut zero_clk = warmer;
         zero_clk.clocks.gpc_khz = 0;
-        assert_eq!(
+        assert!(matches!(
             select_refreshed_rated_point(
                 current,
                 Some(zero_clk),
@@ -3034,11 +3108,14 @@ mod tests {
                 baseline,
                 test_vid_grid_ok
             ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
-        );
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                ..
+            }
+        ));
         let mut bad_rail = warmer;
         bad_rail.rail.target_uv = bad_rail.rail.minimum_uv - 6_250;
-        assert_eq!(
+        assert!(matches!(
             select_refreshed_rated_point(
                 current,
                 Some(bad_rail),
@@ -3046,12 +3123,15 @@ mod tests {
                 baseline,
                 test_vid_grid_ok
             ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
-        );
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                ..
+            }
+        ));
 
         // Downward refresh below baseline -> Invalidated; compatible downward refresh -> Accepted.
         let below_baseline = test_point(1_139_000, 862_500);
-        assert_eq!(
+        assert!(matches!(
             select_refreshed_rated_point(
                 current,
                 Some(below_baseline),
@@ -3059,8 +3139,11 @@ mod tests {
                 baseline,
                 test_vid_grid_ok,
             ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
-        );
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                ..
+            }
+        ));
         let compatible_downward = test_point(2_000_000, 862_500);
         assert_eq!(
             select_refreshed_rated_point(
@@ -3073,18 +3156,62 @@ mod tests {
             RatedRefreshOutcome::Accepted(compatible_downward)
         );
 
-        // Equal-clock higher-voltage refresh coinciding with baseline -> Invalidated.
+        // Equal-clock higher-voltage refresh coinciding with baseline (1215 MHz @ 862.5 mV vs
+        // baseline 1215 MHz @ 781.25 mV) -> Invalidated, AND carries `required_baseline` at
+        // 862.5 mV so `execute_fail_closed_step_down` refuses to confirm the old 781.25 mV
+        // baseline while accepting a re-validated 862.5 mV baseline (Astra regression).
         let eq_clk_warmer = test_point(baseline.clocks.gpc_khz, 862_500);
+        let RatedRefreshOutcome::Invalidated {
+            err: NvStatus::INVALID_ARGUMENT,
+            required_baseline: eq_req_base,
+            recovery_rated: eq_rec_rated,
+        } = select_refreshed_rated_point(
+            current,
+            Some(eq_clk_warmer),
+            peak.clocks,
+            baseline,
+            test_vid_grid_ok,
+        )
+        else {
+            panic!("expected Invalidated for eq_clk_warmer");
+        };
+        assert_eq!(eq_req_base.rail.target_uv, 862_500);
+        assert_eq!(eq_rec_rated.rail.target_uv, 862_500);
+        let mut cur_eq = TrackedOperatingPoint::confirmed(current);
+        cur_eq.invalidate_confirmed_bounds();
         assert_eq!(
-            select_refreshed_rated_point(
-                current,
-                Some(eq_clk_warmer),
-                peak.clocks,
-                baseline,
-                test_vid_grid_ok
+            execute_fail_closed_step_down(
+                &mut (),
+                &mut cur_eq,
+                eq_rec_rated,
+                eq_req_base,
+                |_| false,
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_| Ok(baseline),
             ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
+            FailClosedOutcome::Failed {
+                err: NvStatus::INVALID_LOCK_STATE,
+                clocks_lowered: false,
+            }
         );
+        assert!(!cur_eq.is_confirmed());
+        assert_eq!(
+            execute_fail_closed_step_down(
+                &mut (),
+                &mut cur_eq,
+                eq_rec_rated,
+                eq_req_base,
+                |_| false,
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_| Ok(eq_req_base),
+            ),
+            FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
+        );
+        assert_eq!(cur_eq, TrackedOperatingPoint::baseline(eq_req_base));
 
         // Incomparable rails (both directions) preserve max target & max minimum.
         let mut raised_floor_cur = current;
@@ -3148,7 +3275,7 @@ mod tests {
                 minimum_uv: 781_250,
             },
         };
-        assert_eq!(
+        assert!(matches!(
             select_refreshed_rated_point(
                 raised_floor_cur,
                 Some(high_target_base),
@@ -3156,8 +3283,11 @@ mod tests {
                 high_target_base,
                 test_vid_grid_ok,
             ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
-        );
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                ..
+            }
+        ));
 
         // Generation-gated `select_rated_operating_point`: stale gen1 ladder (3164 MHz @ 862.5 mV)
         // MUST be ignored in gen2 when `stored_rated` refreshed downward to 2000 MHz @ 843.75 mV.
@@ -3240,7 +3370,7 @@ mod tests {
         assert_eq!(peak_capped.rail, warmer.rail);
 
         // Malformed baseline -> Invalidated.
-        assert_eq!(
+        assert!(matches!(
             select_refreshed_rated_point(
                 current,
                 Some(warmer),
@@ -3248,8 +3378,11 @@ mod tests {
                 ZERO_POINT,
                 test_vid_grid_ok
             ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
-        );
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -3503,34 +3636,57 @@ mod tests {
         // `Invalidated`: callers MUST distrust `stored_rated`, invalidate tracked bounds, and
         // escalate directly to P8 baseline without attempting clocks-first rated recovery.
         let bad_downward = test_point(1_139_000, 862_500);
-        assert_eq!(
-            select_refreshed_rated_point(
-                stored_rated,
-                Some(bad_downward),
-                boot_peak.clocks,
-                p8_baseline,
-                test_vid_grid_ok,
-            ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
-        );
+        let RatedRefreshOutcome::Invalidated {
+            err: NvStatus::INVALID_ARGUMENT,
+            required_baseline: bd_req_base,
+            recovery_rated: bd_rec_rated,
+        } = select_refreshed_rated_point(
+            stored_rated,
+            Some(bad_downward),
+            boot_peak.clocks,
+            p8_baseline,
+            test_vid_grid_ok,
+        )
+        else {
+            panic!("expected Invalidated for bad_downward");
+        };
+        assert_eq!(bd_req_base.rail.target_uv, 862_500);
         let mut cur_invalid = TrackedOperatingPoint::confirmed(boosted);
         cur_invalid.invalidate_confirmed_bounds();
+        assert_eq!(
+            execute_fail_closed_step_down(
+                &mut (),
+                &mut cur_invalid,
+                bd_rec_rated,
+                bd_req_base,
+                |_| false,
+                |_, _| unreachable!("invalidated refresh must bypass direct rated step-down"),
+                |_, _| unreachable!("invalidated refresh must bypass FLL clocks-first recovery"),
+                |_, _| unreachable!("invalidated refresh must bypass rated voltage recovery"),
+                |_| Ok(p8_baseline),
+            ),
+            FailClosedOutcome::Failed {
+                err: NvStatus::INVALID_LOCK_STATE,
+                clocks_lowered: false,
+            }
+        );
+        assert!(!cur_invalid.is_confirmed());
         let inv_out = execute_fail_closed_step_down(
             &mut (),
             &mut cur_invalid,
-            stored_rated,
-            p8_baseline,
+            bd_rec_rated,
+            bd_req_base,
             |_| false,
-            |_, _| unreachable!("invalidated refresh must bypass direct rated step-down"),
-            |_, _| unreachable!("invalidated refresh must bypass FLL clocks-first recovery"),
-            |_, _| unreachable!("invalidated refresh must bypass rated voltage recovery"),
-            |_| Ok(p8_baseline),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_| Ok(bd_req_base),
         );
         assert_eq!(
             inv_out,
             FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
         );
-        assert_eq!(cur_invalid, TrackedOperatingPoint::baseline(p8_baseline));
+        assert_eq!(cur_invalid, TrackedOperatingPoint::baseline(bd_req_base));
 
         // Compatible downward refresh (2000 MHz >= 1215 MHz baseline) is accepted and also
         // recovers cleanly with the original P8 baseline (both direct and baseline fallback).
@@ -4473,7 +4629,7 @@ mod tests {
             ),
             FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
         );
-        assert_eq!(
+        assert!(matches!(
             select_refreshed_rated_point(
                 rated,
                 Some(rated),
@@ -4481,8 +4637,11 @@ mod tests {
                 bad_slave_restored,
                 test_vid_grid_ok,
             ),
-            RatedRefreshOutcome::Invalidated(NvStatus::INVALID_ARGUMENT)
-        );
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                ..
+            }
+        ));
 
         // Post-`set_rated_voltage`-failure transport-dead -> retry when transport recovers:
         // must NOT return `AlreadyAtRated` (even though `upper_bound.clocks == rated.clocks`)

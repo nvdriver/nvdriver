@@ -4,7 +4,7 @@ use super::{
     gp107_clock_domains::ClockDomains,
     gp107_clock_fll::{self, LUT_POINTS},
     gp107_clock_points::{evaluated_point_with_kind, VfPair},
-    gp107_clock_programs::{ClockPrograms, VfSource},
+    gp107_clock_programs::{ClockPrograms, VfProgram, VfSource},
     gp107_clock_pstate::{ClockBounds, ClockPstates, Pstate},
     gp107_clock_vfe::ClockVfe,
     gp107_voltage::ThermalVid,
@@ -138,7 +138,7 @@ pub(crate) fn visit_validated_vf_points(
     programs: &ClockPrograms<'_>,
     status: &[u8],
     domain_index: u8,
-    mut on_point: impl FnMut(u8, VfPair, Option<u32>) -> Result<(), NvStatus>,
+    mut on_point: impl FnMut(&VfProgram, VfPair, Option<u32>) -> Result<(), NvStatus>,
 ) -> Result<(), NvStatus> {
     let (first, last) = domains
         .domains()
@@ -176,7 +176,7 @@ pub(crate) fn visit_validated_vf_points(
             if point.frequency_mhz <= program.min_mhz || point.frequency_mhz > program.max_mhz {
                 continue;
             }
-            on_point(program.program_index, point, expected_uv)?;
+            on_point(&program, point, expected_uv)?;
         }
         Ok(())
     })
@@ -196,7 +196,8 @@ fn point_at_or_above(
         programs,
         status,
         domain_index,
-        |program_index, point, expected_uv| {
+        |program, point, expected_uv| {
+            let program_index = program.program_index;
             if point.frequency_mhz >= requested_mhz {
                 // FLL V/F points are indexed by voltage (`LUT_MIN_UV + step * LUT_STEP_UV`):
                 // the PMU quantizes the requested voltage upward onto the regulator PWM grid.

@@ -157,7 +157,8 @@ impl<'a> ClockPrograms<'a> {
 
     /// Visit every master program interval `(program_index, min_mhz, max_mhz)` for `domain_index`,
     /// including programs whose VFE index is `0xff` (which emit no VF points but still define a
-    /// frequency interval and slave ratios).
+    /// frequency interval and slave ratios). Separate from [`Self::visit_vf_programs`] because
+    /// that path walks all domains to allocate class 0x05 VF point ranges and skips `VFE=0xff`.
     pub(crate) fn visit_master_program_intervals(
         &self,
         domains: &ClockDomains<'_>,
