@@ -61,6 +61,9 @@ void nv_rs_idle_system_sleep(bool begin);
 
 /* For the runtime PM callbacks of pci_driver.c: whether this suspend is an idle sleep, and that the GPU is back. */
 bool nv_rs_idle_is_sleep(struct pci_dev *pdev);
+/* Around the restart worker's look at a GPU and its restart of it: no idle attempt runs meanwhile. */
+void nv_rs_idle_restart_lock(void);
+void nv_rs_idle_restart_unlock(void);
 bool nv_rs_idle_restart_wanted(struct pci_dev *pdev); /* false: an idle sleep that lost nothing, which the worker leaves */
 void nv_rs_idle_restart_due(struct pci_dev *pdev); /* its state is lost: the restart worker has to restart it */
 bool nv_rs_idle_was_taken(struct pci_dev *pdev);
@@ -87,6 +90,8 @@ static inline void nv_rs_idle_fault(u32 gpu_id) { (void)gpu_id; }
 static inline void nv_rs_idle_register_kms_blockers(u32 (*fn)(u32 gpu_id)) { (void)fn; }
 static inline void nv_rs_idle_system_sleep(bool begin) { (void)begin; }
 static inline void nv_rs_idle_restarted(struct pci_dev *pdev, bool back) { (void)pdev; (void)back; }
+static inline void nv_rs_idle_restart_lock(void) { }
+static inline void nv_rs_idle_restart_unlock(void) { }
 static inline bool nv_rs_idle_restart_wanted(struct pci_dev *pdev) { (void)pdev; return true; }
 static inline void nv_rs_idle_restart_due(struct pci_dev *pdev) { (void)pdev; }
 #endif

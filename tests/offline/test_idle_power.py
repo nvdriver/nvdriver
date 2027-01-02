@@ -236,6 +236,8 @@ static void probe_other(void)
     assert(g->pci == &other_pci);
 }
 static void touch(void) { nv_rs_idle_fault(7); }
+/* the restart worker cannot act on the GPU meanwhile */
+static void settling_locked(void) { assert(nv_rs_idle_attempt_lock == 1); }
 static u64 takes_at_get;
 static void count_takes(void) { takes_at_get = g->takes.v; }
 static void kms_call(void) { nv_rs_idle_put_all(nv_rs_idle_get(7)); }
@@ -265,7 +267,9 @@ int main(void)
     look(1);
     awake_with(2);
     assert(!nv_rs_idle_map_begin(7, &taken) && !taken);
+    while_settling = settling_locked;
     look(1);
+    while_settling = NULL;
     asleep_now();
     assert(nv_rs_idle_status(7, &status) && status.asleep && status.sleeps == 1);
     taken = nv_rs_idle_get_all();

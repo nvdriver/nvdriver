@@ -73,6 +73,9 @@ static DEFINE_SPINLOCK(nv_rs_idle_lock);
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_idle_users_wq);
 static atomic_t nv_rs_idle_count;
 static DEFINE_MUTEX(nv_rs_idle_kms_lock);
+/* An attempt and the restart worker's look at a GPU that sleeps do not run together: the worker would un-pause the
+ * mappings that the attempt takes away. Neither holds it for the other's callbacks that take device_lock(). */
+static DEFINE_MUTEX(nv_rs_idle_attempt_lock);
 static u32 (*nv_rs_idle_kms_blockers)(u32 gpu_id);
 
 static bool nv_rs_idle_is(const struct nv_rs_idle_gpu *g, const struct pci_dev *pdev)
@@ -160,6 +163,13 @@ static void nv_rs_idle_try(struct nv_rs_idle_gpu *g, u64 activity)
         nv_rs_modeset_notify_resume(g->gpu_id);
 }
 
+static void nv_rs_idle_attempt(struct nv_rs_idle_gpu *g, u64 activity)
+{
+    mutex_lock(&nv_rs_idle_attempt_lock);
+    nv_rs_idle_try(g, activity);
+    mutex_unlock(&nv_rs_idle_attempt_lock);
+}
+
 static void nv_rs_idle_queue_look(struct nv_rs_idle_gpu *g)
 {
     if (!READ_ONCE(g->stopping))
@@ -182,7 +192,7 @@ static void nv_rs_idle_look_fn(struct work_struct *work)
         if (READ_ONCE(g->notify) && !READ_ONCE(g->restarting) && !(g->blockers & NV_RS_IDLE_BLOCK_UNSUPPORTED))
             nv_rs_idle_resumed(g->pdev, true); /* after a restart that failed, an open started it */
         if (nv_rs_idle_observe(g->policy, activity, g->blockers))
-            nv_rs_idle_try(g, activity);
+            nv_rs_idle_attempt(g, activity);
         pm_runtime_put_noidle(&g->pdev->dev);
         pm_request_idle(&g->pdev->dev);
     }
@@ -208,7 +218,19 @@ bool nv_rs_idle_is_sleep(struct pci_dev *pdev)
     return g && READ_ONCE(g->sleeping);
 }
 
-/* Whether the restart worker has to act on the GPU: not while it is in an idle sleep that lost nothing. */
+/* The restart worker holds this from its look at a GPU until it has acted on it, so no attempt starts meanwhile. */
+void nv_rs_idle_restart_lock(void)
+{
+    mutex_lock(&nv_rs_idle_attempt_lock);
+}
+
+void nv_rs_idle_restart_unlock(void)
+{
+    mutex_unlock(&nv_rs_idle_attempt_lock);
+}
+
+/* Whether the restart worker has to act on the GPU: not while it is in an idle sleep that lost nothing. Under
+ * nv_rs_idle_restart_lock(), so an attempt cannot begin between this look and the restart. */
 bool nv_rs_idle_restart_wanted(struct pci_dev *pdev)
 {
     struct nv_rs_idle_gpu *g = nv_rs_idle_find(pdev);

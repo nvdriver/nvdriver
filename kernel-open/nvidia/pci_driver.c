@@ -1412,7 +1412,9 @@ static int nv_rs_pm_restart_one(struct device *dev, void *blocked)
 
     device_lock(dev);
     owner = pci_get_drvdata(pdev);
-    /* The worker visits every GPU: an idle sleep that lost nothing stays asleep until a use wakes it. */
+    /* The worker visits every GPU: an idle sleep that lost nothing stays asleep until a use wakes it. The look and the
+     * restart are under the idle sleep's lock, so an idle attempt does not start on the GPU meanwhile. */
+    nv_rs_idle_restart_lock();
     if (owner && nv_rs_idle_restart_wanted(pdev)) {
         if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)) ? !nv_rs_pm_restart_asleep(dev, pdev, owner)
                                                         : !nv_rs_pm_restart_blocked(dev, owner, false))
@@ -1421,6 +1423,7 @@ static int nv_rs_pm_restart_one(struct device *dev, void *blocked)
             nv_rs_idle_restarted(pdev, !nv_rs_gpu_pm_has_resume_failed(nv_rs_gpu_owner_state(owner)));
         nv_rs_gate_open(dev);
     }
+    nv_rs_idle_restart_unlock();
     device_unlock(dev);
     return 0;
 }

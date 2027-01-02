@@ -520,6 +520,7 @@ struct mock_state {
     int pm_notifier_unreg_calls;
 
     struct pci_dev *iter_dev;
+    struct pci_dev *iter_dev2; /* visited after iter_dev */
     struct delayed_work *queued_dwork;
     struct delayed_work *last_dwork;
     unsigned long queued_delay;
@@ -810,9 +811,9 @@ void put_device(struct device *dev) { (void)dev; }
 int driver_for_each_device(struct device_driver *drv, struct device *start, void *data,
                            int (*fn)(struct device *dev, void *data)) {
     (void)drv; (void)start;
-    if (!M.iter_dev)
-        return 0;
-    return fn(&M.iter_dev->dev, data);
+    if (M.iter_dev)
+        fn(&M.iter_dev->dev, data);
+    return M.iter_dev2 ? fn(&M.iter_dev2->dev, data) : 0;
 }
 
 int pci_register_driver(struct pci_driver *drv)
@@ -1253,19 +1254,22 @@ bool nv_rs_ga10x_sleep_outgrown(u32 gpu_id) { (void)gpu_id; return M.sleep_outgr
 int param_get_int(char *buffer, const struct kernel_param *kp) { (void)buffer; (void)kp; return 0; }
 bool nv_rs_ga10x_sleep_end(u32 gpu_id) { (void)gpu_id; return M.sleep_end_ok; }
 /* idle_power.c, which tests/offline/test_idle_power.py tests */
-static struct { int restarted, entered, armed, disarmed, resumed, sleep_begin, sleep_end; unsigned int failed; bool sleeping, restarting, taken, back; } I;
+static struct { int restarted, entered, armed, disarmed, resumed, sleep_begin, sleep_end, locks, unlocks; unsigned int failed; bool sleeping, restarting, taken, back; struct pci_dev *sleep_dev; } I;
+void nv_rs_pm_restart_soon(void);
 int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_id) {
     (void)pdev; (void)owner; (void)gpu_id;
     I.armed++;
     return 0;
 }
 void nv_rs_idle_disarm(struct pci_dev *pdev) { (void)pdev; I.disarmed++; }
-bool nv_rs_idle_is_sleep(struct pci_dev *pdev) { (void)pdev; return I.sleeping; }
+bool nv_rs_idle_is_sleep(struct pci_dev *pdev) { return I.sleeping && (!I.sleep_dev || pdev == I.sleep_dev); }
+void nv_rs_idle_restart_lock(void) { I.locks++; }
+void nv_rs_idle_restart_unlock(void) { I.unlocks++; }
 void nv_rs_idle_resumed(struct pci_dev *pdev, bool back) { (void)pdev; I.resumed++; I.back = back; I.sleeping = false; I.failed = 0; }
 void nv_rs_idle_entered(struct pci_dev *pdev) { (void)pdev; I.entered++; }
 bool nv_rs_idle_was_taken(struct pci_dev *pdev) { (void)pdev; return I.taken; }
 void nv_rs_idle_restarted(struct pci_dev *pdev, bool back) { (void)pdev; I.restarted++; I.back = back; I.restarting = false; }
-bool nv_rs_idle_restart_wanted(struct pci_dev *pdev) { (void)pdev; return !I.sleeping || I.restarting; }
+bool nv_rs_idle_restart_wanted(struct pci_dev *pdev) { return !nv_rs_idle_is_sleep(pdev) || I.restarting; }
 void nv_rs_idle_restart_due(struct pci_dev *pdev) { (void)pdev; I.restarting = true; }
 unsigned int nv_rs_idle_wake_failed(struct pci_dev *pdev) { (void)pdev; return ++I.failed; }
 void nv_rs_idle_system_sleep(bool begin) { if (begin) I.sleep_begin++; else I.sleep_end++; }
@@ -1462,22 +1466,57 @@ static void test_idle_sleep(void)
     I.sleeping = false;
 
     /* The restart worker visits every GPU. An idle sleep that lost nothing is left asleep, and one whose state is lost
-     * is restarted. */
+     * is restarted. The worker runs the recorded callback, as a restart queued for later does. */
     reset_mock();
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
     M.iter_dev = &pdev;
     M.ga10x_asleep = true;
     I.sleeping = true;
+    I.restarting = false;
     I.restarted = 0;
-    nv_rs_pm_restart_fn(NULL);
+    I.locks = I.unlocks = 0;
+    nv_rs_pm_restart_soon();
+    assert(M.queued_dwork != NULL);
+    struct delayed_work *worker = M.queued_dwork;
+    M.queued_dwork = NULL;
+    worker->work.func(&worker->work);
     assert(I.restarted == 0 && M.ga10x_asleep && M.sleep_restore_calls == 0);
+    assert(I.locks == 1 && I.unlocks == 1);
     nv_rs_idle_restart_due(&pdev);
     assert(nv_rs_idle_restart_wanted(&pdev) && I.restarting);
     M.iter_dev = NULL;
     M.ga10x_asleep = false;
     I.sleeping = false;
     I.restarting = false;
+
+    /* With a second GPU, which no program has armed and which is not in a sleep: the worker visits both, and leaves
+     * the GPU that is in an idle sleep alone. */
+    struct pci_dev other;
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    init_test_pdev(&other, &bus);
+    pci_set_drvdata(&other, NULL);
+    M.iter_dev = &other;
+    M.iter_dev2 = &pdev;
+    M.ga10x_asleep = true;
+    I.sleeping = true;
+    I.sleep_dev = &pdev;
+    I.restarting = false;
+    I.restarted = 0;
+    I.locks = I.unlocks = 0;
+    nv_rs_pm_restart_soon();
+    assert(M.queued_dwork != NULL);
+    worker = M.queued_dwork;
+    M.queued_dwork = NULL;
+    worker->work.func(&worker->work);
+    assert(I.restarted == 0 && M.ga10x_asleep && M.sleep_restore_calls == 0 && I.sleeping);
+    assert(I.locks == 2 && I.unlocks == 2); /* one look for each GPU */
+    M.iter_dev = M.iter_dev2 = NULL;
+    M.ga10x_asleep = false;
+    I.sleeping = false;
+    I.sleep_dev = NULL;
 }
 
 static void test_pmops_prepare(void)
