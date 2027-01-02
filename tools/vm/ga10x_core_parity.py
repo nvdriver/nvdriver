@@ -878,6 +878,17 @@ def skip_if_unsupported(note, missing):
     return note
 
 
+def nvml_bus_id(pci):
+    busid = pci.busId.decode()
+    # NVML supplies the PCI function only in busId. Cross-check the other fields before
+    # using this address to select a sysfs or procfs entry (four or eight domain digits).
+    slot = f"{pci.domain:04x}:{pci.bus:02x}:{pci.device:02x}"
+    address = re.fullmatch(r"(?:0000)?([0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f])\.[0-7]", busid.lower())
+    if not address or address[1] != slot or pci.pciDeviceId & 0xFFFF != 0x10DE:
+        raise RuntimeError(f"bad PCI info busId={busid!r} pciDeviceId={pci.pciDeviceId:#x}")
+    return busid
+
+
 def check_nvml_identity(nv, st):
     name = nv.string("nvmlDeviceGetName")
     if not name:
@@ -887,13 +898,7 @@ def check_nvml_identity(nv, st):
         raise RuntimeError(f"UUID {uuid!r} does not start with GPU-")
     pci = NvmlPci()
     nv.call("nvmlDeviceGetPciInfo_v3", nv.h, ctypes.byref(pci))
-    busid = pci.busId.decode()
-    # NVML supplies the PCI function only in busId. Cross-check the other fields before
-    # using this address to select a sysfs or procfs entry (four or eight domain digits).
-    slot = f"{pci.domain:04x}:{pci.bus:02x}:{pci.device:02x}"
-    address = re.fullmatch(r"(?:0000)?([0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f])\.[0-7]", busid.lower())
-    if not address or address[1] != slot or pci.pciDeviceId & 0xFFFF != 0x10DE:
-        raise RuntimeError(f"bad PCI info busId={busid!r} pciDeviceId={pci.pciDeviceId:#x}")
+    busid = nvml_bus_id(pci)
     b = ctypes.create_string_buffer(80)
     nv.call("nvmlSystemGetDriverVersion", b, ctypes.c_uint(80))
     drv = b.value.decode()
