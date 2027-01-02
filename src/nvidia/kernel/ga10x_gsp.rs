@@ -33,6 +33,10 @@ use nv_rs_core::gpu::gsp_sequencer::Command;
 use nv_rs_core::gpu::timer::init as timer_init;
 use nv_rs_core::gpu::{gsp_gmc, gsp_xid, kchan, msgq_gmc};
 
+// `gsp_boot_dump=1` lines; a child module for the private state of `Ga10xGsp`
+#[path = "gsp_boot_dump.rs"]
+mod gsp_boot_dump;
+
 unsafe extern "C" {
     fn nv_rs_gsp_strict_enabled() -> bool;
     fn nv_rs_gsp_bar2_window_param() -> u32;
@@ -1564,6 +1568,12 @@ pub(crate) struct Ga10xGsp {
     /// `gsp_strict=1` (read once when the boot starts) on the GMCAPI path: failures stock RM only logs are fatal
     /// (an OOMRPT region that cannot be set up).
     strict: bool,
+    /// A GMCAPI falcon request of GSP-RM failed this boot (SD-1818). Its mailbox bit then looks like a suspend, so the
+    /// suspend is not confirmed, whatever `strict` says.
+    falcon_failed: bool,
+    /// `gsp_boot_dump=1` (read once when the boot starts) on the GMCAPI path: `NVRS-OURDUMP` lines, see
+    /// [`gsp_boot_dump`].
+    boot_dump: bool,
     /// 615: `ucodes_ga10x.bin` under its radix3 table (`GSP_ARGUMENTS_CACHED.bindataArgs`).
     ucodes_radix3: Radix3,
     ucodes_len: u64,
@@ -6002,15 +6012,17 @@ impl Ga10xGsp {
     /// `kgspExecuteCoreResume_TU102` (580: sequencer op `CORE_RESUME`; 615: the end of `EXEC_HS_BINARY`): GSP reset
     /// into RISC-V, LibOS arguments in its mailboxes, SEC2 started to reload GSP-RM, wait for
     /// `NV_PGC6_BSI_SECURE_SCRATCH_14_BOOT_STAGE_3_HANDOFF`, SEC2 mailbox0 must be 0, `FALCON_OS` = the bootloader's
-    /// `appVersion` (0), RISC-V active. The RM status is [`gsp_gmc::core_resume_status`]'s.
+    /// `appVersion` (0), RISC-V active. Returns the errno the 580 sequencer reports (ETIMEDOUT only for a reload that
+    /// did not complete, else EIO, as before) and the RM status, [`gsp_gmc::core_resume_status`]'s.
     #[inline(never)]
-    fn core_resume(&mut self, timeout_us: u64) -> Result<(), u32> {
+    fn core_resume(&mut self, timeout_us: u64) -> Result<(), (i32, u32)> {
         self.reset_riscv().map_err(|e| {
-            if e == ETIMEDOUT {
+            let status = if e == ETIMEDOUT {
                 NV_ERR_TIMEOUT
             } else {
                 nv_rs_core::rmapi::status::NOT_READY.0
-            }
+            };
+            (e, status)
         })?;
         self.fwr(GSP, 0x040, self.libos.addr() as u32);
         self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
@@ -6033,7 +6045,8 @@ impl Ga10xGsp {
             // FALCON_OS: 580's kgspExecuteSequencerCommand_GA102, and 615's kgspExecuteCoreResume_TU102 on every chip
             self.fwr(GSP, 0x080, 0);
         }
-        gsp_gmc::core_resume_status(reloaded, mailbox0, reloaded && mailbox0 == 0 && self.riscv_active())
+        let status = gsp_gmc::core_resume_status(reloaded, mailbox0, reloaded && mailbox0 == 0 && self.riscv_active());
+        status.map_err(|s| (if reloaded { EIO } else { ETIMEDOUT }, s))
     }
 
     /// `kflcnResetIntoRiscv_HAL`.
@@ -6131,13 +6144,7 @@ impl Ga10xGsp {
                     counts[3] += 1;
                 }
                 Command::CoreResume => {
-                    self.core_resume(2_000_000).map_err(|status| {
-                        if status == NV_ERR_TIMEOUT {
-                            ETIMEDOUT
-                        } else {
-                            EIO
-                        }
-                    })?;
+                    self.core_resume(2_000_000).map_err(|(errno, _)| errno)?;
                     counts[3] += 1;
                 }
             }
@@ -6255,6 +6262,7 @@ impl Ga10xGsp {
         self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n]);
         // SAFETY: no arguments; reads a module parameter.
         self.strict = self.gmc && unsafe { nv_rs_gsp_strict_enabled() };
+        self.falcon_failed = false;
         if self.gmc {
             // GMCAPI: Booters follow the profile's [`BooterSet`]. GSP-RM still comes from the
             // profile's FirmwareSet paths.
@@ -7015,8 +7023,9 @@ impl Ga10xGsp {
     /// The part of `kgspBootstrap_TU102` that a boot and a resume share: Booter Load with the address of `GspFwWprMeta`
     /// or `GspFwSRMeta`, then the check that GSP-RM runs.
     #[inline(never)]
-    fn booter_load(&mut self, meta: u64) -> Result<(), i32> {
+    fn booter_load(&mut self, meta: u64, phase: gsp_boot_dump::BooterPhase) -> Result<(), i32> {
         let (m0, m1) = self.run(0, SEC2, meta as u32, Some((meta >> 32) as u32))?;
+        self.boot_dump_booter_result(phase, m0, m1);
         if m0 != 0 {
             self.error(
                 b"booter-load: mailbox (mbox0, mbox1)\0",
@@ -7285,6 +7294,7 @@ impl Ga10xGsp {
             self.wait_gfw_boot_and_set_time()?;
             self.run_ad10x_scrubber_if_needed()?;
             self.fwsec_frts()?;
+            self.boot_dump_pre_booter(meta_dma);
             self.launch_reached = true;
             self.reset_riscv().map_err(|e| {
                 self.error(b"GSP reset into RISC-V\0", e as u64, 0, 0, 0);
@@ -7294,7 +7304,7 @@ impl Ga10xGsp {
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
             // Read-only Ada RECONF TPC diagnostic probe + opt-in PLM-guarded Phase 1 arm right before booter_load.
             self.probe_and_arm_ada_tpc(now_ns());
-            if let Err(e) = self.booter_load(meta_dma) {
+            if let Err(e) = self.booter_load(meta_dma, gsp_boot_dump::BooterPhase::Cold) {
                 self.finish_ada_tpc_ovr();
                 return Err(e);
             }
@@ -8114,7 +8124,7 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
         }
     }
     fn core_resume(&mut self) -> Result<(), u32> {
-        self.0.core_resume(GPU_TIMEOUT_US)
+        self.0.core_resume(GPU_TIMEOUT_US).map_err(|(_, status)| status)
     }
 }
 
@@ -8528,13 +8538,19 @@ impl Ga10xGsp {
         )
     }
 
-    /// stock divergence SD-1818: stock logs the failure and relies on RPC timeouts. Stop immediately because the core
-    /// may still be suspended, leaving RPCs waiting under the RM lock and the sleep mailbox bit ambiguous.
+    /// stock divergence SD-1818 (`gsp_strict=1`): stock logs the failure and relies on RPC timeouts. With strict the
+    /// transport stops at once, because the core may still be suspended, leaving RPCs waiting under the RM lock and the
+    /// sleep mailbox bit ambiguous. By default the transport stays up, as stock's does.
     #[cold]
     fn failed_falcon_request(&mut self, what: &'static [u8], value: u32) -> Result<(), i32> {
         self.error(what, u64::from(value), u64::from(self.frd(GSP, 0x040)), u64::from(self.frd(SEC2, 0x040)), 0);
         self.dump(b"gmc: GMCAPI falcon request\0");
-        self.error(b"gmc: GSP-RM transport stopped after a failed falcon request\0", 0, 0, 0, 0);
+        self.falcon_failed = true;
+        if !self.strict {
+            self.note(b"gmc: GMCAPI falcon request failed, transport kept (gsp_strict=0, as stock)\0", 0, 0, 0, 0);
+            return Ok(());
+        }
+        self.error(b"gmc: GSP-RM transport stopped after a failed falcon request (gsp_strict=1)\0", 0, 0, 0, 0);
         self.running = false;
         Err(ENODEV)
     }
@@ -9006,6 +9022,9 @@ impl Ga10xGsp {
         let (_, stat) = Self::stat_queue_offset_gmc();
         let end = now_ns() + STATUS_LINK_TIMEOUT_US * 1000;
         let mut hdr = [0u8; msgq_gmc::TX_HEADER_BYTES];
+        // once a second from here: a slow pre-Booter phase must not show as time spent waiting
+        self.boot_dump_scalar(c"INITDONE.t0_ns", t0);
+        let mut last_wait_dump = now_ns();
         loop {
             self.shm.read(&mut self.dma, stat, &mut hdr)?;
             let their = msgq_gmc::TxHeader::from_bytes(&hdr).unwrap_or_default();
@@ -9020,7 +9039,12 @@ impl Ga10xGsp {
             if r == 0 {
                 break;
             }
-            if now_ns() > end {
+            let now = now_ns();
+            if now.saturating_sub(last_wait_dump) >= NS_PER_S {
+                self.boot_dump_initdone(t0, gsp_boot_dump::InitDone::Waiting);
+                last_wait_dump = now;
+            }
+            if now > end {
                 self.error(
                     b"gmc: status queue not linked within 4 s (msgqRxLink, version, size, msgCount)\0",
                     r as u64,
@@ -9035,6 +9059,7 @@ impl Ga10xGsp {
             }
             sleep_us(10);
         }
+        self.boot_dump_initdone(t0, gsp_boot_dump::InitDone::Linked);
         self.note(
             b"gmc: status queue linked (ms after booter-load, msgCount)\0",
             (now_ns() - t0) / 1_000_000,
@@ -9228,9 +9253,9 @@ impl Ga10xGsp {
             // GSP-RM marked fatal, before this pass or by a record it drained, or the GPU gone, also after the mailbox
             // was read: no reply-dependent wait, and no suspend that a save can follow. Stock's `_kgspRpcDrainEvents`
             // takes the condition before `_kgspRpcSanityCheck` looks (stock divergence SD-311)
-            if self.rpc_refused() {
+            if self.rpc_refused() || self.falcon_failed {
                 self.note(
-                    b"gmc: GSP-RM fatal or GPU gone: suspend not waited for (mailbox0)\0",
+                    b"gmc: GSP-RM fatal, GPU gone or a falcon request failed: suspend not waited for (mailbox0)\0",
                     u64::from(self.frd(GSP, 0x040)),
                     0,
                     0,
@@ -11716,6 +11741,8 @@ pub(crate) fn boot(
     if let Some(msg) = gsp_abi_override_note(g.gmc, crate::gsp_bringup::gsp_abi()) {
         note(pci, msg, 0, 0, 0, 0);
     }
+    g.boot_dump = g.gmc && gsp_boot_dump::param_enabled();
+    g.boot_dump_start();
     // refused before the DMA context and bus mastering, so the refusal leaves the device as it was
     let (boot0, boot42) = (g.regs.rd(0), g.regs.rd(0xa00));
     let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot0, boot42);

@@ -689,7 +689,7 @@ mod attach {
     pub(crate) struct Ga10xGsp {
         pci: *mut c_void, regs: Regs, dma: LinuxDma, dma_open: bool, bus_master: BootBusMaster,
         fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage, sysmem_flush_programmed: bool,
-        gmc: bool, launch_reached: bool, suspend_gen: u64,
+        gmc: bool, boot_dump: bool, launch_reached: bool, suspend_gen: u64,
         parked: fw::Parked, park_buf: Option<Box<[u8]>>, owed_ctrl: OwedReply,
         answered: Option<u32>,
     }
@@ -698,8 +698,11 @@ mod attach {
         assert_eq!(bytes, core::mem::size_of::<Ga10xGsp>());
         Heap::<Ga10xGsp>::allocate().cast()
     }
+    // the boot dump (kernel/gsp_boot_dump.rs) only prints; it stays off here
+    mod gsp_boot_dump { pub fn param_enabled() -> bool { false } }
     impl Ga10xGsp {
         fn begin_provenance(&mut self) {}
+        fn boot_dump_start(&self) {}
         @NEW_INTO@
         @READ_REG@
         @SETUP_SYSMEM_FLUSH@
