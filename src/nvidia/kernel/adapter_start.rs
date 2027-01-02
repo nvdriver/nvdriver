@@ -4316,8 +4316,7 @@ where
 }
 
 /// Registers the Pascal cold PCI IRQ owner unless the GP102 events module will replace it for
-/// this activation: `gp102_events` then owns the GPU's single MSI vector and both the
-/// `PFIFO | PGRAPH` stall bank and non-stall sources (`gp102_events::replaces_cold_irq_owner`).
+/// this activation. Either event bit claims the single MSI vector when policy permits it.
 /// Two owners cannot both enable MSI on the same function: Linux warns when MSI is already
 /// enabled and refuses the second allocation with -EINVAL.
 /// Stock divergence SD-5577: stock registers the Pascal cold owner on every GP102 activation.
@@ -4330,7 +4329,7 @@ fn pascal_cold_irq_registration_required(
         return false;
     }
     !(profile_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
-        && crate::gp102_events::replaces_cold_irq_owner(pci))
+        && crate::gp102_events::claims_runtime_msi(pci))
 }
 
 /// Maps a failed all-bank PMC mask to the errno the Pascal IRQ fallback returns.
@@ -10031,11 +10030,7 @@ mod pm_verify_tests {
         );
     }
 
-    /// A GP102 whose runtime events claim MSI and own the `PFIFO | PGRAPH` stall bank (bit 1)
-    /// replaces the cold Pascal IRQ owner, so the two owners cannot both enable MSI on the same
-    /// function. Other Pascal chips (GP100, GP104) and a GP102 with events disabled, non-stall
-    /// only, or MSI excluded keep the cold owner; non-stall-only mode then skips the events
-    /// vector so the cold owner keeps the function's single MSI allocation.
+    /// Either GP102 event bit claims MSI exclusively when policy permits it.
     #[test]
     fn gp102_events_msi_claim_displaces_only_the_gp102_cold_irq_owner() {
         unsafe extern "C" {
@@ -10058,9 +10053,8 @@ mod pm_verify_tests {
             assert!(!super::pascal_cold_irq_registration_required(ChipId::Gm107, pci));
             fixture_gp102_events_set(2);
             assert!(!super::pascal_cold_irq_registration_required(ChipId::Gp102, pci));
-            // Non-stall only keeps the cold owner and skips the events vector.
             fixture_gp102_events_set(1);
-            assert!(super::pascal_cold_irq_registration_required(ChipId::Gp102, pci));
+            assert!(!super::pascal_cold_irq_registration_required(ChipId::Gp102, pci));
             fixture_gp102_events_set(0);
             assert!(super::pascal_cold_irq_registration_required(ChipId::Gp102, pci));
             fixture_gp102_events_set(3);

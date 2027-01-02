@@ -75,8 +75,7 @@ pub mod mode {
 /// Bring-up notes `0x4c47_03d0..0x4c47_03df` (separate from GP100's `0x4c47_03e0..0x4c47_03f0`).
 pub mod note {
     /// Start result: 0 armed; `0x8000_0000 | -errno` for a failure; 1 off (parameter or
-    /// `EnableMSI` excludes MSI); 2 nothing to enable (no GR / LCE bit decoded); 3 no free entry;
-    /// 4 off (non-stall only: the cold IRQ owner keeps the function's single MSI vector).
+    /// `EnableMSI` excludes MSI); 2 nothing to enable (no GR / LCE bit decoded); 3 no free entry.
     pub const START: u32 = 0x4c47_03d0;
     pub const NONSTALL_MASK: u32 = 0x4c47_03d1;
     pub const STALL_MASK: u32 = 0x4c47_03d2;

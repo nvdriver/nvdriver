@@ -7372,29 +7372,22 @@ Existing entries keep their original numbers.
   (`_nv027984rm` -> `fifo::init::initialize_interrupts` / `initialize_pbdma_interrupts`; `_nv028308rm`) programs the PFIFO
   and PBDMA interrupt enables (`NV_PFIFO_INTR_EN_0` `0x2140`, scheduler mask `0x2528`, PBDMA `0x4010c`/`0x4014c`) so
   `NV_PFIFO_INTR_0` raises `NV_PMC_INTR_0_PFIFO` (bit 8) to the function's single MSI handler.
-- **nvdriver:** When MSI is allowed and `gp102_events` bit 1 owns the `PFIFO | PGRAPH` stall bank, the GP102 activation
-  skips the Pascal cold PCI IRQ owner, masks and verifies every PMC interrupt enable bank first, and lets
-  `gp102_events::start` take the function's single MSI vector, enable the PFIFO/PBDMA source registers, and service the
-  whole `PFIFO | PGRAPH` stall bank (with bit 0 adding non-stall GR/CE events); the saved PFIFO/PBDMA enables are restored
-  at close or on a failed arm. If `gp102_events::start` fails after taking over, the driver releases a cleanly closed
-  events slot and registers and arms the cold owner as a fallback, or keeps all PMC enable banks masked as the
-  polled-only fallback; a pinned events slot verifies all PMC banks masked and fails closed. Other Pascal chips,
-  `gp102_events=0`, MSI excluded and `gp102_events=1` (non-stall only) keep the cold owner; `gp102_events=1` with MSI
-  skips the events vector with bring-up note `START=4` because the cold owner keeps the single MSI vector.
+- **nvdriver:** With MSI allowed, either GP102 event bit replaces the Pascal cold IRQ owner after masking
+  and verifying both PMC banks. Bit 0 delivers non-stall GR/CE events. Bit 1 enables PFIFO/PBDMA sources
+  and services PFIFO and PGRAPH stalls. A failed source restore retains the snapshot and pins the slot
+  for retry. A clean start failure falls back to cold registration or masked polling. Other Pascal chips,
+  disabled events and MSI exclusion retain the cold owner.
 - **Why:** Linux admits one MSI vector owner per function (a second `pci_alloc_irq_vectors(MSI)` warns that MSI is already
   enabled and returns `-EINVAL`). The runtime events owner can service the whole `PFIFO | PGRAPH` stall bank and non-stall
   events on that vector, but the signed Pascal runtime never runs the RM FIFO StateLoad, so `gp102_events::start` must
   program the PFIFO/PBDMA interrupt enables itself.
 - **Stock's likely reason:** Guess: stock has one Pascal MSI owner and its RM FIFO StateLoad runs during state load, so it
   never needs a second MSI vector or a separate PFIFO/PBDMA enable step.
-- **Suspect it when:** a GP102 logs `gp102 events: off (non-stall only; cold IRQ owner keeps MSI)` or bring-up note
-  `0x4c47_03d0` = `4` with `gp102_events=1` and MSI enabled, leaving non-stall events undelivered; or PFIFO/PBDMA
-  stalls go unserviced, or the cold IRQ owner is expected on a GP102 whose events vector replaced it.
+- **Suspect it when:** GP102 stalls require polling in non-stall-only mode or interrupt teardown returns EIO.
 - **Code:** `src/nvidia/kernel/adapter_start.rs` (`pascal_cold_irq_registration_required` and the
   `mask_all_for_gp102_events_owner` call in `boot_maxwell_pascal_pre_gsp_inner`, comments `Stock divergence SD-5577`;
   `mask_all_for_gp102_events_owner`, `fallback_pascal_irq_after_gp102_events_start_failure`),
-  `src/nvidia/kernel/gp102_events.rs` (`start` at the non-stall-only skip and the PFIFO/PBDMA enable, both
-  `Stock divergence SD-5577` comments; `replaces_cold_irq_owner`, `claims_runtime_msi`).
+  `src/nvidia/kernel/gp102_events.rs` (`start`, `claims_runtime_msi`, `close_slot`).
 - **Status:** open.
 
 ## GP102 Tesla P40 LPWR/PG RPC builders and post-GR idle ordering
