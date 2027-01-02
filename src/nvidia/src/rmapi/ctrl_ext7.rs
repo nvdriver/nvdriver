@@ -1568,9 +1568,16 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_ROOT_0206 | CMD_ROOT_0274 | CMD_SUBDEV_0304 | CMD_SUBDEV_0305 | CMD_SUBDEV_0306 => {
             status::OBJECT_NOT_FOUND
         }
-        CMD_ROOT_0122 | CMD_ROOT_0123 | CMD_ROOT_012A | CMD_ROOT_012C | CMD_ROOT_012D
-        | CMD_ROOT_012E | CMD_ROOT_012F | CMD_ROOT_0132 | CMD_ROOT_013C | CMD_ROOT_0277
-        | CMD_ROOT_0290 | CMD_DEV_0105 | CMD_SUBDEV_0308 | CMD_SUBDEV_0A69 => status::OK,
+        CMD_ROOT_012A => {
+            if params.len() < 28 {
+                status::INVALID_PARAM_STRUCT
+            } else {
+                status::OK
+            }
+        }
+        CMD_ROOT_0122 | CMD_ROOT_0123 | CMD_ROOT_012C | CMD_ROOT_012D | CMD_ROOT_012E
+        | CMD_ROOT_012F | CMD_ROOT_0132 | CMD_ROOT_013C | CMD_ROOT_0277 | CMD_ROOT_0290
+        | CMD_DEV_0105 | CMD_SUBDEV_0308 | CMD_SUBDEV_0A69 => status::OK,
         _ => return None,
     };
     Some(st)

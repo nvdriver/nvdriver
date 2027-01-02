@@ -4086,3 +4086,88 @@ fn parked_controls_are_under_stocks_read_lock() {
         );
     }
 }
+
+/// `NV0000_CTRL_CMD_SYSTEM_GPS_CTRL` (`0x0000_012a`, 28 bytes; 620.85.02
+/// `platform_request_handler_ctrl.c:2881`): stock backwards-compatibility stub returning `OK` without
+/// modifying the buffer. The server requires exactly 28 bytes. Direct dispatch requires at least 28.
+#[test]
+fn gps_ctrl_accepts_28_byte_struct_and_rejects_short_buffers() {
+    use super::{client, ctrl_ext7};
+
+    let mut server: Server<4, 64> = Server::new();
+    let root = client(&mut server, &mut NoObjects);
+
+    let mut params = [0xa5u8; 28];
+    assert_eq!(
+        client_control(
+            &mut server,
+            &CALLER,
+            root,
+            client::CMD_GPS_CTRL,
+            &mut params
+        ),
+        status::OK
+    );
+    assert!(params.iter().all(|&b| b == 0xa5));
+
+    // Truncated request through Server::control is rejected before dispatch.
+    let mut short_params = [0xa5u8; 27];
+    assert_eq!(
+        client_control(
+            &mut server,
+            &CALLER,
+            root,
+            client::CMD_GPS_CTRL,
+            &mut short_params
+        ),
+        status::INVALID_ARGUMENT
+    );
+    let mismatched = Control {
+        client: root,
+        object: root,
+        cmd: client::CMD_GPS_CTRL,
+        flags: 0,
+        params_size: 28,
+        pointer_nonnull: true,
+    };
+    assert_eq!(
+        server.control(
+            &CALLER,
+            &mismatched,
+            &mut short_params,
+            &EMPTY,
+            &mut NoObjects,
+            &mut UserWrites::default(),
+        ),
+        status::INVALID_ARGUMENT
+    );
+
+    let mut long_params = [0xa5u8; 29];
+    assert_eq!(
+        client_control(
+            &mut server,
+            &CALLER,
+            root,
+            client::CMD_GPS_CTRL,
+            &mut long_params
+        ),
+        status::INVALID_ARGUMENT
+    );
+
+    // Direct ctrl_ext7 dispatch checks only the minimum size.
+    assert_eq!(
+        ctrl_ext7::dispatch(client::CMD_GPS_CTRL, &mut long_params),
+        Some(status::OK)
+    );
+    assert!(long_params.iter().all(|&b| b == 0xa5));
+    assert_eq!(
+        ctrl_ext7::dispatch(client::CMD_GPS_CTRL, &mut short_params),
+        Some(status::INVALID_PARAM_STRUCT)
+    );
+    assert!(short_params.iter().all(|&b| b == 0xa5));
+    assert_eq!(
+        ctrl_ext7::dispatch(client::CMD_GPS_CTRL, &mut params),
+        Some(status::OK)
+    );
+    assert!(params.iter().all(|&b| b == 0xa5));
+}

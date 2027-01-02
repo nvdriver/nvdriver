@@ -3769,11 +3769,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_SYNC_GPU_BOOST_INFO => client::sync_gpu_boost_info(params),
             // CPU-RM answers that need no state, as the extended batch recorded them: PLATFORM_TYPE is DESKTOP
             // (0; `cliresCtrlCmdSystemGetPlatformType_IMPL`, 620.85.02 `client_resource.c:1364`, no platform
-            // property is ever set), the GPS sensor queries are stubs that write nothing
-            // (`client_resource.c:6130`, `:6140`; `platform_request_handler_ctrl.c:2891`), NVLINK_BW_MODE is
-            // FULL with no scope (0/0; `gpu_mgr.c:3750-3770`, nothing sets another) and GSYNC_GET_ID_INFO finds no
-            // gsync board (INVALID_ARGUMENT; `gsync.c:562`).
+            // property is ever set), the GPS control and sensor queries are stubs that write nothing
+            // (`platform_request_handler_ctrl.c:2881`, `:2891`; `client_resource.c:6130`, `:6140`),
+            // NVLINK_BW_MODE is FULL with no scope (0/0; `gpu_mgr.c:3750-3770`, nothing sets another) and
+            // GSYNC_GET_ID_INFO finds no gsync board (INVALID_ARGUMENT; `gsync.c:562`).
+            // The server requires exactly 28 bytes for GPS_CTRL and returns INVALID_ARGUMENT
+            // before dispatch for other sizes. Only direct ctrl_ext7 dispatch accepts larger buffers.
             client::CMD_PLATFORM_TYPE
+            | client::CMD_GPS_CTRL
             | client::CMD_GPS_PERF_SENSORS
             | client::CMD_GPS_EXTENDED_PERF_SENSORS
             | client::CMD_GPS_FRM_DATA

@@ -1286,6 +1286,7 @@ fn client_system_queries_answer_like_stock_cpu_rm() {
     let fill = 0xa5u8;
     for (cmd, size, expected, reply) in [
         (0x111u32, 4usize, status::OK, Some(&[0u8; 4][..])),
+        (0x12a, 28, status::OK, None),
         (0x12c, 148, status::OK, None),
         (0x12e, 148, status::OK, None),
         (0x12f, 514, status::OK, None),
