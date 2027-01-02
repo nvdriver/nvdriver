@@ -21,6 +21,27 @@ def duplicate_ids(text):
     return sorted((sd_id for sd_id, count in Counter(canonical).items() if count > 1), key=_sort_key)
 
 
+def suffix_gaps(text):
+    """IDs whose suffixed entries do not run b, c, d, ... after their base entry.
+
+    AGENTS.md 1.4 numbers a PR's entries SD-<pr>, SD-<pr>b, SD-<pr>c, ...; a
+    number with no base entry (a lone SD-<n>x) is not a sequence and is not checked.
+    """
+    suffixes = {}
+    for sd_id in HEADING.findall(text):
+        num, suffix = _sort_key(sd_id)
+        suffixes.setdefault(num, set()).add(suffix)
+    gaps = []
+    for num, found in sorted(suffixes.items()):
+        if "" not in found:
+            continue
+        lettered = sorted(found - {""})
+        expected = [chr(ord("b") + i) for i in range(len(lettered))]
+        if lettered != expected:
+            gaps.append(str(num))
+    return gaps
+
+
 class StockDivergenceIds(unittest.TestCase):
     def test_ledger_ids_are_unique(self):
         duplicates = duplicate_ids(LEDGER.read_text(encoding="utf-8"))
@@ -42,6 +63,16 @@ class StockDivergenceIds(unittest.TestCase):
     def test_leading_zero_variants_are_reported_as_duplicates(self):
         self.assertEqual(duplicate_ids("### SD-12: a\n### SD-012 \u2014 b\n"), ["12"])
         self.assertEqual(duplicate_ids("### SD-2875b: a\n### SD-02875b \u2014 b\n"), ["2875b"])
+
+    def test_ledger_suffixes_have_no_gaps(self):
+        self.assertEqual(suffix_gaps(LEDGER.read_text(encoding="utf-8")), [], "SD suffixes skip a letter")
+
+    def test_suffix_gaps_are_found(self):
+        self.assertEqual(suffix_gaps("### SD-5201: a\n### SD-5201b: b\n### SD-5201c \u2014 c\n"), [])
+        self.assertEqual(suffix_gaps("### SD-5201: a\n### SD-5201c: c\n"), ["5201"])
+        self.assertEqual(suffix_gaps("### SD-7: a\n### SD-7b: b\n### SD-7d: d\n"), ["7"])
+        # A lone suffixed entry with no base entry is not a sequence.
+        self.assertEqual(suffix_gaps("### SD-1173v: v\n"), [])
 
     def test_a_ledger_without_headings_is_refused(self):
         for text in ("", "SD-9001: not a heading\n"):

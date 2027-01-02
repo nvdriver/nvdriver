@@ -185,7 +185,7 @@ impl SavedRegs {
 /// to it, the way `apply_gm107_cg` (#2999) does, so teardown can restore the
 /// bus unit to the state it found. A register whose baseline cannot be
 /// recorded is left untouched and counted as skipped, never written (stock
-/// divergence SD-5201c).
+/// divergence SD-5201b).
 ///
 /// This is not a second copy of `apply_entry` in `gm107_clock_gating` (#2999):
 /// that walks gm107 table rows with its own counters, while this wraps the
@@ -524,7 +524,7 @@ impl<R: RegisterIo> bus_stage::LoadServices for ObjbusLoad<'_, R> {
     /// _nv036619rm, `os_is_vgx_hyper`: an OS-level vGPU-host check with no
     /// BAR0 access. False on the bare-metal board the trace came from. Stock
     /// answers from the host OS; this provider always answers false (stock
-    /// divergence SD-5201d).
+    /// divergence SD-5201c).
     fn nv036619(&mut self) -> Result<bool, NvStatus> {
         Ok(false)
     }
