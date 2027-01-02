@@ -568,6 +568,25 @@ Existing entries keep their original numbers.
   `stock divergence SD-5333`).
 - **Status:** open.
 
+## SEC2
+
+### SD-5659 — GP104 rejects SEC2 EMEM larger than 64 KiB
+
+- **Stock:** In 580.178.04 `nv-kernel.o_binary`, `_nv055738rm` (0xa542b0) returns
+  `(EMEM_CFG & 0x1ff) << 8` bytes. `_nv034127rm` (0x70c0a2–0x70c125) and `_nv035051rm`
+  (0x3f50b0–0x3f50fb) check each transfer against the reported range and mask the
+  `EMEM_CTRL` offset with `0xfffc`.
+- **nvdriver:** Queue initialization returns `Error::Malformed` for a reported size above
+  64 KiB, even when both queues fit in the first 64 KiB.
+- **Why:** The mask maps offset `0x10000` to zero. Rejecting the configuration before
+  reading the init message avoids aliasing and leaves `MSG_TAIL` untouched.
+- **Stock's likely reason:** Stock may rely on firmware placing queues within the
+  addressable window even when the reported capacity is larger.
+- **Suspect it when:** Graphics bootstrap returns `Malformed` before the first command
+  and the low nine bits of `EMEM_CFG` (0x87abc) exceed `0x100`.
+- **Code:** `src/nvidia/src/gpu/gp104_sec2.rs` (`Bus::emem_bounds`, comment `stock divergence SD-5659`).
+- **Status:** open.
+
 ## GSP-RM events and RC
 
 ### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING

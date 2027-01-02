@@ -115,6 +115,7 @@ impl<R: RegisterIo, W: FnMut()> Bus<'_, R, W> {
         let base = 1u32.checked_shl(exp).ok_or(Error::Malformed)?;
         let cfg = read32_checked(self.io, EMEM_CFG)?;
         let size = (cfg & 0x1ff) << 8;
+        // stock divergence SD-5659: reject EMEM larger than the EMEM_CTRL window.
         if !(MIN_RING_BYTES..=MAX_EMEM_BYTES).contains(&size) {
             return Err(Error::Malformed);
         }
