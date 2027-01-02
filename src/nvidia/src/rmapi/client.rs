@@ -556,8 +556,7 @@ pub fn driver_version_major_supported(version: &[u8]) -> bool {
     if v.is_empty() || crate::le::idx::eq(v, b"auto") {
         return true;
     }
-    version_matches_major(v, b"470")
-        || version_matches_major(v, b"580")
+    version_matches_major(v, b"580")
         || version_matches_major(v, b"615")
         || version_matches_major(v, b"620")
         || version_matches_major(v, b"621")
@@ -3792,8 +3791,6 @@ pub(crate) mod tests {
         for ok in [
             &b""[..],
             b"auto",
-            b"470",
-            b"470.256.02",
             b"580",
             b"580.178.04",
             b"580.196.07",
