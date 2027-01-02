@@ -2359,7 +2359,8 @@ def detach_window(source):
         *(extract_function(source, signature) for signature in (
             "static bool nvdisp_poll_eq(", "static bool nvdisp_win_wait_off(",
             "static bool kms_hw_window_usable(", "static void kms_hw_push_window_off(",
-            "static void kms_hw_kick_window_update(", "static void kms_hw_detach_window(")),
+            "static u32 kms_win_commit_bytes(", "static void kms_hw_kick_window_update(",
+            "static void kms_hw_detach_window(")),
     ))
 
 
@@ -4911,6 +4912,7 @@ static bool ca_multi, ca_rgb8;
 {extract_function(source, "static void ca_restore_boot(")}
 {extract_function(source, "static int nvdisp_win_resolve_src_rect(")}
 {extract_function(source, "static bool kms_rearm_head_vblank_irq(")}
+{extract_function(source, "static u32 kms_win_commit_bytes(")}
 {commit_fn}
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {{ (void)d; }}
 static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
@@ -7785,6 +7787,7 @@ static bool ca_multi, ca_rgb8;
 {sw_set_mclk_switch_def}
 {extract_function(source, "static bool kms_hw_window_usable(")}
 {extract_function(source, "static void kms_hw_push_window_off(")}
+{extract_function(source, "static u32 kms_win_commit_bytes(")}
 {extract_function(source, "static void kms_hw_kick_window_update(")}
 {extract_function(source, "static bool ca_firmware_head(")}
 {extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
@@ -8223,6 +8226,7 @@ int main(void) {{
     def test_turing_sw_set_mclk_switch_bookends_surface_transitions(self) -> None:
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         kick_fn = extract_function(source, "static void kms_hw_kick_window_update(")
+        commit_bytes_fn = extract_function(source, "static u32 kms_win_commit_bytes(")
         mclk_def = extract_block(source, "#define NVC57E_SW_SET_MCLK_SWITCH", "\n")
         update_def = extract_block(source, "#define NVDISP_WIN_UPDATE", "\n")
         commit_bytes_def = extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n")
@@ -8273,6 +8277,8 @@ static void nvdisp_pb_kickoff(void __iomem *ctrl, u32 put) {{
     last_kick_put = put;
 }}
 
+{commit_bytes_fn}
+
 {kick_fn}
 
 static void assert_bookended(u32 start) {{
@@ -8288,13 +8294,13 @@ static void assert_plain_update(u32 start) {{
 }}
 
 int main(void) {{
-    /* Pin the reservation: 144 B covers a window-off plus a flip in one commit. */
-    assert(NVDISP_WIN_COMMIT_BYTES == 144U);
     assert(NVC57E_SW_SET_MCLK_SWITCH == 0x02b4U);
 
     struct nv_rs_kms_device dev;
     memset(&dev, 0, sizeof(dev));
     dev.caps.window_channel_class = 0xc57eU;
+    /* Turing reserves 144 B: room for the setup methods plus the two 8 B bookends. */
+    assert(kms_win_commit_bytes(&dev) == 144U);
 
     /* 1. Turing fresh head -> first flip: bookended. */
     u32 base = push_count;
@@ -8339,6 +8345,7 @@ int main(void) {{
         memset(&dev, 0, sizeof(dev));
         push_count = 0U;
         dev.caps.window_channel_class = other_classes[i];
+        assert(kms_win_commit_bytes(&dev) == NVDISP_WIN_COMMIT_BYTES);
         kms_hw_kick_window_update(&dev, 0U, NULL, false);
         assert_plain_update(0U);
         kms_hw_kick_window_update(&dev, 0U, NULL, true);
