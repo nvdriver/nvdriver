@@ -2,7 +2,7 @@
 
 Bare-metal and VFIO validation notes for clean-room Kepler (`GK104`) support in `nvdriver` (`nvidia_rs.ko` + standalone `nvidia_rs_kepler_drm.ko`). All observations below come from a single card (`N=1`) and are marked `[O]` only where directly observed.
 
-> **Status on `master`:** Live Kepler admission is behind the opt-in `experimental_kepler=1` parameter (default `0`, fail-closed `-EOPNOTSUPP`). The standalone `nvidia_rs_kepler_drm.ko` display module has zero dependency on `nvidia_rs_modeset` or `nvidia_rs_drm` (refs #5).
+> **Status on `master`:** `experimental_kepler` is currently **reserved and not yet active** on `master` (Kepler startup returns `-EOPNOTSUPP` regardless of its value), and `nvidia_rs_kepler_drm.ko` is **not yet built by `master`'s `kernel-open/Kbuild`** (proposed in draft PR #5550). All `[O]` hardware results below were captured on development branch `feat/kepler-gk104` (commit `418b3167`; refs #5).
 
 ## 1. Hardware & Software Stack (`N=1`)
 - **GPU:** `[O]` NVIDIA Quadro K4200 (`GK104GL`, PCI ID `10de:11b4`, 4 GiB GDDR5, `sm_30`, 7 SMs / 1344 CUDA cores, 4 GPCs, TPC masks `[2, 2, 2, 1]`).
@@ -16,7 +16,7 @@ Bare-metal and VFIO validation notes for clean-room Kepler (`GK104`) support in 
   - Measured throughput at VBIOS POST boot clocks (`pstate 07`: `324 MHz` core / `648 MT/s` GDDR5): ~`7.7–8.3 GB/s` synchronized 4 MiB DtoD, ~`4.2 GB/s` pinned async HtoD+DtoH.
 - **Telemetry:**
   - `nvidia-smi` and `/sys/class/hwmon` report GPU temperature (`+97.0 °C` slowdown / `+102.0 °C` shutdown thresholds in the K4200 capture) and power-limit envelope (`100 / 110 / 130 W`).
-- **Standalone KMS / `fbdev` Display (`nvidia_rs_kepler_drm.ko`):**
+- **Standalone KMS / `fbdev` Display (`nvidia_rs_kepler_drm.ko`, draft PR #5550 — not yet in `master`'s build):**
   - DisplayPort (4-lane HBR) link training and DVI-I digital (TMDS) output driven from VBIOS DCB/script tables (`gk104_vbios_script.rs`).
   - 10 s hotplug polling detects DP/DVI disconnect/reconnect, DP lane loss, monitor power cycling, and EDID changes during idle or active compute.
   - BAR1 write-combined console copies (~`2.5–2.9 ms` @ `1920x1200`) with identity PTEs preserved while CUDA compute is open.
