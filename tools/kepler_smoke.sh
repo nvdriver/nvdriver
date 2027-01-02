@@ -96,8 +96,9 @@ modinfo -p "$ROOT/kernel-open/nvidia_rs.ko" | grep '^kepler_bar1_copy:' >/dev/nu
 lsmod | grep -E '^(nouveau|nvidia)' >/dev/null && die "preflight: a GPU module is already loaded; reboot first"
 card_ok || die "preflight: card does not answer on PCI"
 case "${CYCLES:-1}" in
-    ''|*[!0-9]*|0) die "preflight: CYCLES must be a positive integer" ;;
+    ''|*[!0-9]*) die "preflight: CYCLES must be a positive integer" ;;
 esac
+[ "${CYCLES:-1}" -ge 1 ] || die "preflight: CYCLES must be a positive integer"
 for g in cuda_probe.py device_query.py bandwidth_test.py; do
     [ -f "$GOLDEN/$g" ] || die "preflight: $GOLDEN/$g not found"
 done
@@ -105,11 +106,23 @@ if [ -n "${DEMO_SUITE:-}" ]; then
     # env -C changes directory before the suite runs, so the suite path must be absolute.
     DEMO_SUITE=$(cd "$DEMO_SUITE" && pwd) || die "preflight: DEMO_SUITE is not a directory"
 fi
+if [ -n "${COMPUTE_DURING:-}" ] && [ -z "${FLIP_TEST:-}" ]; then
+    die "preflight: COMPUTE_DURING requires FLIP_TEST"
+fi
 if [ -n "${TEAR_CHECK:-}" ] && [ -z "${FLIP_TEST:-}" ]; then
     die "preflight: TEAR_CHECK requires FLIP_TEST"
 fi
 if [ -n "${FLIP_TEST:-}" ] && [ -z "${DISPLAY_CYCLES:-}" ]; then
     die "preflight: FLIP_TEST requires DISPLAY_CYCLES"
+fi
+if [ -n "${SUSPEND_TEST:-}" ] && [ -z "${CONSOLE:-}" ]; then
+    die "preflight: SUSPEND_TEST requires CONSOLE"
+fi
+if [ -n "${FLIP_PROBE:-}" ] && [ -z "${CONSOLE:-}" ]; then
+    die "preflight: FLIP_PROBE requires CONSOLE"
+fi
+if [ -n "${LATE_REPLUG:-}" ] && [ -z "${KEEP_DISPLAY:-}" ]; then
+    die "preflight: LATE_REPLUG requires KEEP_DISPLAY"
 fi
 if [ -n "${DISPLAY_CYCLES:-}${CONSOLE:-}${KEEP_DISPLAY:-}" ]; then
     command -v modetest >/dev/null || die "preflight: modetest not installed (libdrm-tests)"
