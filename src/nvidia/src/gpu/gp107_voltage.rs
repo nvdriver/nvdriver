@@ -521,14 +521,19 @@ fn programmable_clocks(rom: &[u8]) -> Result<u32, NvStatus> {
     }
 }
 
-/// Returns the VBIOS voltage rail table's minimum-voltage VFE equation index (entry byte 9)
-/// for the single LOGIC rail, or `None` when byte 9 is `0xff` (unset).
-pub fn logic_rail_vmin_vfe_index(rom: &[u8]) -> Result<Option<u8>, NvStatus> {
-    let power = locate_token_v2(rom, rom_bit::BitTokenId::Perf)?;
+fn single_logic_rail_record<'a>(rom: &'a [u8], power: &[u8]) -> Result<&'a [u8], NvStatus> {
     let (header, record, stride) = table_v10(rom, power, RAIL_POINTER, 5, 11)?;
     if record.len() != 11 || stride != 11 || header[4] != 0 {
         return Err(NvStatus::NOT_SUPPORTED);
     }
+    Ok(record)
+}
+
+/// Returns the VBIOS voltage rail table's minimum-voltage VFE equation index (entry byte 9)
+/// for the single LOGIC rail, or `None` when byte 9 is `0xff` (unset).
+pub fn logic_rail_vmin_vfe_index(rom: &[u8]) -> Result<Option<u8>, NvStatus> {
+    let power = locate_token_v2(rom, rom_bit::BitTokenId::Perf)?;
+    let record = single_logic_rail_record(rom, power)?;
     Ok((record[9] != u8::MAX).then_some(record[9]))
 }
 
@@ -539,10 +544,7 @@ fn serialize_rail(
     clocks: u32,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
-    let (header, record, stride) = table_v10(rom, power, RAIL_POINTER, 5, 11)?;
-    if record.len() != 11 || stride != 11 || header[4] != 0 {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
+    let record = single_logic_rail_record(rom, power)?;
     le::idx::zero(out);
     finalize_e32_header(out, CLASS_RAIL, 0xff, 1, NvStatus::INVALID_ARGUMENT)?;
     le::idx::put_u32(out, 0x10, 1);
