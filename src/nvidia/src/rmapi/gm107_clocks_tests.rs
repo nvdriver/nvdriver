@@ -478,8 +478,8 @@ fn the_steps_of_the_graphics_clock_are_those_of_stock() {
     assert_eq!(clock_steps(&ti, &mut reply), status::OK);
     let row = |at: usize| [4, 8, 12, 16].map(|word| get(&reply, at + word));
     let ranges = [0, 1, 2].map(|i| row(4 + i * 16)[..3].to_vec());
-    assert_eq!(ranges[0], [0x100, 0x1000, 0]);
-    assert_eq!(ranges[1], [1, 0x1000, 0x3f01]);
+    assert_eq!(ranges[0], [1, 0x1000, 0x3f01]);
+    assert_eq!(ranges[1], [0x100, 0x1000, 0]);
     assert_eq!(ranges[2], [0x1_0000, 0, 0]);
     let step = |i: usize| row(0xff8 + i * 0x34);
     for (i, stock) in [
@@ -522,6 +522,19 @@ fn the_offset_reply_writes_one_byte() {
     let mut reply = std::vec![0xa5; 904];
     assert_eq!(clock_offsets(&mut reply), status::OK);
     assert!(reply[0] == 0xff && reply[1..].iter().all(|&byte| byte == 0xa5));
+}
+
+/// The VBIOS has P8, P5, P0. Stock makes P0, P8, P5 of these rows: seen in its own table after an offline start with
+/// the VBIOS of a Quadro M1000M, which has the same ones.
+#[test]
+fn the_step_ranges_are_in_the_order_of_stock() {
+    let mut reply = words(17_348, &[(0, 4)]);
+    for i in 0..4 {
+        put(&mut reply, 4 + i * 16, i as u32);
+    }
+    assert_eq!(clock_steps(&read(&gtx_950m()), &mut reply), status::OK);
+    let pstates = [0, 1, 2, 3].map(|i| get(&reply, 8 + i * 16));
+    assert_eq!(pstates, [1, 0x100, 0x20, 0x1_0000]);
 }
 
 /// Without a table, with a form that no GM107 image has, or on another chip there is no result.
