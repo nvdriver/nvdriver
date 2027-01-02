@@ -85,7 +85,12 @@ static unsigned int diagnostic_timeout;
     (assert(owner), diagnostic_timeout = (timeout), true)
 static bool lease_available = true;
 #define nv_rs_gpu_owner_pci_get(owner) (assert(owner), lease_available ? &recovery_lease : NULL)
-#define nv_rs_gpu_pm_retry_retained_cleanup(gpu_id) (assert((gpu_id) == recovery_lease.gpu_id), ++retained_retries)
+static int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id)
+{
+    assert(gpu_id == recovery_lease.gpu_id);
+    ++retained_retries;
+    return 0;
+}
 #define nv_rs_pci_revoke_bus_master_for_suspend(lease) ((void)(lease))
 #define nv_rs_pci_put(lease) (assert((lease) == &recovery_lease), ++lease_puts)
 #define nv_rs_gpu_owner_state(owner) (owner)

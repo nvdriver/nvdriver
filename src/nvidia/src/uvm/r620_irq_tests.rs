@@ -132,11 +132,12 @@ fn exact_register_order_initial_enable_top_half_bh_and_disable_msi() {
                 0x15 | GET_GETPTR_CORRUPTED_CLEAR | GET_OVERFLOW_CLEAR
             ),
             RegOp::Write(VF_CPU_INTR_TOP_EN_SET, 2),
+            RegOp::Read(VF_CPU_INTR_TOP_EN_SET),
             RegOp::Write(PCFG_XVE_CYA_2, 0),
         ]
     );
 
-    // 3. Top-half (single MSI): LEAF read -> LEAF_EN_CLEAR -> wmb -> LEAF clear -> TOP_EN_CLEAR -> wmb -> TOP_EN_SET -> 0x88704=0
+    // 3. Top-half (single MSI): LEAF read -> LEAF_EN_CLEAR -> wmb -> LEAF clear -> TOP_EN_CLEAR -> wmb -> TOP_EN_SET -> PRI readback -> 0x88704=0
     let mut regs = TraceRegs::new(1);
     assert_eq!(st.top_half_step(&mut regs), TopAction::WakeThread);
     assert!(st.bh_masked);
@@ -151,6 +152,7 @@ fn exact_register_order_initial_enable_top_half_bh_and_disable_msi() {
             RegOp::Write(VF_CPU_INTR_TOP_EN_CLEAR, 2),
             RegOp::Wmb,
             RegOp::Write(VF_CPU_INTR_TOP_EN_SET, 2),
+            RegOp::Read(VF_CPU_INTR_TOP_EN_SET),
             RegOp::Write(PCFG_XVE_CYA_2, 0),
         ]
     );
@@ -1597,4 +1599,120 @@ fn prepare_rejects_unchecked_or_mismatched_leaf_bit() {
         assert!(!st.leaf_valid());
         assert!(st.leaf_quiesced());
     }
+}
+
+#[test]
+fn msi_top_en_set_readback_all_ones_fails_closed_without_xve_rearm() {
+    struct TopLostRegs {
+        ops: Vec<RegOp>,
+        leaf_val: u32,
+        top_read_val: u32,
+    }
+    impl IrqRegs for TopLostRegs {
+        fn read32(&mut self, offset: u32) -> u32 {
+            self.ops.push(RegOp::Read(offset));
+            if offset == VF_CPU_INTR_TOP_EN_SET {
+                self.top_read_val
+            } else {
+                self.leaf_val
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> bool {
+            self.ops.push(RegOp::Write(offset, value));
+            true
+        }
+        fn wmb(&mut self) {
+            self.ops.push(RegOp::Wmb);
+        }
+    }
+
+    let lb = ad102_leaf();
+
+    // 1. Initial arm (`unmask_hw_step`): `u32::MAX` readback on `VF_CPU_INTR_TOP_EN_SET`
+    //    rolls back instead of writing `PCFG_XVE_CYA_2 = 0`.
+    let mut st = FaultIrqState::EMPTY;
+    assert!(st.prepare(lb, 0x10, IRQ_MODE_MSI));
+    let mut regs = TopLostRegs {
+        ops: Vec::new(),
+        leaf_val: u32::MAX,
+        top_read_val: u32::MAX,
+    };
+    assert_eq!(
+        st.unmask_hw_step(&mut regs),
+        ArmResult::Failed { rollback_ok: false }
+    );
+    assert!(!st.handling());
+    assert!(st.leaf_mask_unconfirmed());
+    assert!(!regs
+        .ops
+        .iter()
+        .any(|op| matches!(op, RegOp::Write(PCFG_XVE_CYA_2, _))));
+
+    // 2. Top-half (`retrigger_top`): `u32::MAX` readback skips `PCFG_XVE_CYA_2 = 0` and
+    //    reports `WriteFailed` while transitioning to `FallbackPoll`.
+    let mut st2 = FaultIrqState::EMPTY;
+    assert!(st2.prepare(lb, 0x10, IRQ_MODE_MSI));
+    let mut ok_regs = TraceRegs::new(0);
+    assert_eq!(st2.unmask_hw_step(&mut ok_regs), ArmResult::Armed);
+    let mut regs2 = TopLostRegs {
+        ops: Vec::new(),
+        leaf_val: lb.mask(),
+        top_read_val: u32::MAX,
+    };
+    assert_eq!(
+        st2.top_half_step(&mut regs2),
+        TopAction::WriteFailed {
+            wake_thread: true,
+            leaf_masked: true,
+        }
+    );
+    assert_eq!(st2.mode(), IrqMode::FallbackPoll);
+    assert!(!regs2
+        .ops
+        .iter()
+        .any(|op| matches!(op, RegOp::Write(PCFG_XVE_CYA_2, _))));
+
+    // 3. Top-half (`retrigger_top`): failed `VF_CPU_INTR_TOP_EN_SET` write skips both
+    //    the readback and `PCFG_XVE_CYA_2 = 0` even when readback would not be `u32::MAX`.
+    struct FailTopSetRegs {
+        ops: Vec<RegOp>,
+        leaf_val: u32,
+    }
+    impl IrqRegs for FailTopSetRegs {
+        fn read32(&mut self, offset: u32) -> u32 {
+            self.ops.push(RegOp::Read(offset));
+            if offset == VF_CPU_INTR_TOP_EN_SET {
+                0
+            } else {
+                self.leaf_val
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> bool {
+            self.ops.push(RegOp::Write(offset, value));
+            offset != VF_CPU_INTR_TOP_EN_SET
+        }
+        fn wmb(&mut self) {
+            self.ops.push(RegOp::Wmb);
+        }
+    }
+
+    let mut st3 = FaultIrqState::EMPTY;
+    assert!(st3.prepare(lb, 0x10, IRQ_MODE_MSI));
+    assert_eq!(st3.unmask_hw_step(&mut TraceRegs::new(0)), ArmResult::Armed);
+    let mut regs3 = FailTopSetRegs {
+        ops: Vec::new(),
+        leaf_val: lb.mask(),
+    };
+    assert_eq!(
+        st3.top_half_step(&mut regs3),
+        TopAction::WriteFailed {
+            wake_thread: true,
+            leaf_masked: true,
+        }
+    );
+    assert_eq!(st3.mode(), IrqMode::FallbackPoll);
+    assert!(!regs3.ops.iter().any(|op| matches!(
+        op,
+        RegOp::Read(VF_CPU_INTR_TOP_EN_SET) | RegOp::Write(PCFG_XVE_CYA_2, _)
+    )));
 }

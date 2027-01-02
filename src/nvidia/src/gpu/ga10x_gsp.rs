@@ -10764,10 +10764,10 @@ mod tests {
     /// or a D3cold may have changed VRAM in between.
     #[test]
     fn pm_suspend_forgets_heap_zero() {
-        let body = glue_fn(
-            include_str!("../../kernel/gsp_bringup.rs"),
-            "fn nv_rs_gpu_pm_suspend_cleanup(",
-        );
+        let bringup = include_str!("../../kernel/gsp_bringup.rs");
+        let suspend = glue_fn(bringup, "fn nv_rs_gpu_pm_suspend_cleanup(");
+        assert_glue_order(suspend, ["pm_cleanup(gpu_id, removing, &mut false)"], 0);
+        let body = glue_fn(bringup, "fn pm_cleanup(");
         assert_glue_order(
             body,
             [
@@ -10868,10 +10868,10 @@ mod tests {
             ["release_bar1_mappings_locked(gpu_id)", "end(gpu_id, false)"],
             0,
         );
-        let cleanup = glue_fn(
-            include_str!("../../kernel/gsp_bringup.rs"),
-            "fn nv_rs_gpu_pm_suspend_cleanup(",
-        );
+        let bringup = include_str!("../../kernel/gsp_bringup.rs");
+        let suspend = glue_fn(bringup, "fn nv_rs_gpu_pm_suspend_cleanup(");
+        assert_glue_order(suspend, ["pm_cleanup(gpu_id, removing, &mut false)"], 0);
+        let cleanup = glue_fn(bringup, "fn pm_cleanup(");
         assert_glue_order(
             cleanup,
             [

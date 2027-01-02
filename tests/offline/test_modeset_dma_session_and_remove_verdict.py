@@ -176,11 +176,11 @@ int main(void) {
 #include <stdint.h>
 typedef uint32_t u32; typedef uint64_t u64;
 struct pci_dev {{ int dev; }}; struct nv_rs_gpu_owner {{ int x; }};
-static int mock_stop, mock_clean; static bool last_q; static u64 last_sid;
+static int mock_stop, mock_clean; static bool mock_dma_stopped = true, last_q; static u64 last_sid;
 static u64 nv_rs_gpu_owner_session_id(struct nv_rs_gpu_owner *o) {{ (void)o; return 77ULL; }}
 static int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *o, bool *s) {{ (void)o; *s = true; return mock_stop; }}
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *p) {{ (void)p; return 0x100U; }}
-static int nv_rs_gpu_pm_suspend_cleanup(u32 g, bool b) {{ (void)g; (void)b; return mock_clean; }}
+static int nv_rs_gpu_remove_cleanup(u32 g, bool *s) {{ (void)g; *s = mock_dma_stopped; return mock_clean; }}
 static void nv_rs_rmapi_node_release_power_slot(u32 g) {{ (void)g; }}
 #define dev_warn(d, ...) ((void)(d))
 static bool nv_rs_modeset_dma_note_gpu_quiescence(u32 g, u64 s, bool q) {{ (void)g; last_sid = s; last_q = q; return true; }}
@@ -191,6 +191,9 @@ static void run(int rmapi_stop_err, bool rmapi_runtime_stopped) {{
 int main(void) {{
     mock_stop = 0; mock_clean = 0; run(-110, false); assert(last_sid == 77ULL && !last_q);
     run(0, true); assert(last_sid == 77ULL && last_q);
+    /* A failed IRQ close alone keeps the DMA verdict; unstopped DMA does not. */
+    mock_clean = -5; run(0, true); assert(last_q);
+    mock_dma_stopped = false; run(0, true); assert(!last_q);
     return 0;
 }}"""
         with tempfile.TemporaryDirectory() as tmp:

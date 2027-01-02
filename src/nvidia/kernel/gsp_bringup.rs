@@ -3185,13 +3185,13 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
     }
 }
 
-/// Retries releasing PCI leases from retained DMA contexts without freeing backing pages.
-/// A quarantined GPU still returns `-EIO` and must keep Bus Master disabled.
+/// Retries releasing PCI leases and live IRQ owners from retained contexts without freeing
+/// quarantined DMA backing pages. Returns `-EIO` while a retained owner or DMA quarantine remains.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
-    nv_rs_gpu_pm_retry_dma_leases(gpu_id);
-    if !dma_quarantined(gpu_id) {
+    let drained = nv_rs_gpu_pm_retry_dma_leases(gpu_id);
+    if drained && !dma_quarantined(gpu_id) {
         0
     } else {
         -5
@@ -3220,6 +3220,16 @@ pub extern "C" fn nv_rs_gpu_pm_forget_heap_zero(gpu_id: u32) {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i32 {
+    pm_cleanup(gpu_id, removing, &mut false)
+}
+
+/// PCI removal supplies a writable, exclusive bool for the DMA verdict.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gpu_remove_cleanup(gpu_id: u32, dma_stopped: &mut bool) -> i32 {
+    pm_cleanup(gpu_id, true, dma_stopped)
+}
+
+fn pm_cleanup(gpu_id: u32, removing: bool, dma_stopped: &mut bool) -> i32 {
     #[cfg(not(test))]
     let _node_guard = NodeLockGuard::acquire();
     #[cfg(not(nv_rs_edu_guest))]
@@ -3237,6 +3247,11 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
     #[cfg(nv_rs_edu_guest)]
     let ga10x_err = 0i32;
     let native_ok = teardown_gsp_rm(gpu_id);
+    *dma_stopped = native_ok;
+    #[cfg(not(nv_rs_edu_guest))]
+    if ga10x_err != 0 {
+        *dma_stopped &= crate::ga10x::dma_stopped_after_end(gpu_id);
+    }
     if removing {
         retry_dma_leases(gpu_id);
     }

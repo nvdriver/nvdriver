@@ -543,6 +543,33 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!nv_rs_irq_close(irq));
  tests++;
 
+ /* First mask reached hardware but its readback failed. Suspend rollback
+  * restores sources without enabling the Linux lines a second time. */
+ reset();
+ c.active_mask = 1;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq) && c.effective_en == 1);
+ int initial_enables = enables;
+ c.mask_error = -EIO;
+ assert(nv_rs_irq_quiesce(irq) == -EIO);
+ c.effective_en = 0;
+ c.mask_error = 0;
+ assert(!nv_rs_irq_arm(irq));
+ assert(c.effective_en == 1 && enables == initial_enables && !irq->mask_required);
+ assert(nv_rs_irq_arm(irq) == -EBUSY);
+
+ /* A failed restore followed by a failed remask must retain the mask obligation. */
+ c.mask_error = -EIO;
+ assert(nv_rs_irq_quiesce(irq) == -EIO);
+ c.effective_en = 0;
+ c.unmask_error = -EIO;
+ assert(nv_rs_irq_arm(irq) == -EIO);
+ assert(irq->mask_required && !irq->armed && enables == initial_enables);
+ c.unmask_error = 0;
+ c.mask_error = 0;
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+
  /* Removed device clears all_bank_fail_closed without restoring INTx so hot-unplug
   * teardown completes cleanly. */
  reset();
@@ -675,5 +702,5 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!nv_rs_irq_close(irq));
  tests++;
  reset();
- return tests == 49 ? 0 : 1;
+ return tests == 50 ? 0 : 1;
 }

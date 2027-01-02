@@ -684,14 +684,16 @@ void nv_rs_dmabuf_unregister_block_pdev(struct pci_dev *pdev) { (void)pdev; }
 void nv_rs_dmabuf_block_pdev_reason(struct pci_dev *pdev, u32 reason, bool blocked) { (void)pdev; (void)reason; (void)blocked; }
 int nv_rs_dmabuf_quiesce_pdev_bounded(struct pci_dev *pdev, unsigned long dl, bool perm) { (void)pdev; (void)dl; (void)perm; return 0; }
 int nv_rs_dmabuf_commit_pdev_suspend_bounded(struct pci_dev *pdev, unsigned long dl) { (void)pdev; (void)dl; return 0; }
-void nv_rs_dmabuf_invalidate_pdev_nowait(struct pci_dev *pdev) { (void)pdev; }
+static int mock_dmabuf_invalidate_calls = 0;
+void nv_rs_dmabuf_invalidate_pdev_nowait(struct pci_dev *pdev) { (void)pdev; mock_dmabuf_invalidate_calls++; }
 void nv_rs_dmabuf_restore_aer_pdev(struct pci_dev *pdev) { (void)pdev; }
 void nv_rs_gpu_owner_set_aer_drain_ok(struct nv_rs_gpu_owner *o, bool ok) { (void)o; (void)ok; }
 bool nv_rs_gpu_owner_aer_drain_ok(struct nv_rs_gpu_owner *o) { (void)o; return true; }
 bool nv_rs_gpu_owner_take_modeset_resume_pending(struct nv_rs_gpu_owner *o) { (void)o; return false; }
 void nv_rs_rmapi_block_pm_bar1_admission(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_restore_bar1_suspend(u32 gpu_id) { (void)gpu_id; }
-void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id) { (void)gpu_id; }
+static int mock_revoke_lost_calls = 0;
+void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id) { (void)gpu_id; mock_revoke_lost_calls++; }
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume) { (void)gpu_id; (void)verified_pm_resume; }
 void nv_rs_rmapi_hwmon_registered(u32 gpu_id) { (void)gpu_id; }
 static bool mock_engine_pending, mock_engine_frozen_deferred, mock_engine_retry_fail;
@@ -871,6 +873,9 @@ static int mock_suspend_cleanup_ret = 0;
 static int mock_mark_skip_calls = 0;
 static u32 mock_quarantine_state = 0;
 static int mock_retry_retained_calls = 0;
+static int mock_retry_retained_ret;
+static int mock_remove_cleanup_ret;
+static bool mock_remove_dma_stopped = true;
 static int mock_verify_alive_ret = 0;
 int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing) { (void)gpu_id; (void)removing; return mock_suspend_cleanup_ret; }
 void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id) { (void)gpu_id; mock_mark_skip_calls++; }
@@ -882,13 +887,22 @@ bool nv_rs_gpu_owner_aer_quarantine_diagnostic(struct nv_rs_gpu_owner *o, unsign
     return true;
 }
 u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return mock_quarantine_state; }
+int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id) {
+    (void)gpu_id;
+    mock_retry_retained_calls++;
+    return mock_retry_retained_ret;
+}
+int nv_rs_gpu_remove_cleanup(u32 gpu_id, bool *dma_stopped) {
+    (void)gpu_id;
+    *dma_stopped = mock_remove_dma_stopped;
+    return mock_remove_cleanup_ret;
+}
 u32 nv_rs_gpu_pm_quarantine_state_for_pci(u32 gpu_id, struct nv_rs_pci *lease, bool nonblocking)
 {
     (void)lease;
     (void)nonblocking;
     return nv_rs_gpu_pm_quarantine_state(gpu_id);
 }
-int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id) { (void)gpu_id; mock_retry_retained_calls++; return 0; }
 int nv_rs_gpu_pm_verify_alive(void *storage)
 {
     const struct nv_rs_gpu_owner *owner = storage;
@@ -1152,7 +1166,7 @@ static void test_probe_sriov_remove_and_shutdown(void)
     /* Remove with unassigned VFs queues deferred disable work, drops asleep GPU, notes quiescence */
     mock_ga10x_is_asleep = true;
     mock_ga10x_restore_calls = 0;
-    mock_suspend_cleanup_ret = -EIO; /* failed teardown -> quiescent=false */
+    mock_remove_cleanup_ret = -EIO; /* IRQ cleanup failed after DMA stopped */
     mock_modeset_quiesce_calls = 0;
     mock_defer_dma_unmap = false;
     mock_unmap_pci_dma_calls = 0;
@@ -1169,7 +1183,7 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert(mock_hwmon_unreg_calls == 1 && mock_owner_unreg_open_calls == 1);
     assert(mock_rmapi_gpu_remove_calls == 1 && mock_pm_holds_retire_calls == 1);
     assert(mock_ga10x_restore_calls == 1 && !mock_ga10x_last_powered);
-    assert(mock_modeset_quiesce_calls == 1 && !mock_modeset_last_quiescent);
+    assert(mock_modeset_quiesce_calls == 1 && mock_modeset_last_quiescent);
     assert(mock_unmap_pci_dma_calls == 1 && mock_queued_dwork != NULL);
 
     /* Rebind probe while deferred SR-IOV teardown is pending must return -EBUSY! */
@@ -1193,7 +1207,23 @@ static void test_probe_sriov_remove_and_shutdown(void)
     mock_gate_open_calls = 0;
     mock_registered_driver->remove(&pdev);
     assert(mock_gate_open_calls == 1);
-    mock_suspend_cleanup_ret = 0;
+    /* The same cleanup error with unsafe DMA marks parked modeset buffers non-quiescent;
+     * RMAPI/UVM PCI DMA unmapping is gated separately by nv_rs_rmapi_defer_pci_dma_unmap(). */
+    mock_remove_dma_stopped = false;
+    mock_modeset_quiesce_calls = 0;
+    mock_defer_dma_unmap = true;
+    mock_unmap_pci_dma_calls = 0;
+    pdev.enabled = true;
+    pdev.bus_master = true;
+    assert(mock_registered_driver->probe(&pdev, NULL) == 0);
+    pdev.driver = mock_registered_driver;
+    mock_registered_driver->remove(&pdev);
+    pdev.driver = NULL;
+    assert(mock_modeset_quiesce_calls == 1 && !mock_modeset_last_quiescent);
+    assert(mock_unmap_pci_dma_calls == 0);
+    mock_defer_dma_unmap = false;
+    mock_remove_dma_stopped = true;
+    mock_remove_cleanup_ret = 0;
 }
 
 static void test_aer_recovery(void)
@@ -1269,6 +1299,21 @@ static void test_aer_recovery(void)
     mock_pci_command_master_sticky = false;
     pdev.pci_command = 0;
     mock_quarantine_state = 0u; /* NONE */
+
+    /* Retained IRQ cleanup can fail even without permanent DMA quarantine. The disconnect
+     * must still revoke RMAPI/BAR1 mappings and invalidate DMA-BUFs. */
+    mock_retry_retained_ret = -EIO;
+    mock_retry_retained_calls = 0;
+    mock_revoke_lost_calls = 0;
+    mock_dmabuf_invalidate_calls = 0;
+    mock_lease.aer_mmio_blocked = false;
+    mock_lease.suspend_dma_revoked = true;
+    assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
+    assert(mock_retry_retained_calls == 1 && mock_lease.suspend_dma_revoked);
+    assert(mock_revoke_lost_calls == 1 && mock_dmabuf_invalidate_calls == 1);
+    assert(mock_lease.removed && !pdev.bus_master && !pdev.enabled);
+    mock_lease.removed = false;
+    mock_retry_retained_ret = 0;
 
     /* A failed PCI memory enable is a disconnect, even if later steps would succeed. */
     pdev.enabled = false;

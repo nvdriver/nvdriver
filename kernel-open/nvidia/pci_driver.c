@@ -76,6 +76,7 @@ extern int nv_rs_ga10x_sleep_restore(u32 gpu_id, bool powered);
 extern void nv_rs_ga10x_sleep_discard(u32 gpu_id);
 extern bool nv_rs_ga10x_asleep(u32 gpu_id);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
+extern int nv_rs_gpu_remove_cleanup(u32 gpu_id, bool *dma_stopped);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
@@ -524,7 +525,8 @@ static void nv_rs_remove(struct pci_dev *pdev)
         bool runtime_stopped = false;
         int stop_err = nv_rs_gpu_owner_runtime_stop_detail(owner, &runtime_stopped);
         u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
-        int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
+        bool dma_stopped = false;
+        int clean_err = nv_rs_gpu_remove_cleanup(gpu_id, &dma_stopped);
         nv_rs_rmapi_node_release_power_slot(gpu_id);
         if (stop_err)
             dev_warn(&pdev->dev,
@@ -542,7 +544,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
          * ctxdmas it still owns.  Parked display buffers of this PCI session must then not be
          * returned to the allocator, including by the drain that runs when this module unloads. */
         if (!nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, session_id,
-                                                   stop_err == 0 && clean_err == 0))
+                                                   stop_err == 0 && dma_stopped))
             dev_warn(&pdev->dev,
                      "modeset DMA quiescence verdict table full during remove for GPU 0x%x\n",
                      gpu_id);
@@ -914,7 +916,8 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
         nv_rs_pm_return_to_d3hot(pdev, true);
         return -EIO;
     }
-    if (nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE) {
+    if (nv_rs_gpu_pm_retry_retained_cleanup(gpu_id) != 0 ||
+        nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE) {
         dev_err(dev,
                 "PM resume quarantine verification failed (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
                 gpu_id);
@@ -2214,6 +2217,12 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                     gpu_id);
             goto err_disable;
         }
+    }
+    if (nv_rs_gpu_pm_retry_retained_cleanup(gpu_id) != 0) {
+        dev_err(&pdev->dev,
+                "nvidia_rs: retained IRQ/DMA cleanup failed on AER slot_reset (gpu_id=0x%08x); preserving DMA revocation and disconnecting device\n",
+                gpu_id);
+        goto err_disable;
     }
     /* Verify again after the retirement retry and before enabling any DMA. */
     if (nv_rs_rmapi_runtime_retirement_pending(gpu_id, false) ||

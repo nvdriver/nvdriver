@@ -62,6 +62,8 @@ unsafe extern "C" {
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
     fn nv_rs_irq_mode(irq: *const c_void) -> u32;
+    fn nv_rs_irq_top_lock(irq: *mut c_void) -> usize;
+    fn nv_rs_irq_top_unlock(irq: *mut c_void, flags: usize);
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_disp_irq_lock(pci: *mut c_void) -> usize;
@@ -85,6 +87,35 @@ fn current_thread_token() -> u64 {
     // SAFETY: `nv_rs_current_thread_token` is provided by `thread_adapter.c` (and the
     // kernel-unit C shim) and only reads the calling thread's identity pointer (`current`).
     unsafe { nv_rs_current_thread_token() }
+}
+
+struct TopLockGuard {
+    irq: *mut c_void,
+    flags: usize,
+}
+
+impl TopLockGuard {
+    #[inline]
+    fn acquire(irq: *mut c_void) -> Self {
+        if irq.is_null() {
+            return Self { irq, flags: 0 };
+        }
+        // SAFETY: `irq` is the live `nv_rs_irq` owner held across `ops.unmask` under
+        // `owner->transition`; `owner->top_lock` is acquired strictly before `DispIrqGuard`
+        // (matching `nv_rs_irq_top -> ack_disp`).
+        let flags = unsafe { nv_rs_irq_top_lock(irq) };
+        Self { irq, flags }
+    }
+}
+
+impl Drop for TopLockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.irq.is_null() {
+            // SAFETY: Matches `nv_rs_irq_top_lock(self.irq)` in `acquire`.
+            unsafe { nv_rs_irq_top_unlock(self.irq, self.flags) };
+        }
+    }
 }
 
 struct DispIrqGuard {
@@ -232,9 +263,31 @@ impl<const N: usize> Drop for KernelCbReservation<'_, N> {
 }
 
 fn rd(pci: *mut c_void, a: u32) -> u32 {
+    rd_raw(pci, a).1
+}
+
+fn rd_raw(pci: *mut c_void, a: u32) -> (i32, u32) {
     let mut v = u32::MAX;
-    unsafe { nv_rs_pci_read32_irq(pci, u64::from(a), &mut v) };
-    v
+    // SAFETY: `pci` is the live `nv_rs_pci` handle owned by this GPU/Events instance
+    // (`nv_rs_pci_read32_irq` validates BAR0 bounds) and `&mut v` is a valid stack slot.
+    let err = unsafe { nv_rs_pci_read32_irq(pci, u64::from(a), &mut v) };
+    (err, v)
+}
+
+fn rd_checked(pci: *mut c_void, a: u32) -> Result<u32, i32> {
+    checked_pri_read(rd_raw(pci, a))
+}
+
+fn checked_pri_read((err, v): (i32, u32)) -> Result<u32, i32> {
+    if err != 0 {
+        Err(err)
+    } else if v == u32::MAX {
+        Err(ENODEV)
+    } else if is_pri_fault_word(v) {
+        Err(-5) // EIO
+    } else {
+        Ok(v)
+    }
 }
 
 fn wr_rc(pci: *mut c_void, a: u32, v: u32) -> i32 {
@@ -1741,40 +1794,103 @@ unsafe extern "C" fn ga10x_thread(ctx: *mut c_void, _vector: u32) {
     }
 }
 
-unsafe extern "C" fn ga10x_mask(ctx: *mut c_void) -> i32 {
-    unsafe {
-        let e = &*ctx.cast::<Events>();
-        wr(e.pci, INTR + 0x1610, e.top); // TOP_EN_CLEAR
-        for &leaf in e.leaf[..e.nleaf].iter() {
-            wr(e.pci, INTR + 0x1400 + 4 * leaf, e.leaf_bits(leaf)); // LEAF_EN_CLEAR
+fn mask_ga10x_mmio<W, R>(
+    top: u32,
+    leaves: &[u32],
+    mut leaf_bits: impl FnMut(u32) -> u32,
+    mut write: W,
+    mut read: R,
+) -> i32
+where
+    W: FnMut(u32, u32) -> i32,
+    R: FnMut(u32) -> Result<u32, i32>,
+{
+    let mut first_err = write(INTR + 0x1610, top); // TOP_EN_CLEAR
+    for &leaf in leaves {
+        let err = write(INTR + 0x1400 + 4 * leaf, leaf_bits(leaf)); // LEAF_EN_CLEAR
+        if first_err == 0 && err != 0 {
+            first_err = err;
         }
-        0
+    }
+    // Flush posted PRI mask writes before irq_adapter clears `armed` / disables IRQ lines.
+    if let Err(err) = read(INTR + 0x1608) {
+        if first_err == 0 {
+            first_err = err;
+        }
+    }
+    first_err
+}
+
+unsafe extern "C" fn ga10x_mask(ctx: *mut c_void) -> i32 {
+    // SAFETY: `ctx` is the `Heap<Events>` pointer registered with `nv_rs_irq_prepare`,
+    // kept valid for the entire lifetime of the IRQ owner until `nv_rs_irq_close*` returns 0.
+    let e = unsafe { &*ctx.cast::<Events>() };
+    mask_ga10x_mmio(
+        e.top,
+        &e.leaf[..e.nleaf],
+        |leaf| e.leaf_bits(leaf),
+        |reg, val| wr_rc(e.pci, reg, val),
+        |reg| rd_checked(e.pci, reg),
+    )
+}
+
+fn restore_enable(
+    reg: u32,
+    bits: u32,
+    write: impl FnOnce(u32, u32) -> i32,
+    read: impl FnOnce(u32) -> Result<u32, i32>,
+) -> i32 {
+    let err = write(reg, bits);
+    if err != 0 {
+        return err;
+    }
+    match read(reg) {
+        Err(err) => err,
+        Ok(enabled) if enabled & bits == bits => 0,
+        Ok(_) => -5, // EIO
     }
 }
 
 unsafe extern "C" fn ga10x_unmask(ctx: *mut c_void) -> i32 {
-    unsafe {
-        let e = &*ctx.cast::<Events>();
-        let _disp_guard = DispIrqGuard::acquire(e.pci);
-        for &leaf in e.leaf[..e.nleaf].iter() {
-            let en = e.leaf_bits(leaf);
-            wr(e.pci, INTR + 0x1000 + 4 * leaf, en); // stale ones cleared
-            wr(e.pci, INTR + 0x1200 + 4 * leaf, en); // LEAF_EN_SET
+    // SAFETY: The IRQ owner keeps the registered Events allocation live throughout this callback.
+    let e = unsafe { &*ctx.cast::<Events>() };
+    // Serialize leaf/TOP_EN restore + readback verification with `ga10x_top` (which toggles
+    // `TOP_EN_CLEAR`/`TOP_EN_SET` under `owner->top_lock` on non-single-MSI policies).
+    // Acquire `owner->top_lock` BEFORE `DispIrqGuard`, matching `nv_rs_irq_top -> ack_disp`.
+    let _top_guard = TopLockGuard::acquire(e.irq.load(Ordering::Acquire));
+    let _disp_guard = DispIrqGuard::acquire(e.pci);
+    let write = |reg, val| wr_rc(e.pci, reg, val);
+    let read = |reg| rd_checked(e.pci, reg);
+    for &leaf in &e.leaf[..e.nleaf] {
+        let en = e.leaf_bits(leaf);
+        let err = write(INTR + 0x1000 + 4 * leaf, en); // stale ones cleared
+        if err != 0 {
+            return err;
         }
-        if e.vec[SLOT_DISP] != u32::MAX {
-            e.unhandled_disp.store(0, Ordering::Relaxed);
-            e.disp_storm_masked.store(false, Ordering::Release);
-            e.disp_storm_rearm_used.store(false, Ordering::Release);
+        let err = restore_enable(INTR + 0x1200 + 4 * leaf, en, write, read); // LEAF_EN_SET
+        if err != 0 {
+            return err;
         }
-        wr(e.pci, INTR + 0x1608, e.top); // TOP_EN_SET
-        if e.msi_policy.should_retrigger_disp() && e.vec[SLOT_DISP] != u32::MAX {
-            wr(e.pci, PDISP_FE_INTR_RETRIGGER_LOW, 1);
-        }
-        if e.msi_policy.should_rearm_msi_on_unmask() {
-            wr(e.pci, MSI_REARM, 0);
-        }
-        0
     }
+    if e.vec[SLOT_DISP] != u32::MAX {
+        e.unhandled_disp.store(0, Ordering::Relaxed);
+        e.disp_storm_masked.store(false, Ordering::Release);
+        e.disp_storm_rearm_used.store(false, Ordering::Release);
+    }
+    let err = restore_enable(INTR + 0x1608, e.top, write, read); // TOP_EN_SET
+    if err != 0 {
+        return err;
+    }
+    if e.msi_policy.should_retrigger_disp() && e.vec[SLOT_DISP] != u32::MAX {
+        let err = write(PDISP_FE_INTR_RETRIGGER_LOW, 1);
+        if err != 0 {
+            return err;
+        }
+    }
+    if e.msi_policy.should_rearm_msi_on_unmask() {
+        return write(MSI_REARM, 0);
+    }
+    0
 }
 
 static GA10X_OPS: IrqCallbacks = IrqCallbacks {
@@ -2001,27 +2117,56 @@ pub(crate) fn sleep(g: &mut Ga10xGpu, stop: bool) -> Result<(), i32> {
     }
 }
 
+fn close_irq_with_fallback(
+    hardware_live: bool,
+    close_live: impl FnOnce() -> i32,
+    link_lost: impl FnOnce() -> bool,
+    close_lost: impl FnOnce() -> i32,
+) -> i32 {
+    if !hardware_live {
+        return close_lost();
+    }
+    let rc = close_live();
+    // On surprise removal / PCIe link loss before nv_rs_pci_mark_removed(), ga10x_mask()
+    // fails with ENODEV when BAR0 reads 0xFFFF_FFFF; fall back to close_lost so Linux IRQ
+    // handlers, vectors, and module pins are released instead of leaking or stranding `g.events()`.
+    if rc == ENODEV && link_lost() {
+        return close_lost();
+    }
+    rc
+}
+
 /// At teardown: the enables off, the handler and the vector freed.
+/// Returns `true` when the IRQ owner was cleanly closed (or was never prepared).
 #[inline(never)]
-pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
+pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) -> bool {
     let e = g.events();
     e.on.store(false, Ordering::Release);
     e.kcb.stop_begin();
     e.pending.store(0, Ordering::Release);
     let mut closed = true;
-    let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    // Keep `e.irq` populated while `nv_rs_irq_close*` runs so an `irq_quiesce` rollback
+    // calling `ga10x_unmask` can still acquire `owner->top_lock`; clear once closed.
+    let irq = e.irq.load(Ordering::Acquire);
     if !irq.is_null() {
-        let close_rc = unsafe {
-            if hardware_live {
-                nv_rs_irq_close(irq)
-            } else {
-                nv_rs_irq_close_lost(irq)
-            }
-        };
+        let close_rc = close_irq_with_fallback(
+            hardware_live,
+            || {
+                // SAFETY: `irq` is exclusively owned by `&mut Ga10xGpu` during `stop()` and
+                // `g` (owning `g.events()`) remains alive until teardown completes.
+                unsafe { nv_rs_irq_close(irq) }
+            },
+            || rd_checked(g.pci, 0) == Err(ENODEV),
+            || {
+                // SAFETY: `irq` is still exclusively owned (either `hardware_live == false` or
+                // `nv_rs_irq_close` returned `ENODEV` without freeing it) and BAR0 link loss was
+                // confirmed before skipping hardware mask.
+                unsafe { nv_rs_irq_close_lost(irq) }
+            },
+        );
         if close_rc != 0 {
             // Preserve the handle so a subsequent stop/teardown can retry instead of leaking
-            // a registered IRQ owner.
-            e.irq.store(irq, Ordering::Release);
+            // a registered IRQ owner; caller must retire `Ga10xGpu` while `closed == false`.
             closed = false;
             ga10x_gsp::note(
                 g.pci,
@@ -2032,6 +2177,7 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
                 0,
             );
         } else {
+            e.irq.store(core::ptr::null_mut(), Ordering::Release);
             ga10x_gsp::note(
                 g.pci,
                 b"events: stopped (interrupts, GR0 seen, posts, busy retries)\0",
@@ -2060,6 +2206,26 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
         // The GPU's vblank edge entry stays with its registrations (`VblankEdgeTable::unhold` gives it back): one that
         // outlives the interrupt is notified again once it is armed.
         e.vblank_pending_edges.iter().for_each(|edges| edges.store(0, Ordering::Release));
+    }
+    closed
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_irq_for_test(g: &mut Ga10xGpu) -> i32 {
+    let ev_raw = g.events_raw();
+    let mut irq = core::ptr::null_mut();
+    // SAFETY: `ev_raw` is a live, uniquely owned test `Heap<Events>` allocation and `g.pci`
+    // is the active host register-fixture PCI handle.
+    unsafe {
+        (*ev_raw).pci = g.pci;
+        (*ev_raw).top = 1;
+        (*ev_raw).nleaf = 1;
+        (*ev_raw).leaf[0] = 0;
+        let rc = nv_rs_irq_prepare(g.pci, MSIX | MSI | INTX, 8, &GA10X_OPS, ev_raw.cast(), &mut irq);
+        if rc == 0 {
+            (*ev_raw).irq.store(irq, Ordering::Release);
+        }
+        rc
     }
 }
 
@@ -2651,11 +2817,11 @@ pub(crate) fn setup_and_arm_gsp(
             let e = unsafe { &*ptr };
             e.on.store(false, Ordering::Release);
             e.pending.store(0, Ordering::Release);
-            let old = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+            let old = e.irq.load(Ordering::Acquire);
             if !old.is_null() && unsafe { nv_rs_irq_close(old) } != 0 {
-                e.irq.store(old, Ordering::Release);
                 false
             } else {
+                e.irq.store(core::ptr::null_mut(), Ordering::Release);
                 true
             }
         };
@@ -2715,11 +2881,10 @@ pub(crate) fn stop_gsp_slot(slot_idx: usize) {
         e.on.store(false, Ordering::Release);
         e.pending.store(0, Ordering::Release);
         let mut closed = true;
-        let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        let irq = e.irq.load(Ordering::Acquire);
         if !irq.is_null() {
             let close_rc = unsafe { nv_rs_irq_close(irq) };
             if close_rc != 0 {
-                e.irq.store(irq, Ordering::Release);
                 closed = false;
                 if !e.pci.is_null() {
                     ga10x_gsp::note(
@@ -2731,15 +2896,18 @@ pub(crate) fn stop_gsp_slot(slot_idx: usize) {
                         0,
                     );
                 }
-            } else if !e.pci.is_null() {
-                ga10x_gsp::note(
-                    e.pci,
-                    b"events: stopped (interrupts, GR0 seen, posts, busy retries)\0",
-                    e.irqs.load(Ordering::Relaxed),
-                    e.seen[0].load(Ordering::Relaxed),
-                    e.posts.load(Ordering::Relaxed),
-                    e.busy.load(Ordering::Relaxed),
-                );
+            } else {
+                e.irq.store(core::ptr::null_mut(), Ordering::Release);
+                if !e.pci.is_null() {
+                    ga10x_gsp::note(
+                        e.pci,
+                        b"events: stopped (interrupts, GR0 seen, posts, busy retries)\0",
+                        e.irqs.load(Ordering::Relaxed),
+                        e.seen[0].load(Ordering::Relaxed),
+                        e.posts.load(Ordering::Relaxed),
+                        e.busy.load(Ordering::Relaxed),
+                    );
+                }
             }
         }
         closed
@@ -3115,12 +3283,18 @@ impl Gv100 {
                 }
             };
         }
-        wr(
-            pci,
-            PMC_INTR_EN_CLEAR_NONSTALL,
+        Self::mask_mmio(
             self.mask.load(Ordering::Relaxed) | self.stuck.load(Ordering::Relaxed),
+            |reg, value| wr(pci, reg, value),
+            |reg| rd(pci, reg),
         );
         0
+    }
+
+    fn mask_mmio(mask: u32, write: impl FnOnce(u32, u32), read: impl FnOnce(u32) -> u32) {
+        write(PMC_INTR_EN_CLEAR_NONSTALL, mask);
+        // Flush posted BAR0 mask write before teardown proceeds.
+        let _ = read(PMC_INTR_EN_CLEAR_NONSTALL);
     }
 
     fn unmask_hw(&self, owner_arm: bool) -> i32 {
@@ -4712,6 +4886,242 @@ mod tests {
         assert_eq!(unsafe { ga10x_unmask((e as *mut Events).cast()) }, 0);
         assert!(!e.disp_storm_rearm_used.load(Ordering::Acquire));
         assert!(!e.disp_storm_masked.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn gv100_mask_flushes_nonstall_clear_after_write() {
+        let ops = RefCell::new(std::vec::Vec::new());
+        Gv100::mask_mmio(
+            0x12,
+            |reg, value| ops.borrow_mut().push(('W', reg, value)),
+            |reg| {
+                ops.borrow_mut().push(('R', reg, 0));
+                0
+            },
+        );
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[
+                ('W', PMC_INTR_EN_CLEAR_NONSTALL, 0x12),
+                ('R', PMC_INTR_EN_CLEAR_NONSTALL, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn ga10x_restore_requires_valid_enabled_bits() {
+        let reg = INTR + 0x1608;
+        let write = |_, _| 0;
+        assert_eq!(restore_enable(reg, 3, write, |_| Ok(7)), 0);
+        assert_eq!(restore_enable(reg, 3, write, |_| Ok(1)), -5);
+        assert_eq!(restore_enable(reg, 3, |_, _| -16, |_| Ok(3)), -16);
+        assert_eq!(restore_enable(reg, 3, write, |_| checked_pri_read((0, u32::MAX))), ENODEV);
+        for word in [0xbad0_0000, 0xbadf_ffff] {
+            assert_eq!(checked_pri_read((0, word)), Err(-5));
+            assert_eq!(mask_ga10x_mmio(3, &[0], |_| 1, write, |_| checked_pri_read((0, word))), -5);
+        }
+    }
+
+    #[test]
+    fn ga10x_mask_mmio_flushes_pri_writes_and_propagates_errors() {
+        let ops: RefCell<std::vec::Vec<(char, u32, u32)>> = RefCell::new(std::vec::Vec::new());
+        let rc = mask_ga10x_mmio(
+            0x3,
+            &[0, 2],
+            |leaf| if leaf == 0 { 0x10 } else { 0x40 },
+            |reg, val| {
+                ops.borrow_mut().push(('W', reg, val));
+                0
+            },
+            |reg| {
+                ops.borrow_mut().push(('R', reg, 0));
+                Ok(0)
+            },
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[
+                ('W', INTR + 0x1610, 0x3),
+                ('W', INTR + 0x1400, 0x10),
+                ('W', INTR + 0x1408, 0x40),
+                ('R', INTR + 0x1608, 0),
+            ]
+        );
+
+        // Link loss on trailing readback must fail closed with ENODEV.
+        let rc_lost = mask_ga10x_mmio(0x3, &[0], |_| 0x10, |_, _| 0, |_| Err(ENODEV));
+        assert_eq!(rc_lost, ENODEV);
+
+        // First write error must still attempt remaining masks + readback and return the error.
+        let mut writes = 0usize;
+        let mut read_done = false;
+        let rc_wr = mask_ga10x_mmio(
+            0x3,
+            &[0, 1],
+            |_| 1,
+            |_, _| {
+                writes += 1;
+                if writes == 1 { -5 } else { 0 }
+            },
+            |_| {
+                read_done = true;
+                Ok(0)
+            },
+        );
+        assert_eq!(rc_wr, -5);
+        assert_eq!(writes, 3);
+        assert!(read_done);
+    }
+
+    #[test]
+    fn close_irq_falls_back_to_close_lost_only_on_confirmed_link_loss() {
+        // Healthy close_live succeeds without probing link or calling close_lost.
+        let mut lost_called = false;
+        let rc = close_irq_with_fallback(
+            true,
+            || 0,
+            || panic!("link_lost should not be probed on success"),
+            || {
+                lost_called = true;
+                0
+            },
+        );
+        assert_eq!(rc, 0);
+        assert!(!lost_called);
+
+        // Surprise removal: close_live returns ENODEV and PMC_BOOT_0 read confirms link loss.
+        let rc = close_irq_with_fallback(
+            true,
+            || ENODEV,
+            || true,
+            || {
+                lost_called = true;
+                0
+            },
+        );
+        assert_eq!(rc, 0);
+        assert!(lost_called);
+
+        // Transient ENODEV while BAR0 is still alive must NOT silently skip hardware mask.
+        lost_called = false;
+        let rc = close_irq_with_fallback(
+            true,
+            || ENODEV,
+            || false,
+            || {
+                lost_called = true;
+                0
+            },
+        );
+        assert_eq!(rc, ENODEV);
+        assert!(!lost_called);
+
+        // Non-ENODEV error (EIO) must fail closed without falling back.
+        let rc = close_irq_with_fallback(
+            true,
+            || -5,
+            || true,
+            || {
+                lost_called = true;
+                0
+            },
+        );
+        assert_eq!(rc, -5);
+        assert!(!lost_called);
+
+        // hardware_live == false calls close_lost directly.
+        let rc = close_irq_with_fallback(
+            false,
+            || panic!("close_live should not run when hardware_live == false"),
+            || false,
+            || {
+                lost_called = true;
+                0
+            },
+        );
+        assert_eq!(rc, 0);
+        assert!(lost_called);
+    }
+
+    #[test]
+    fn ga10x_unmask_serializes_with_top_lock_before_disp_lock() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_gsp_regs(on: bool);
+            fn fixture_gsp_regs_of(pci: *mut c_void);
+        }
+        struct FixtureGuard(*mut c_void);
+        impl Drop for FixtureGuard {
+            fn drop(&mut self) {
+                // SAFETY: balances `fixture_gsp_regs(true)` and `fixture_pci_create()`.
+                unsafe {
+                    fixture_gsp_regs(false);
+                    assert_eq!(fixture_pci_close(self.0), 0);
+                }
+            }
+        }
+        let fake_irq = 0x2000usize as *mut c_void;
+        // SAFETY: allocates a real host-unit PCI fixture handle and enables fake BAR0 regs.
+        let fake_pci = unsafe {
+            let pci = fixture_pci_create();
+            assert!(!pci.is_null());
+            fixture_gsp_regs(true);
+            fixture_gsp_regs_of(pci);
+            pci
+        };
+        let _fixture = FixtureGuard(fake_pci);
+        let cell = GSP_EVENT_EMPTY;
+        // SAFETY: local test `Events` instance, exclusively initialized before spawning.
+        let ev_ptr = cell.get();
+        unsafe {
+            let e = &mut *ev_ptr;
+            e.pci = fake_pci;
+            e.vec[SLOT_DISP] = 35; // leaf 1 bit 3
+            e.leaf[0] = 1;
+            e.nleaf = 1;
+            e.top = 1 << (1 / 2);
+            e.irq.store(fake_irq, Ordering::Release);
+        }
+        // Simulate an in-flight `nv_rs_irq_top` holding `owner->top_lock` while TOP_EN is
+        // transiently cleared (the non-single-MSI `TOP_EN_CLEAR -> TOP_EN_SET` window).
+        wr(fake_pci, INTR + 0x1608, 0);
+        wr(fake_pci, INTR + 0x1204, 0);
+
+        let started = std::sync::Arc::new(AtomicBool::new(false));
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let started_bg = std::sync::Arc::clone(&started);
+        let done_bg = std::sync::Arc::clone(&done);
+        let ev_addr = ev_ptr as usize;
+
+        let top_guard = TopLockGuard::acquire(fake_irq);
+        let disp_guard = DispIrqGuard::acquire(fake_pci);
+        let handle = std::thread::spawn(move || {
+            started_bg.store(true, Ordering::Release);
+            // SAFETY: `ev_addr` points to the stack-pinned `Events` kept alive until `join()`.
+            let rc = unsafe { ga10x_unmask(ev_addr as *mut c_void) };
+            done_bg.store(true, Ordering::Release);
+            rc
+        });
+
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Drop `DispIrqGuard` while still holding `TopLockGuard`: `ga10x_unmask` must still
+        // block on `owner->top_lock` before touching MMIO or `DispIrqGuard`.
+        drop(disp_guard);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert!(!done.load(Ordering::Acquire));
+        assert_eq!(rd(fake_pci, INTR + 0x1608), 0);
+
+        // Release `owner->top_lock` (top half finished); `ga10x_unmask` must now complete cleanly.
+        drop(top_guard);
+        let rc = handle.join().expect("ga10x_unmask thread panicked");
+        assert_eq!(rc, 0);
+        assert!(done.load(Ordering::Acquire));
+        assert_eq!(rd(fake_pci, INTR + 0x1608) & 1, 1);
+        assert_eq!(rd(fake_pci, INTR + 0x1204) & (1 << 3), 1 << 3);
     }
 }
 

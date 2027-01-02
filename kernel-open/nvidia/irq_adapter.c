@@ -436,10 +436,17 @@ int nv_rs_irq_arm_with(struct nv_rs_irq *owner, int (*bound)(void *),
     if (!owner) return -EINVAL;
     mutex_lock(&owner->transition);
     if (owner->closing) { error = -ENODEV; goto done; }
-    if (owner->armed) { error = -EBUSY; goto done; }
+    if (owner->armed && (!owner->mask_required || unmask)) {
+        error = -EBUSY;
+        goto done;
+    }
     if (!owner->context || owner->bind_cleanup) { error = -EOPNOTSUPP; goto done; }
     if (nv_rs_pci_is_removed(owner->pci)) { error = -ENODEV; goto done; }
     if (owner->all_bank_fail_closed) { error = -EIO; goto done; }
+    /* A failed first mask may have reached hardware before readback failed.
+     * Suspend rollback must restore sources without enabling the lines twice. */
+    if (owner->armed)
+        goto restore_sources;
     if (owner->mode != NV_RS_IRQ_INTX) {
         for (i = 0; i < owner->count; i++) enable_irq(owner->vectors[i].linux_irq);
         owner->lines_enabled = true;
@@ -447,6 +454,7 @@ int nv_rs_irq_arm_with(struct nv_rs_irq *owner, int (*bound)(void *),
     /* IRQ handlers must be armed before a source can interrupt on unmask. */
     smp_store_release(&owner->armed, true);
     NV_RS_IRQ_NOTE_ARM(owner);
+restore_sources:
     if (unmask && bound == owner->ops.unmask) {
         unsigned long flags;
 
