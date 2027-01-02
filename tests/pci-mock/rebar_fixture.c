@@ -53,6 +53,7 @@ static void reset_rebar_mocks(struct pci_dev *p)
     current = p;
     rebar_possible_sizes = (1UL << 8) | (1UL << 12) | (1UL << 14); /* 256M, 4G, 16G */
     rebar_host_bridge.preserve_config = false;
+    rebar_test_module_fallback = false;
     rebar_vga_default = NULL;
     rebar_video_primary = false;
     rebar_pci_cmd = PCI_COMMAND_MEMORY | 0x04;
@@ -71,6 +72,11 @@ static void reset_rebar_mocks(struct pci_dev *p)
     rebar_assign_zeroes_bar3_flags = false;
     rebar_cmd_read_fail = false;
     rebar_cmd_write_fail_at = 0;
+    aperture_remove_calls = 0;
+    aperture_remove_last_pdev = NULL;
+    aperture_remove_last_name = NULL;
+    aperture_remove_err = 0;
+    remove_conflicting_fb = false;
     dev_infos = 0;
     dev_warns = 0;
     dev_errs = 0;
@@ -81,6 +87,8 @@ int main(void)
     struct pci_dev p;
     struct nv_rs_pci *lease = NULL;
     struct resource child_fb = {0};
+
+    CHECK(!remove_conflicting_fb);
 
     /* A 64-bit BAR0 shifts the PF resource indices. BAR1 failure must not
      * prevent BAR3 reassignment, and an untouched BAR3 must stay untouched. */
@@ -459,6 +467,82 @@ int main(void)
     CHECK(nv_rs_pci_open(&p, &lease) == -EIO);
     CHECK(lease == NULL && rebar_resize_calls == 1 && rebar_cmd_writes == 2);
     CHECK(dev_errs == 1);
+
+    /* 21. Default remove_conflicting_fb=0 leaves firmware framebuffers untouched and logs a hint
+     * when a BAR1/BAR3 child resource is present (#1838). */
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    p.resource[1].child = &child_fb;
+    nv_rs_pci_remove_conflicting_fb(&p);
+    CHECK(aperture_remove_calls == 0 && dev_infos == 1 && dev_warns == 0);
+
+    /* 21b. Same hint path on a primary display GPU with BAR1 child resource when disabled. */
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    rebar_vga_default = &p;
+    p.resource[1].child = &child_fb;
+    nv_rs_pci_remove_conflicting_fb(&p);
+    CHECK(aperture_remove_calls == 0 && dev_infos == 1 && dev_warns == 0);
+
+    /* 22. remove_conflicting_fb=1 calls aperture_remove_conflicting_pci_devices(pdev, "nvidia_rs")
+     * and logs info when primary/fb was present. */
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    rebar_vga_default = &p;
+    remove_conflicting_fb = true;
+    nv_rs_pci_remove_conflicting_fb(&p);
+    CHECK(aperture_remove_calls == 1 && aperture_remove_last_pdev == &p);
+    CHECK(aperture_remove_last_name != NULL && strcmp(aperture_remove_last_name, "nvidia_rs") == 0);
+    CHECK(dev_infos == 1 && dev_warns == 0);
+
+    /* 23. remove_conflicting_fb=1 on a secondary GPU with no primary display or BAR1/BAR3 child
+     * skips aperture handoff so an unrelated firmware console is never disturbed. */
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    remove_conflicting_fb = true;
+    nv_rs_pci_remove_conflicting_fb(&p);
+    CHECK(aperture_remove_calls == 0 && dev_infos == 0 && dev_warns == 0);
+
+    /* 23b. remove_conflicting_fb=1 on a non-primary GPU whose BAR1 has a child resource warns
+     * and skips aperture handoff so global sysfb_disable() never disturbs the primary GPU's
+     * firmware console. */
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    p.resource[1].child = &child_fb;
+    remove_conflicting_fb = true;
+    nv_rs_pci_remove_conflicting_fb(&p);
+    CHECK(aperture_remove_calls == 0 && dev_infos == 0 && dev_warns == 1);
+
+    /* 23c. Module fallback without a positive video match uses the ROM shadow
+     * flag even when the VGA default points to this GPU. */
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    rebar_test_module_fallback = true;
+    rebar_vga_default = &p;
+    p.resource[1].child = &child_fb;
+    remove_conflicting_fb = true;
+    nv_rs_pci_remove_conflicting_fb(&p);
+    CHECK(aperture_remove_calls == 0 && dev_warns == 1);
+
+    p.resource[PCI_ROM_RESOURCE].flags = IORESOURCE_ROM_SHADOW;
+    nv_rs_pci_remove_conflicting_fb(&p);
+    CHECK(aperture_remove_calls == 1 && aperture_remove_last_pdev == &p);
+    CHECK(dev_infos == 1 && dev_warns == 1);
+
+    /* 24. Non-zero error from aperture_remove_conflicting_pci_devices logs a warning and returns. */
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    rebar_vga_default = &p;
+    remove_conflicting_fb = true;
+    aperture_remove_err = -EBUSY;
+    nv_rs_pci_remove_conflicting_fb(&p);
+    CHECK(aperture_remove_calls == 1 && dev_infos == 0 && dev_warns == 1);
+
+    /* 25. NULL pdev is a safe no-op even when remove_conflicting_fb=1. */
+    reset_rebar_mocks(&p);
+    remove_conflicting_fb = true;
+    nv_rs_pci_remove_conflicting_fb(NULL);
+    CHECK(aperture_remove_calls == 0 && dev_infos == 0 && dev_warns == 0);
 
     CHECK(allocations == 0 && warnings == 0);
     printf("{\"production_rebar_checks\":%u,\"physical_device_access\":false}\n", checks);

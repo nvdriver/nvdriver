@@ -67,6 +67,7 @@ struct nv_rs_gpu_owner {
     int rm_minor;
     struct miscdevice open_device;
     bool open_registered;
+    bool open_ready;
     bool open_removing;
     bool registered,owns_pci;
     struct mutex runtime_lock;
@@ -3202,6 +3203,9 @@ static int nv_rs_open_admission(struct nv_rs_gpu_owner *owner)
 {
     if (smp_load_acquire(&owner->open_removing))
         return -ENODEV;
+    /* Probe has not finished the framebuffer handoff (stock divergence SD-3828). */
+    if (!smp_load_acquire(&owner->open_ready))
+        return -EBUSY;
 
     /* If the background runtime worker already owns a live, ready session,
      * reuse it instead of re-entering first-open under misc_mtx (#57).
@@ -3341,6 +3345,11 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
         owner->open_device.name = NULL;
     }
     return error;
+}
+
+void nv_rs_gpu_owner_enable_open(struct nv_rs_gpu_owner *owner)
+{
+    smp_store_release(&owner->open_ready, true);
 }
 
 void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner)

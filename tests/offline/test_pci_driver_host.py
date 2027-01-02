@@ -554,6 +554,8 @@ static bool mock_admitted = true;
 bool nv_rs_pci_admitted(u8 cls, u32 sub, u16 ven, u16 dev, u16 sven, u16 sdev, bool named)
 { (void)cls; (void)sub; (void)ven; (void)dev; (void)sven; (void)sdev; (void)named; return mock_admitted; }
 
+void nv_rs_pci_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; }
+
 static int mock_pci_open_ret = 0;
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 {
@@ -670,6 +672,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     return 0;
 }
 int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *o) { (void)o; return mock_owner_reg_open_ret; }
+void nv_rs_gpu_owner_enable_open(struct nv_rs_gpu_owner *owner) { (void)owner; }
 void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *o) { (void)o; mock_owner_unreg_open_calls++; }
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *o)
 {

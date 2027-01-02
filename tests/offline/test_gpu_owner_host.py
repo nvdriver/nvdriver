@@ -1926,6 +1926,9 @@ static void test_owner_lifecycle_and_diag_open(void)
     /* Diagnostic open/release gating */
     struct inode inode = {0};
     struct file filp = { .private_data = M.registered_misc };
+    assert(M.registered_misc->fops->open(&inode, &filp) == -EBUSY);
+    nv_rs_gpu_owner_enable_open(owner);
+
     /* Suspended without resume_failed -> -EBUSY */
     M.pm_is_suspended = true;
     M.pm_has_resume_failed = false;

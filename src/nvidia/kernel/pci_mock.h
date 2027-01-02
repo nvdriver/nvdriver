@@ -156,7 +156,7 @@ u16 device_status;
 #ifdef NV_RS_PCI_TEST_SRIOV
 struct resource resource[13]; /* 6 PF BARs, the ROM, 6 VF BARs */
 #else
-struct resource resource[6];
+struct resource resource[7]; /* 6 PF BARs and the ROM */
 #endif
 #endif
 };
@@ -217,8 +217,22 @@ static resource_size_t pci_resource_start(struct pci_dev*p,int bar){return bar==
 static resource_size_t pci_resource_len(struct pci_dev*p,int bar){return bar==0?p->length:(p->resource[bar].end?resource_size(&p->resource[bar]):0);}
 static unsigned long rebar_possible_sizes;
 static struct pci_host_bridge rebar_host_bridge;
+#define PCI_ROM_RESOURCE 6
+#define IORESOURCE_ROM_SHADOW 0x0002
+static bool rebar_test_module_fallback;
 static struct pci_dev *rebar_vga_default;
 static bool rebar_video_primary;
+static unsigned int aperture_remove_calls;
+static struct pci_dev *aperture_remove_last_pdev;
+static const char *aperture_remove_last_name;
+static int aperture_remove_err;
+static int aperture_remove_conflicting_pci_devices(struct pci_dev *p, const char *name)
+{
+    aperture_remove_calls++;
+    aperture_remove_last_pdev = p;
+    aperture_remove_last_name = name;
+    return aperture_remove_err;
+}
 static u16 rebar_pci_cmd;
 static bool rebar_cmd_read_fail;
 static unsigned int rebar_cmd_write_fail_at; /* 1-based PCI_COMMAND write that fails; 0 = none */

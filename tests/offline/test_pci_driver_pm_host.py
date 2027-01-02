@@ -883,6 +883,7 @@ bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
     (void)subvendor; (void)subdevice; (void)named;
     return true;
 }
+void nv_rs_pci_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; }
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out) {
     assert(!mock_reading_status);
     (void)pdev;
@@ -968,6 +969,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
 }
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner) { (void)owner; }
 int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner) { (void)owner; return M.register_open_ret; }
+void nv_rs_gpu_owner_enable_open(struct nv_rs_gpu_owner *owner) { (void)owner; }
 void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner) { (void)owner; }
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return &owner->gpu_state_token; }
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner) {

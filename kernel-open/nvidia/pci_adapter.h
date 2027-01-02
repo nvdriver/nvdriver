@@ -17,6 +17,9 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out);
 int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar);
 /* enable_resizable_bar: whether probe resizes BAR1 (false in builds without the ReBAR path). */
 bool nv_rs_pci_resizable_bar_enabled(void);
+/* remove_conflicting_fb: opt-in handoff of firmware framebuffers (efifb/efidrm/simpledrm/vesafb)
+ * overlapping an admitted PCI GPU during probe (#1838). */
+void nv_rs_pci_remove_conflicting_fb(struct pci_dev *pdev);
 /* NVreg_EnablePCIERelaxedOrderingMode: 0=off (stock default), 1=safe enable, 2=force enable. */
 u32 nv_rs_pci_relaxed_ordering_mode(void);
 /* Per-device authorization: true iff Relaxed Ordering is enabled and active on this PCI lease. */

@@ -300,6 +300,7 @@ void vm_gp100_profile(struct pci_dev *pdev)
     CHECK(nv_rs_pci_get(pci));
     CHECK(!nv_rs_gpu_owner_create(pci, &info, &owner));
     CHECK(!nv_rs_gpu_owner_register_open(owner));
+    nv_rs_gpu_owner_enable_open(owner);
     power_usage = vm_pci_power_usage(pci);
     snprintf(node, sizeof(node), "/dev/nvidia-rs-%s", dev_name(&pdev->dev));
 

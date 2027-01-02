@@ -1825,6 +1825,33 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_open`), comment `stock divergence SD-3860`.
 - **Status:** open.
 
+### SD-3828: `remove_conflicting_fb=1` removes the firmware framebuffer in the PCI probe, and diagnostic opens wait for it
+
+- **Stock:** the handoff belongs to nvidia-drm, which removes conflicting firmware framebuffers when it registers a
+  modeset device with `fbdev` on (`kernel-open/nvidia-drm/nvidia-drm-drv.c`, `nv_drm_register_drm_device`; from the
+  open source, not checked against the 580.178.04 binary). `nvidia.ko` has no such parameter, and no
+  `/dev/nvidia-rs-<bdf>` node to gate.
+- **nvdriver:** with the opt-in `remove_conflicting_fb=1`, `nv_rs_probe` calls
+  `aperture_remove_conflicting_pci_devices` for the primary display GPU, without nvidia-drm. The probe first registers
+  `/dev/nvidia-rs-<bdf>`, then runs the handoff, then sets `open_ready`. Until then an open of that node returns
+  `-EBUSY`. The gate applies at every setting. With the default `0` the framebuffer stays and a claimed BAR1 or BAR3
+  is only logged. With `1`, if `video_is_primary_device()` is unavailable or returns false, module builds
+  check `IORESOURCE_ROM_SHADOW` on the PCI ROM. A GPU hosting the firmware framebuffer can lack that flag.
+  The probe then skips handoff and warns that it could not identify the primary GPU if BAR1 or BAR3 has a
+  child resource. Without a child the skip is silent. A kernel build without `<linux/aperture.h>` or `CONFIG_APERTURE_HELPERS` skips the handoff,
+  and the helper itself can fail. The probe still sets `open_ready` in all these cases, and the framebuffer
+  may still hold BAR1. Unbind the firmware framebuffer driver manually before the first open then.
+- **Why:** on a host without `nvidia_rs_drm`, a firmware framebuffer that stays bound to BAR1 can make the first open
+  fail (#1838). Registration can fail, so it comes before the handoff: a GPU whose probe fails there keeps its console.
+- **Stock's likely reason:** guess: only a driver that brings its own console should take the firmware's away.
+- **Suspect it when:** the firmware console goes blank at module load with `remove_conflicting_fb=1` and nothing
+  replaces it, or an open of `/dev/nvidia-rs-<bdf>` during the probe returns `-EBUSY`. Also when the first open still
+  fails on BAR1 with `remove_conflicting_fb=1` and the log has `was not identified as primary`, `failed to remove conflicting firmware framebuffers` or
+  `this kernel build lacks <linux/aperture.h> or CONFIG_APERTURE_HELPERS`: the handoff did not succeed.
+- **Code:** `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_remove_conflicting_fb`), `kernel-open/nvidia/pci_driver.c`
+  (`nv_rs_probe`), `kernel-open/nvidia/gpu_owner.c` (`nv_rs_open_admission`), comments `stock divergence SD-3828`.
+- **Status:** open.
+
 ### SD-5410 — GK104 BAR1 bind uses posted `BAR1_BLOCK` readback and TLB invalidate instead of requiring `NV_PBUS_BIND_STATUS`
 
 - **Stock:** 580.178.04 `_nv039290rm` (`KernelBus+4e8`, documented in `src/nvidia/src/mmu/bar1_setup.rs:34`) writes
