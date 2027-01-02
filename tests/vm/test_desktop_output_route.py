@@ -98,6 +98,14 @@ static int mock_ioctl(int fd, unsigned long op, ...) {
         q->possible_crtcs = q->plane_id == 33 ? 2 : 1;
     } else if (op == DRM_IOCTL_MODE_OBJ_GETPROPERTIES) {
         struct drm_mode_obj_get_properties *q = arg;
+        if (q->obj_type == DRM_MODE_OBJECT_CRTC) {
+            if (q->count_props >= 1 && q->props_ptr) {
+                *(uint32_t *)(uintptr_t)q->props_ptr = 300;
+                *(uint64_t *)(uintptr_t)q->prop_values_ptr = 0;
+            }
+            q->count_props = 1;
+            return 0;
+        }
         if (q->obj_type != DRM_MODE_OBJECT_PLANE) { q->count_props = 0; return 0; }
         if (q->count_props >= 1 && q->props_ptr) {
             *(uint32_t *)(uintptr_t)q->props_ptr = q->obj_id + 100;
@@ -106,6 +114,10 @@ static int mock_ioctl(int fd, unsigned long op, ...) {
         q->count_props = 1;
     } else if (op == DRM_IOCTL_MODE_GETPROPERTY) {
         struct drm_mode_get_property *q = arg;
+        if (q->prop_id == 300) {
+            strcpy(q->name, "ACTIVE");
+            return 0;
+        }
         strcpy(q->name, "type");
         atomic_plane = q->prop_id - 100;
     } else if (op == DRM_IOCTL_NVIDIA_GET_DEV_INFO) {
@@ -383,6 +395,7 @@ static int mock_drm_fd = 900;
 static uint32_t g_gpu_id = 7, g_page_kind = 0xfe, g_page_gen = 0;
 static int scanout_active, atomic_enable_cnt, atomic_disable_cnt;
 static int blob_cnt, fb_cnt, dumb_cnt, pending_flip, nvkms_cmd59_head = -1;
+static int delivered_head = -1;
 static uint64_t pending_cookie;
 static uint32_t pending_crtc;
 static int drop_enable_flip;
@@ -401,6 +414,7 @@ static int evo_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
     (void)timeout;
     for (nfds_t i = 0; i < nfds; i++) {
         if ((fds[i].fd == mock_drm_fd && pending_flip) || fds[i].fd == next_ev_fd) {
+            if (fds[i].fd == next_ev_fd) delivered_head = nvkms_cmd59_head;
             fds[i].revents = POLLIN;
             return 1;
         }
@@ -637,7 +651,7 @@ int main(void) {
             crtc_hw_head = (uint32_t)k;
             scanout_active = k == 1;
             other_active_heads = k == 1 ? 0 : 1u << ((k + 2) % 4);
-            ms_open_seq = 0; next_ev_fd = -1; nvkms_cmd59_head = -1;
+            ms_open_seq = 0; next_ev_fd = -1; nvkms_cmd59_head = delivered_head = -1;
             atomic_enable_cnt = atomic_disable_cnt = 0;
             memset(&r, 0, sizeof(r));
             r.first_crtc_id = 42; r.crtc_mask = 1u << ((k + 1) % 4); r.first_connector_id = 55;
@@ -645,15 +659,18 @@ int main(void) {
             assert(check_dev_info(mock_drm_fd, &r) == 1);
             assert(evo_page_kind(&r) == 1);
             assert(check_modeset_ioctl("./mock-ms", mock_drm_fd, &r) == 1);
-            assert(nvkms_cmd59_head == (int)crtc_hw_head);
+            assert(delivered_head == (int)crtc_hw_head);
+            if (k == 1) assert(nvkms_cmd59_head == 3);
             assert(atomic_enable_cnt == (k != 1) && atomic_disable_cnt == (k != 1));
             assert(scanout_active == (k == 1));
             if (k == 1) {
                 assert(!check_atomic_modeset_vblank(mock_drm_fd, &r));
                 other_active_heads = 1u << 3;
+                delivered_head = -1;
                 ms_open_seq = 0;
                 assert(!check_modeset_ioctl("./mock-ms", mock_drm_fd, &r));
                 assert(last_nvkms_cmd == 59 && scanout_active);
+                assert(delivered_head == 3); /* Both heads delivered, so attribution is inconclusive. */
                 assert(!atomic_enable_cnt && !atomic_disable_cnt);
             }
             assert(blob_cnt == 0 && fb_cnt == 0 && dumb_cnt == 0);

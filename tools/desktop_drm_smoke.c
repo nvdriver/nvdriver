@@ -1477,8 +1477,15 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	uint64_t active;
 
 	/* The destructive flip sequence requires an idle CRTC. */
-	if (!drm_object_property(fd, r->first_crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE", &active) ||
-	    active || !lookup_atomic_props(fd, r, &props))
+	if (!drm_object_property(fd, r->first_crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE", &active))
+		return 0;
+	if (active) {
+		fprintf(stderr, "atomic_modeset_vblank skipped: CRTC %u is active. "
+			"Release it from the display server or fbdev console before retrying.\n",
+			r->first_crtc_id);
+		return 0;
+	}
+	if (!lookup_atomic_props(fd, r, &props))
 		return 0;
 
 	if (!create_dumb_xrgb_fb(fd, w, h, &handle1, &fb_id1))
@@ -2512,7 +2519,8 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			uint32_t vb_head, vb_heads = physical ? num_heads : 1u, busy = 0;
 			int stage, rc;
 
-			/* Borrow live scanout without changing its mode, routing or FB. */
+			/* DRM indices can differ from hardware heads. For an idle CRTC,
+			 * only a newly delivering head can identify its temporary scanout. */
 			uint64_t active = 0;
 
 			if (physical && !drm_object_property(drm_fd, r->first_crtc_id,
@@ -2522,11 +2530,16 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 				rc = nvkms_notify_vblank(ms_fd, r->modeset_path, dev_h, disp_h, vb_head);
 				if (rc == 0)
 					busy |= 1u << vb_head;
-				else if (active && rc != 85)
+				else if (rc != 85)
 					MS_FAIL(rc);
 			}
-			if (active && (!busy || (busy & (busy - 1))))
+			if (active && !busy)
 				MS_FAIL(85);
+			if (active && (busy & (busy - 1))) {
+				fprintf(stderr, "NOTIFY_VBLANK inconclusive: multiple heads delivered "
+					"(mask %#x), cannot identify CRTC %u\n", busy, r->first_crtc_id);
+				MS_FAIL(101);
+			}
 
 			memset(&scanout, 0, sizeof(scanout));
 			if (physical && !active && !smoke_crtc_scanout_begin(drm_fd, r, &scanout))
