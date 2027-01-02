@@ -69,3 +69,30 @@ class UnambiguousCaptureTests(unittest.TestCase):
 
     def test_nonfinite_number_is_rejected(self):
         self.assert_capture_rejected(b'{"records":[{"status":NaN}]}', "nonfinite evidence JSON number: NaN")
+
+
+class CaptureDriverTests(unittest.TestCase):
+    REPORTS = Path(__file__).resolve().parents[2] / "reports"
+    ORIGINAL = REPORTS / "software-controls-replay-original.json"
+    RUST = REPORTS / "software-controls-rust-live.json"
+
+    def compare(self, original, rust):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.json"
+            with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as result:
+                main(["--original", str(original), "--rust", str(rust), "--out", str(report)])
+            return result.exception.code, report.exists()
+
+    def test_recorded_original_and_rust_captures_are_compared(self):
+        self.assertEqual(self.compare(self.ORIGINAL, self.RUST), (0, True))
+
+    def test_capture_of_the_wrong_driver_is_rejected(self):
+        original_as_rust = f"{self.ORIGINAL}: captured from /dev/nvidiactl, expected /dev/nvidia-rsctl"
+        rust_as_original = f"{self.RUST}: captured from /dev/nvidia-rsctl, expected /dev/nvidiactl"
+        for original, rust, message in (
+            (self.ORIGINAL, self.ORIGINAL, original_as_rust),
+            (self.RUST, self.RUST, rust_as_original),
+            (self.RUST, self.ORIGINAL, rust_as_original),
+        ):
+            with self.subTest(original=original.name, rust=rust.name):
+                self.assertEqual(self.compare(original, rust), (message, False))

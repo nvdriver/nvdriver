@@ -58,6 +58,14 @@ def compare_records(original, rust, *, original_path="Original capture", rust_pa
         raise SystemExit(f"{original_path}: expected a JSON object")
     if not isinstance(rust, dict):
         raise SystemExit(f"{rust_path}: expected a JSON object")
+    # The probe scripts record the node they opened, which identifies the driver.
+    # Two captures of the same driver can match without saying anything about parity.
+    for path, capture, expected in (
+        (original_path, original, "/dev/nvidiactl"),
+        (rust_path, rust, "/dev/nvidia-rsctl"),
+    ):
+        if capture.get("node", expected) != expected:
+            raise SystemExit(f"{path}: captured from {capture['node']}, expected {expected}")
     orig_records = original.get("records")
     rust_records = rust.get("records")
     if not isinstance(orig_records, list) or not isinstance(rust_records, list):
