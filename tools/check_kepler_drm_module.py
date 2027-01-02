@@ -36,10 +36,12 @@ _RE_A64_BRANCH = re.compile(r"^(?:b(?:\.[a-z]+)?|bl|cbn?z|tbn?z|adrp?)$")
 _RE_A64_REG = re.compile(r"\b[vqdsbh](?:[0-9]|[12][0-9]|3[01])\b")
 _RE_X86_INS = re.compile(r"^\s*[0-9a-f]+:\s+(?:[0-9a-f]{2}\s+)+\t([^\n]+)$")
 _RE_X86_PREFIX = re.compile(
-    r"^(?:(?:rep[nez]?|lock|data16|addr16|data32|addr32|cs|ds|es|fs|gs|ss|notrack|bnd|rex(?:\.[wrxb]+)?|cs\.|ds\.)\s+)+"
+    r"^(?:(?:rep[nez]?|lock|data16|addr16|data32|addr32|cs|ds|es|fs|gs|ss|notrack|bnd|rex(?:\.[WRXBwrxb]+)?|cs\.|ds\.)\s+)+"
 )
-_RE_X86_X87 = re.compile(r"^f(?:ld|st|add|sub|mul|div)\w*\b")
-_RE_X86_SIMD_REG = re.compile(r"%(?:[xyz]mm\d+|mm\d|st(?:\(\d+\))?)\b")
+_RE_X86_X87_OR_SIMD = re.compile(
+    r"^(?:f\w*|emms|vzeroupper|vzeroall|ldmxcsr|stmxcsr)\b"
+)
+_RE_X86_SIMD_REG = re.compile(r"%(?:[xyz]mm\d+|mm\d|k[0-7]|st(?:\(\d+\))?)\b")
 
 relocs = run("readelf", "-rW", str(module))
 got = sorted(set(re.findall(r"R_X86_64_\w*GOT\w*|R_AARCH64_\w*GOT\w*", relocs)))
@@ -75,7 +77,7 @@ else:
             problems.append("SIMD/x87 instruction near " + ins)
             break
         stripped = _RE_X86_PREFIX.sub("", ins)
-        if _RE_X86_X87.match(stripped):
+        if _RE_X86_X87_OR_SIMD.match(stripped):
             problems.append("SIMD/x87 instruction near " + ins)
             break
 if problems:
