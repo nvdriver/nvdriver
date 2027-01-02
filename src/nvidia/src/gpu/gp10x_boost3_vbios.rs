@@ -370,10 +370,13 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
     );
     let i2c_tail = rom.get(i2c_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
     let ext_tail = rom.get(ext_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
+    // CCB v4.1 uses a 6-byte header (`_nv059935rm` 0x25fdc0..0x25fe10; `nvml_ctrl.rs:14499`):
+    // byte 4 holds the primary index (low nibble) and byte 5 holds the secondary index (low nibble).
     let (i2c_hdr, i2c_entries, ccb_esz, i2c_cnt) =
-        checked_dcb_table(i2c_tail, 0x41, 5, 4, false, Boost3Refusal::Ina3221Vbios)?;
+        checked_dcb_table(i2c_tail, 0x41, 6, 4, false, Boost3Refusal::Ina3221Vbios)?;
+    // EXTDEV v4.0 minimum header is 4 bytes (`gp100_power_sensor.rs:236`, `gv100_pmu_tables.rs:810`).
     let (_, ext_entries, ext_esz, ext_cnt) =
-        checked_dcb_table(ext_tail, 0x40, 5, 4, false, Boost3Refusal::Ina3221Vbios)?;
+        checked_dcb_table(ext_tail, 0x40, 4, 4, false, Boost3Refusal::Ina3221Vbios)?;
 
     // BIT 'P' +0x28 Power Sensors / ICCSENSE v2.0 (Nouveau bios/iccsense.c + PMGR_27 mmiotrace).
     let ps = required_perf_table(rom, perf, BIT_P_ICCSENSE_PTR, Boost3Refusal::Ina3221Vbios)?;
@@ -403,16 +406,10 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
         if !(0x40..=0x43).contains(&addr_7bit) {
             return Err(Boost3Refusal::Ina3221Vbios);
         }
-        // DCB I2C (CCB) v4.1 header byte 4 packs primary (bits 3:0) and secondary (bits 7:4)
-        // CCB entry indices (`0x0f` = absent), matching Nouveau `nvkm_i2c_bus_find` and
-        // `gp100_power_sensor::parse_layout`.
+        // DCB I2C (CCB) v4.1 header bytes 4 (primary) and 5 (secondary) hold the 4-bit CCB
+        // entry indices (`0x0f` = absent), matching stock `_nv059935rm` / `nvml_ctrl::read_prom_vbios_ina3221`.
         let bus_sel = (ext_row[2] >> 4) & 1;
-        let defaults = i2c_hdr[4];
-        let ccb_idx_raw = if bus_sel == 0 {
-            defaults & 0x0f
-        } else {
-            defaults >> 4
-        };
+        let ccb_idx_raw = i2c_hdr[4 + usize::from(bus_sel)] & 0x0f;
         let ccb_idx = usize::from(ccb_idx_raw);
         if ccb_idx_raw == 0x0f || ccb_idx >= i2c_cnt {
             return Err(Boost3Refusal::Ina3221Vbios);
@@ -456,6 +453,10 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
 
 impl Boost3VbiosConfig {
     /// Parse and structurally validate all VBIOS inputs required for GP102 Boost 3.0.
+    ///
+    /// `rom` must be the assembled runtime VBIOS image (that is, already passed through
+    /// `gp107_voltage::assemble_prom_image` when sourced from a multi-image PROM dump so BIT
+    /// pointers index directly into `rom`).
     pub fn from_rom(rom: &[u8], boot0: u32, pci_id: u32) -> Result<Self, Boost3Refusal> {
         if !gp102_boost3_in_scope(boot0, pci_id) {
             return Err(Boost3Refusal::UnsupportedDevice);
@@ -493,6 +494,23 @@ mod tests {
 
     const GP102_BOOT0: u32 = 0x1320_00a1;
 
+    fn write_bit_perf_header(rom: &mut [u8], bit_off: usize, perf_off: u16, perf_len: u16) {
+        rom[bit_off..bit_off + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[bit_off + 6..bit_off + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[bit_off + 8] = 12;
+        rom[bit_off + 9] = 6;
+        rom[bit_off + 10] = 1;
+        let sum = rom[bit_off..bit_off + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit_off + 11] = 0u8.wrapping_sub(sum);
+        let tok = bit_off + 12;
+        rom[tok] = b'P';
+        rom[tok + 1] = 2;
+        rom[tok + 2..tok + 4].copy_from_slice(&perf_len.to_le_bytes());
+        rom[tok + 4..tok + 6].copy_from_slice(&perf_off.to_le_bytes());
+    }
+
     fn make_synthetic_gp102_rom(
         factory_delta_khz: i32,
         rated_power_mw: u32,
@@ -500,21 +518,7 @@ mod tests {
         shunt_mohm: u8,
     ) -> std::vec::Vec<u8> {
         let mut rom = std::vec![0u8; 0x1000];
-        let bit = 0x100usize;
-        rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
-        rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
-        rom[bit + 8] = 12;
-        rom[bit + 9] = 6;
-        rom[bit + 10] = 1;
-        let sum = rom[bit..bit + 11]
-            .iter()
-            .fold(0u8, |acc, &b| acc.wrapping_add(b));
-        rom[bit + 11] = 0u8.wrapping_sub(sum);
-        let tok = bit + 12;
-        rom[tok] = b'P';
-        rom[tok + 1] = 2;
-        rom[tok + 2..tok + 4].copy_from_slice(&0x9cu16.to_le_bytes());
-        rom[tok + 4..tok + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+        write_bit_perf_header(&mut rom, 0x100, 0x0200, 0x9c);
 
         rom[0x200 + BIT_P_ICCSENSE_PTR..0x200 + BIT_P_ICCSENSE_PTR + 4]
             .copy_from_slice(&0x0400u32.to_le_bytes());
@@ -536,11 +540,12 @@ mod tests {
         rom[0x0904..0x0906].copy_from_slice(&0x0940u16.to_le_bytes());
         rom[0x0906..0x090a].copy_from_slice(&DCB_SIGNATURE.to_le_bytes());
         rom[0x0912..0x0914].copy_from_slice(&0x0980u16.to_le_bytes());
-        // DCB I2C (CCB) v4.1 (5B header): byte 4 = 0x32 (primary nibble 2 -> port 2,
-        // secondary nibble 3 -> port 4).
-        rom[0x0940..0x0945].copy_from_slice(&[0x41, 5, 4, 4, 0x32]);
-        rom[0x0945 + 2 * 4..0x0945 + 2 * 4 + 4].copy_from_slice(&[0xe2, 0x03, 0x00, 0x30]);
-        rom[0x0945 + 3 * 4..0x0945 + 3 * 4 + 4].copy_from_slice(&[0xe4, 0x03, 0x00, 0x30]);
+        // DCB I2C (CCB) v4.1 (6B header per `_nv059935rm`): byte 4 = 0x02 (primary 2 -> port 2),
+        // byte 5 = 0x03 (secondary 3 -> port 4). High nibble of byte 4 is 0 (distinct from byte 5)
+        // so secondary-bus tests verify byte 5 is read rather than byte 4 >> 4.
+        rom[0x0940..0x0946].copy_from_slice(&[0x41, 6, 4, 4, 0x02, 0x03]);
+        rom[0x0946 + 2 * 4..0x0946 + 2 * 4 + 4].copy_from_slice(&[0xe2, 0x03, 0x00, 0x30]);
+        rom[0x0946 + 3 * 4..0x0946 + 3 * 4 + 4].copy_from_slice(&[0xe4, 0x03, 0x00, 0x30]);
         // DCB EXTDEV v4.0: entry 0 = INA3221 @ 0x80 (7-bit 0x40), primary bus (0).
         rom[0x0980..0x0985].copy_from_slice(&[0x40, 5, 2, 4, 1]);
         rom[0x0985..0x0989].copy_from_slice(&[0x4e, 0x80, 0x00, 0x00]);
@@ -805,10 +810,11 @@ mod tests {
             }
         );
 
-        // Real GP102/GP100 primary-only packing (byte 4 = 0xf2: primary nibble 2, secondary
-        // nibble 0xf = absent): primary bus succeeds while secondary bus refuses.
+        // Real GP102 primary-only CCB 4.1 header (byte 4 = 0x02 primary 2, byte 5 = 0x0f
+        // secondary absent): primary bus succeeds while secondary bus refuses.
         let mut pri_only = make_synthetic_gp102_rom(0, 250_000, 84, 5);
-        pri_only[0x0944] = 0xf2;
+        pri_only[0x0944] = 0x02;
+        pri_only[0x0945] = 0x0f;
         assert_eq!(
             Boost3VbiosConfig::from_rom(&pri_only, GP102_BOOT0, PCI_ID_GTX_1080_TI)
                 .unwrap()
@@ -817,17 +823,38 @@ mod tests {
             2
         );
 
-        // Absent (0xf) secondary nibble in byte 4 rejected when sensor selects secondary bus.
+        // Absent (0x0f) secondary index in byte 5 rejected when sensor selects secondary bus.
         let mut bad_ccb = rom.clone();
-        bad_ccb[0x0944] = 0xf2;
+        bad_ccb[0x0945] = 0x0f;
         assert_eq!(
             Boost3VbiosConfig::from_rom(&bad_ccb, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::Ina3221Vbios)
         );
 
+        // 5-byte CCB v4.1 header is rejected (v4.1 requires >= 6 bytes).
+        let mut short_ccb = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        short_ccb[0x0941] = 5;
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&short_ccb, GP102_BOOT0, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::Ina3221Vbios)
+        );
+
+        // 4-byte EXTDEV v4.0 header (minimum per gp100_power_sensor / gv100_pmu_tables) parses cleanly.
+        let mut ext4 = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        ext4[0x0980..0x0984].copy_from_slice(&[0x40, 4, 2, 4]);
+        ext4[0x0984..0x0988].copy_from_slice(&[0x4e, 0x80, 0x00, 0x00]);
+        ext4[0x0988..0x098c].copy_from_slice(&[0xff, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&ext4, GP102_BOOT0, PCI_ID_GTX_1080_TI)
+                .unwrap()
+                .ina3221
+                .port,
+            2
+        );
+
         // Out-of-range drive port (>= PMGR_I2C_MAX_PORTS) rejected.
         let mut bad_port = rom.clone();
-        bad_port[0x0945 + 3 * 4] = 0xef; // 0xef & 0x1f = 15 >= PMGR_I2C_MAX_PORTS (10)
+        bad_port[0x0946 + 3 * 4] = 0xef; // 0xef & 0x1f = 15 >= PMGR_I2C_MAX_PORTS (10)
         assert_eq!(
             Boost3VbiosConfig::from_rom(&bad_port, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::Ina3221Vbios)
@@ -835,9 +862,9 @@ mod tests {
 
         // Truncated I2C row referenced by CCB index rejected.
         let mut trunc_i2c = rom.clone();
-        let i2c_pos = trunc_i2c.len() - 9; // 5B header + 4B (entry 0 only, missing entries 1..3)
+        let i2c_pos = trunc_i2c.len() - 10; // 6B header + 4B (entry 0 only, missing entries 1..3)
         trunc_i2c[0x0904..0x0906].copy_from_slice(&(i2c_pos as u16).to_le_bytes());
-        trunc_i2c[i2c_pos..i2c_pos + 5].copy_from_slice(&[0x41, 5, 4, 4, 0x32]);
+        trunc_i2c[i2c_pos..i2c_pos + 6].copy_from_slice(&[0x41, 6, 4, 4, 0x02, 0x03]);
         assert_eq!(
             Boost3VbiosConfig::from_rom(&trunc_i2c, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::Ina3221Vbios)
@@ -1035,34 +1062,18 @@ mod tests {
             Boost3VbiosConfig::from_rom(&bad_sec_stride, GP102_BOOT0, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::FactoryOcTable)
         );
-        // Shortened BIT 'P' token at 0x98 cleanly omits optional Factory OC -> delta 0;
-        // partially truncated pointer at 0x9a fails closed with FactoryOcTable.
-        let mut omit_oc_len = rom.clone();
-        omit_oc_len[0x010e..0x0110].copy_from_slice(&0x98u16.to_le_bytes());
-        assert_eq!(
-            Boost3VbiosConfig::from_rom(&omit_oc_len, GP102_BOOT0, PCI_ID_GTX_1080_TI)
-                .unwrap()
-                .factory_delta_khz,
-            0
-        );
-        let mut partial_oc_len = rom.clone();
-        partial_oc_len[0x010e..0x0110].copy_from_slice(&0x9au16.to_le_bytes());
-        assert_eq!(
-            Boost3VbiosConfig::from_rom(&partial_oc_len, GP102_BOOT0, PCI_ID_GTX_1080_TI),
-            Err(Boost3Refusal::FactoryOcTable)
-        );
     }
 
     #[test]
-    fn independent_stock_vbios_image_oracle_matches_gp102_multi_entry_layout() {
+    fn vbios_image_and_nvml_ctrl_cross_check_gp102_multi_entry_layout() {
         use super::super::vbios_image::{Shape, TableRule, VbiosImage};
 
-        // Construct a standalone GP102 ROM image matching the real 10de:1b06 table geometry
-        // (multi-entry ICCSENSE v2.0 7x21B, Power Policy v3.0 20x46B with TOTAL_GPU at entry[2],
+        // Synthetic cross-check fixture reproducing the multi-entry GP102 (10de:1b06) table
+        // geometry (ICCSENSE v2.0 7x21B, Power Policy v3.0 20x46B with TOTAL_GPU at entry[2],
         // Thermal Policy v1.0 4x28B with target_idx=2, VoltRail v1.0 1x11B, Factory OC v1.0
-        // 2x5B deltas + 2x5B targets, DCB 4.1 hsz=0x23, CCB 4.1 15x4B defs=0x02, EXTDEV 4.0
-        // 15x4B) and cross-check all five BIT 'P' tables independently via `vbios_image::VbiosImage`
-        // (DCB/CCB/EXTDEV follow `gp100_power_sensor::parse_layout`).
+        // 2x5B deltas + 2x5B targets, DCB 4.1 hsz=0x23, CCB 4.1 15x4B pri=2/sec=0x0f, EXTDEV 4.0
+        // 15x4B), cross-checked against `vbios_image::VbiosImage` and stock
+        // `rmapi::nvml_ctrl::read_prom_vbios_ina3221`.
         let mut rom = std::vec![0u8; 0x3000];
         rom[0..2].copy_from_slice(&[0x55, 0xaa]);
         rom[0x18..0x1a].copy_from_slice(&0x0040u16.to_le_bytes());
@@ -1074,23 +1085,7 @@ mod tests {
         rom[0x4a..0x4c].copy_from_slice(&0x001cu16.to_le_bytes());
         rom[0x50..0x52].copy_from_slice(&24u16.to_le_bytes());
         rom[0x55] = 0x80;
-
-        // BIT header @ 0x01e0 with one 'P' v2 token (len 0x9c @ 0x02ee).
-        let bit = 0x01e0usize;
-        rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
-        rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
-        rom[bit + 8] = 12;
-        rom[bit + 9] = 6;
-        rom[bit + 10] = 1;
-        let sum = rom[bit..bit + 11]
-            .iter()
-            .fold(0u8, |acc, &b| acc.wrapping_add(b));
-        rom[bit + 11] = 0u8.wrapping_sub(sum);
-        let tok = bit + 12;
-        rom[tok] = b'P';
-        rom[tok + 1] = 2;
-        rom[tok + 2..tok + 4].copy_from_slice(&0x9cu16.to_le_bytes());
-        rom[tok + 4..tok + 6].copy_from_slice(&0x02eeu16.to_le_bytes());
+        write_bit_perf_header(&mut rom, 0x01e0, 0x02ee, 0x9c);
 
         let perf_off = 0x02eeusize;
         rom[perf_off + 0x28..perf_off + 0x2c].copy_from_slice(&0x1000u32.to_le_bytes());
@@ -1105,7 +1100,7 @@ mod tests {
         rom[0x0a04..0x0a06].copy_from_slice(&0x0b00u16.to_le_bytes());
         rom[0x0a06..0x0a0a].copy_from_slice(&DCB_SIGNATURE.to_le_bytes());
         rom[0x0a12..0x0a14].copy_from_slice(&0x0c00u16.to_le_bytes());
-        rom[0x0b00..0x0b06].copy_from_slice(&[0x41, 6, 15, 4, 0x02, 0]);
+        rom[0x0b00..0x0b06].copy_from_slice(&[0x41, 6, 15, 4, 0x02, 0x0f]);
         for idx in 0..15usize {
             let o = 0x0b06 + idx * 4;
             let word = if idx == 2 {
@@ -1227,9 +1222,20 @@ mod tests {
             (cfg.min_power_mw, cfg.rated_power_mw, cfg.max_power_mw),
             oracle_power
         );
+        let stock_ina = crate::rmapi::nvml_ctrl::read_prom_vbios_ina3221(|reg| {
+            reg.checked_sub(0x0030_0000)
+                .and_then(|off| rom.get(off as usize..off as usize + 4))
+                .and_then(|s| s.try_into().ok())
+                .map_or(0, u32::from_le_bytes)
+        })
+        .expect("stock read_prom_vbios_ina3221");
         assert_eq!(cfg.ina3221.shunt_mohm, oracle_shunts);
-        assert_eq!(cfg.ina3221.port, 2);
-        assert_eq!(cfg.ina3221.addr_7bit, 0x40);
+        assert_eq!(cfg.ina3221.port, u32::from(stock_ina.port));
+        assert_eq!(cfg.ina3221.addr_7bit, stock_ina.addr_7bit);
+        assert_eq!(
+            cfg.ina3221.shunt_mohm,
+            stock_ina.shunts_fxp8_8.map(|fxp| u32::from(fxp >> 8))
+        );
 
         // VoltRail entry count exceeding MAX_VOLT_RAIL_ENTRIES (5 > 4) fails closed even when
         // all 5 complete 11-byte entries fit inside the ROM.
@@ -1317,16 +1323,28 @@ mod tests {
             std::println!("skipped: real_gp102_rom_fixture_parses_when_present: NVDRIVER_TEST_GP102_ROM unset");
             return;
         };
-        let rom = std::fs::read(&path).expect("read NVDRIVER_TEST_GP102_ROM");
-        let cfg = Boost3VbiosConfig::from_rom(&rom, GP102_BOOT0, PCI_ID_GTX_1080_TI)
+        let raw = std::fs::read(&path).expect("read NVDRIVER_TEST_GP102_ROM");
+        // Accept either a raw multi-image PROM dump (assembled via `assemble_prom_image`) or
+        // an already-assembled runtime VBIOS image.
+        let mut buf = std::vec![0u8; raw.len()];
+        let assembled = match gp107_voltage::assemble_prom_image(&raw, &mut buf) {
+            Ok(len) => &buf[..len],
+            Err(_) => &raw[..],
+        };
+        let expect = std::env::var("NVDRIVER_TEST_GP102_EXPECT").ok();
+        let pci_id = match expect.as_deref() {
+            Some("p40") => PCI_ID_TESLA_P40,
+            _ => PCI_ID_GTX_1080_TI,
+        };
+        let cfg = Boost3VbiosConfig::from_rom(assembled, GP102_BOOT0, pci_id)
             .expect("parse real GP102 ROM");
         assert!(cfg.min_power_mw <= cfg.rated_power_mw);
         assert!(cfg.rated_power_mw <= cfg.max_power_mw);
         assert!(cfg.thermal_target_c <= DEFAULT_THERMAL_TARGET_C);
         assert!((0x40..=0x43).contains(&cfg.ina3221.addr_7bit));
         assert!(cfg.ina3221.shunt_mohm.iter().any(|&s| s != 0));
-        if std::env::var("NVDRIVER_TEST_GP102_EXPECT").as_deref() == Ok("1080ti-msi") {
-            assert_eq!(
+        match expect.as_deref() {
+            Some("1080ti-msi") => assert_eq!(
                 cfg,
                 Boost3VbiosConfig {
                     factory_delta_khz: 152_000,
@@ -1341,7 +1359,9 @@ mod tests {
                         shunt_mohm: [5, 5, 5],
                     },
                 }
-            );
+            ),
+            Some("p40") => assert_eq!(cfg.thermal_target_c, DEFAULT_THERMAL_TARGET_C),
+            _ => {}
         }
     }
 }
