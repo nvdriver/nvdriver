@@ -886,16 +886,6 @@ static int nv_rs_pci_decode_mps(u16 ctl)
     return 128 << enc;
 }
 
-static bool nv_rs_pcie_bus_performance_mode(const struct pci_dev *pdev)
-{
-#ifdef NV_RS_PCI_TEST_MRRS
-    return pdev->mrrs_bus_perf_mode;
-#else
-    (void)pdev;
-    return IS_ENABLED(CONFIG_PCIE_BUS_PERFORMANCE);
-#endif
-}
-
 static int nv_rs_pci_encode_mrrs(int mrrs, u16 *reg_val)
 {
     unsigned int enc;
@@ -1073,7 +1063,7 @@ static const struct kernel_param_ops nv_rs_pcie_mrrs_param_ops = {
 
 module_param_cb(pcie_mrrs, &nv_rs_pcie_mrrs_param_ops, &pcie_mrrs, 0444);
 MODULE_PARM_DESC(pcie_mrrs,
-                 "Opt-in PCIe MaxReadReqSize override in bytes (0=untouched default, or 128/256/512/1024/2048/4096); do not set above device MPS under pci=pcie_bus_perf (pcie_bus_config is not exported to loadable modules)");
+                 "Opt-in PCIe MaxReadReqSize override in bytes (0=untouched default, or 128/256/512/1024/2048/4096); overrides above device MPS are skipped");
 #endif
 
 u32 nv_rs_pcie_mrrs(void) { return READ_ONCE(pcie_mrrs); }
@@ -1201,7 +1191,9 @@ static void nv_rs_pci_configure_mrrs(struct nv_rs_pci *p)
         }
     }
 #endif
-    if (nv_rs_pcie_bus_performance_mode(pdev)) {
+    /* Linux keeps the effective PCIe bus policy private. Enforce MPS
+     * even when performance mode was selected at boot. */
+    {
         int mps;
 
         if (!have_devctl) {
@@ -1224,7 +1216,7 @@ static void nv_rs_pci_configure_mrrs(struct nv_rs_pci *p)
         mps = nv_rs_pci_decode_mps(devctl);
         if (mps <= 0 || req > (u32)mps) {
             dev_warn(&pdev->dev,
-                     "nvidia_rs: skipping PCIe MaxReadReqSize %d -> %u bytes (exceeds MPS=%d in PCIE_BUS_PERFORMANCE mode)\n",
+                     "nvidia_rs: skipping PCIe MaxReadReqSize %d -> %u bytes (invalid or exceeded MPS=%d)\n",
                      cur, req, mps);
             if (has_pending)
                 (void)nv_rs_pci_restore_or_retain_mrrs(p, cur, pending->left_mrrs);

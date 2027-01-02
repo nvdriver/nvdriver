@@ -162,7 +162,6 @@ u16 device_status;
 int mrrs_bytes;
 int mrrs_mps;
 bool mrrs_mps_clamp;
-bool mrrs_bus_perf_mode;
 int mrrs_write_mismatch_once;
 int mrrs_set_error;
 bool mrrs_ignore_set;

@@ -1881,7 +1881,7 @@ static void test_mrrs_aer_close_access(void)
     pdev.driver = &g_drv_nvrs;
     pdev.is_pcie = true;
     pdev.pcie_readrq = 512;
-    pdev.pcie_devctl = (2u << 12);
+    pdev.pcie_devctl = (2u << 12) | (3u << 5); /* MPS=1024 */
     pcie_mrrs = 1024;
     assert(nv_rs_pci_open(&pdev, &p) == 0);
     assert(pdev.pcie_readrq == 1024);

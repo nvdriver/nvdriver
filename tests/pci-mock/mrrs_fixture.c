@@ -229,10 +229,9 @@ int main(void)
     nv_rs_pci_put(lease);
     rebar_host_bridge.no_inc_mrrs = false;
 
-    /* 13. Explicit write-mismatch rollback and unclamped baseline > MPS. */
+    /* 13. Explicit write-mismatch rollback. */
     pcie_mrrs = 4096;
     p = base_pcie_gpu();
-    p.mrrs_mps = 256;
     p.mrrs_write_mismatch_once = 256;
     CHECK(!nv_rs_pci_open(&p, &lease));
     CHECK(p.mrrs_sets == 2 && p.mrrs_bytes == 512 && !lease->mrrs_changed);
@@ -240,7 +239,6 @@ int main(void)
 
     p = base_pcie_gpu();
     p.mrrs_bytes = 512;
-    p.mrrs_mps = 256;
     CHECK(!nv_rs_pci_open(&p, &lease));
     CHECK(p.mrrs_sets == 1 && p.mrrs_bytes == 4096 && lease->mrrs_changed && lease->saved_mrrs == 512);
     nv_rs_pci_put(lease);
@@ -248,7 +246,6 @@ int main(void)
 
     p = base_pcie_gpu();
     p.mrrs_bytes = 128;
-    p.mrrs_mps = 256;
     p.mrrs_write_mismatch_once = 256;
     CHECK(!nv_rs_pci_open(&p, &lease));
     CHECK(p.mrrs_bytes == 128 && p.mrrs_sets == 2 && !lease->mrrs_changed);
@@ -258,7 +255,6 @@ int main(void)
      * (256, not the requested 4096) is kept, so exit restores 512 once reads recover. */
     pcie_mrrs = 4096;
     p = base_pcie_gpu();
-    p.mrrs_mps = 256;
     p.mrrs_write_mismatch_once = 256;
     p.mrrs_read_fail_from = 4; /* #1 baseline, #2 pre-write, #3 verification succeed */
     CHECK(!nv_rs_pci_open(&p, &lease));
@@ -406,21 +402,19 @@ int main(void)
         CHECK(p.mrrs_bytes == 512 && mrrs_pending_head == NULL);
     }
 
-    /* 21. Acquisition MPS policy (PCIE_BUS_PERFORMANCE vs default raw write). */
-    /* 21a: performance mode skips req > MPS with zero writes. */
+    /* 21. Acquisition enforces MPS regardless of kernel bus policy. */
+    /* 21a: skips req > MPS with zero writes. */
     pcie_mrrs = 4096;
     p = base_pcie_gpu();
-    p.mrrs_bus_perf_mode = true;
     p.mrrs_bytes = 128;
     p.mrrs_mps = 256;
     CHECK(!nv_rs_pci_open(&p, &lease));
     CHECK(p.mrrs_sets == 0 && p.mrrs_bytes == 128 && !lease->mrrs_changed);
     nv_rs_pci_put(lease);
 
-    /* 21b: performance mode allows req <= MPS and restores on release. */
+    /* 21b: allows req <= MPS and restores on release. */
     pcie_mrrs = 256;
     p = base_pcie_gpu();
-    p.mrrs_bus_perf_mode = true;
     p.mrrs_bytes = 128;
     p.mrrs_mps = 256;
     CHECK(!nv_rs_pci_open(&p, &lease));
@@ -428,23 +422,11 @@ int main(void)
     nv_rs_pci_put(lease);
     CHECK(p.mrrs_sets == 2 && p.mrrs_bytes == 128);
 
-    /* 21c: non-performance mode does not clamp raw write mock. */
+    /* 21c: a lower MPS on reopen blocks the override but allows restoring
+     * the original baseline above MPS. */
     pcie_mrrs = 4096;
     p = base_pcie_gpu();
-    p.mrrs_bus_perf_mode = false;
-    p.mrrs_bytes = 128;
-    p.mrrs_mps = 256;
-    CHECK(!nv_rs_pci_open(&p, &lease));
-    CHECK(p.mrrs_sets == 1 && p.mrrs_bytes == 4096 && lease->mrrs_changed && lease->saved_mrrs == 128);
-    nv_rs_pci_put(lease);
-    CHECK(p.mrrs_sets == 2 && p.mrrs_bytes == 128);
-
-    /* 21d: performance mode with pending deferred restore skips override and restores unclamped baseline. */
-    pcie_mrrs = 4096;
-    p = base_pcie_gpu();
-    p.mrrs_bus_perf_mode = false;
     p.mrrs_bytes = 512;
-    p.mrrs_mps = 256;
     CHECK(!nv_rs_pci_open(&p, &lease));
     CHECK(p.mrrs_bytes == 4096);
     p.mrrs_set_error = -5;
@@ -452,7 +434,7 @@ int main(void)
     CHECK(mrrs_pending_head != NULL && mrrs_pending_head->saved_mrrs == 512 &&
           mrrs_pending_head->left_mrrs == 4096);
     p.mrrs_set_error = 0;
-    p.mrrs_bus_perf_mode = true;
+    p.mrrs_mps = 256;
     CHECK(!nv_rs_pci_open(&p, &lease));
     CHECK(p.mrrs_bytes == 512 && !lease->mrrs_changed && mrrs_pending_head == NULL);
     nv_rs_pci_put(lease);
