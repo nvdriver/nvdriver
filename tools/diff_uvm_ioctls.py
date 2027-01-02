@@ -186,14 +186,14 @@ def check_rust(n5, n6, l6, profile: str) -> int:
             continue  # no params struct (collect has every struct the headers declare)
         body = l6[params_of(name)]
         size6 = re.search(r"total size \(bytes\):\s*(\d+)", body)
-        st6 = re.search(r"/\* *(\d+) *\| *4 \*/ NV_STATUS rmStatus", body)
-        if not size6 or not st6:
+        st6 = rm_status_offset(body)
+        if not size6 or st6 is None:
             errors.append(f"{nm} {cmd:#x}: {params_of(name)} has no size or rmStatus in its 615 layout")
             continue
         checked += 1
-        if (size, st) != (int(size6.group(1)), int(st6.group(1))):
+        if (size, st) != (int(size6.group(1)), st6):
             errors.append(f"{nm} {cmd:#x}: route ({size:#x}, {st:#x}) != 615 ({int(size6.group(1)):#x}, "
-                          f"{int(st6.group(1)):#x})")
+                          f"{st6:#x})")
     for cmd in sorted(set(int(v) for v in n6.values()) - set(active)):
         name = by_number[cmd]
         if params_of(name) in l6:
@@ -206,6 +206,28 @@ def check_rust(n5, n6, l6, profile: str) -> int:
 
 def params_of(name):
     return f"{name}_PARAMS"
+
+
+def rm_status_offset(layout: str) -> int | None:
+    # One frame per open aggregate: [absolute base offset, is a union, rmStatus offset or None].
+    frames: list[list] = [[0, False, None]]
+    for line in layout.splitlines():
+        line = line.strip()
+        if line.endswith("{"):
+            header = re.match(r"/\* *(\d+) *\|", line)
+            base = frames[-1][0] + (int(header.group(1)) if header else 0)
+            frames.append([base, re.search(r"\bunion\b", line) is not None, None])
+        elif line.startswith("}") and len(frames) > 1:
+            _, _, offset = frames.pop()
+            # A member of an anonymous aggregate is accessible on its parent.
+            if offset is not None and (line == "};" or len(frames) == 1):
+                frames[-1][2] = offset
+        elif frames[-1][1] and re.match(r"/\* *4 *\*/ NV_STATUS rmStatus\s*;", line):
+            # GDB gives union members a size-only column: the member sits at the union's base.
+            frames[-1][2] = frames[-1][0]
+        elif match := re.match(r"/\* *(\d+) *\| *4 \*/ NV_STATUS rmStatus\s*;", line):
+            frames[-1][2] = frames[-1][0] + int(match.group(1))
+    return frames[0][2] if len(frames) == 1 else None
 
 
 def main() -> int:
