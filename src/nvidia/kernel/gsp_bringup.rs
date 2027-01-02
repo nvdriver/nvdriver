@@ -4232,7 +4232,12 @@ pub fn forward_escape(
             let parent = idx::u32(top, 4);
             let object = idx::u32(top, 8);
             let class = idx::u32(top, 12);
-            let status_off = if top.len() >= 0x30 { 40 } else { 28 };
+            let status_off = match top.len() {
+                0x20 => 28,
+                0x28 => 36,
+                _ if top.len() >= 0x30 => 40,
+                _ => return None,
+            };
             let st = if class == 0x0000 || class == 0x0041 {
                 session
                     .engine
