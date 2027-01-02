@@ -146,6 +146,22 @@ class ProvenanceTests(unittest.TestCase):
         row, = parse("\n".join(records))
         self.assertFalse(row["capture_complete"])
 
+    def test_interleaved_devices_report_only_their_own_missing_facts(self):
+        first = [line for line in lines() if " memory (" not in line]
+        second = [
+            line.replace("0d:00.0", "0e:00.0").replace("attempt=10", "attempt=11")
+                .replace(") a ", ") b ")
+            for line in lines() if " bars (" not in line
+        ]
+        records = [line for pair in zip(first, second, strict=True) for line in pair]
+        rows = {(row["bdf"], row["attempt"]): row for row in parse("\n".join(records))}
+        self.assertEqual(
+            {key: (row["capture_complete"], row["missing_or_inconsistent"])
+             for key, row in rows.items()},
+            {("0000:0d:00.0", 10): (False, ["memory"]),
+             ("0000:0e:00.0", 11): (False, ["bars"])},
+        )
+
     def test_digest_error_cannot_be_zero(self):
         for marker in (" staged ", " auxiliary "):
             with self.subTest(record=marker.strip()):
@@ -154,6 +170,7 @@ class ProvenanceTests(unittest.TestCase):
                 records[index] = records[index].replace("sha256=" + D, "digest_error=-0")
                 with self.assertRaisesRegex(ValueError, "unrecognized provenance record"):
                     parse("\n".join(records))
+
 
 if __name__ == "__main__":
     unittest.main()
