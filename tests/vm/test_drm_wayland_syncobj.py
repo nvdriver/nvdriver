@@ -2979,6 +2979,7 @@ int run_tests(void) {
                 extract_function(source, "static int nv_rs_vidmem_dmabuf_attach("),
                 extract_function(source, "static bool nv_rs_has_window("),
                 extract_function(source, "static bool nv_rs_is_fbdev_ttm_client("),
+                extract_function(source, "static bool nv_rs_fbdev_dyn_bar1_ok("),
                 extract_function(source, "static bool nv_rs_fbdev_mem_needs_sysmem("),
                 extract_function(source, "static struct nv_rs_gem_object *nv_rs_gem_create_user_dumb("),
                 extract_function(source, "static int nv_rs_dumb_create("),
@@ -3232,6 +3233,7 @@ static struct dma_buf mock_dmabuf = { .dummy = 1 };
 static bool mock_bar1_exhausted_first_try = false;
 static bool mock_bar1_exhausted_with_ctxdma = false;
 static bool mock_dynamic_bar1 = false;
+static bool mock_map_bar1_fails = false;
 static bool mock_first_alloc_enomem = false;
 static bool mock_fail_ioremap_wc = false;
 static u32 kms_enter_calls = 0;
@@ -3397,6 +3399,8 @@ static struct nv_rs_kms_memory *mock_kms_alloc_memory(
     create_calls++;
     if (mock_first_alloc_enomem && !(flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM))
         return NULL;
+    if (mock_dynamic_bar1 && (flags & NV_RS_KMS_ALLOC_STATIC_BAR1))
+        return NULL;
     m = calloc(1, sizeof(*m));
     mutex_init(&m->bar1_lock);
     m->size = size;
@@ -3412,8 +3416,7 @@ static struct nv_rs_kms_memory *mock_kms_alloc_memory(
         m->rm_ctxdma_handle = 0x80091U;
     } else {
         m->is_vidmem = 1;
-        m->bar1_phys = 0xe0000000ULL;
-        m->bar1_cookie = mock_dynamic_bar1 ? 0x77ULL : 0ULL;
+        m->bar1_phys = mock_dynamic_bar1 ? 0ULL : 0xe0000000ULL; /* a dynamic one: mock_kms_map_bar1 */
         m->rm_ctxdma_handle = 0x80091U;
     }
     live_kms_mems++;
@@ -3432,7 +3435,10 @@ static void mock_kms_free_memory(struct nv_rs_kms_device *kms,
 
 static int mock_kms_map_bar1(struct nv_rs_kms_device *kms, struct nv_rs_kms_memory *m) {
     (void)kms;
+    if (mock_map_bar1_fails)
+        return -ENOSPC;
     m->bar1_phys = 0xe0000000ULL;
+    m->bar1_cookie = mock_dynamic_bar1 ? 0x77ULL : 0ULL;
     return 0;
 }
 
@@ -3684,22 +3690,63 @@ int run_fbdev_ttm_tests(void) {
     nv_rs_gem_vunmap(&fb_gem->base, &map1);
     drm_gem_object_put(&fb_gem->base);
 
-    /* 7. A dynamic BAR1 window goes at suspend and is not mapped again: the
-     *    in-kernel client's buffer is re-made in system memory and remains non-exportable. */
-    reset_create_tracking();
+    /* 7. A dynamic BAR1 window goes at suspend and is not mapped again. Display with the Turing
+     *    window class (C57E) cannot scan out system memory, so there the in-kernel client's buffer
+     *    stays in video memory behind that window and can be drawn to until the window is revoked. */
     mock_dynamic_bar1 = true;
+    nv_dev.caps.window_channel_class = 0xc57eU;
+    reset_create_tracking();
     memset(&args, 0, sizeof(args));
     args.width = 1024;
     args.height = 768;
     args.bpp = 32;
-    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 28;
+    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 72;
     fb_gem = last_created_gem;
-    if (!fb_gem || create_calls != 2) return 29;
-    if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || !last_create_fbdev[1])
-        return 30;
-    if (fb_gem->kms_mem->is_vidmem) return 31;
-    if (PTR_ERR(nv_rs_gem_prime_export(&fb_gem->base, 0)) != -EOPNOTSUPP) return 31;
+    if (!fb_gem || create_calls != 2 || last_create_flags[1] != 0U || !last_create_fbdev[1]) return 73;
+    if (!fb_gem->kms_mem->is_vidmem || fb_gem->kms_mem->bar1_cookie == 0U) return 74;
+    if (PTR_ERR(nv_rs_gem_prime_export(&fb_gem->base, 0)) != -EOPNOTSUPP) return 75;
+    memset(&map1, 0, sizeof(map1));
+    if (nv_rs_gem_vmap_locked(fb_gem, &map1) != 0 || !map1.is_iomem) return 76;
+    nv_rs_gem_vunmap(&fb_gem->base, &map1);
+    int unmaps = iounmap_calls;
+    if (fb_gem->bar1_revoker.revoke(&fb_gem->bar1_revoker, jiffies + 5000UL, true) != 0 ||
+        iounmap_calls != unmaps + 1)
+        return 78;
+    if (fb_gem->fbdev_bar1_io != NULL || nv_rs_gem_vmap_locked(fb_gem, &map1) != -ENODEV)
+        return 77;
     drm_gem_object_put(&fb_gem->base);
+    /*    Without room for a window it is system memory there too. */
+    mock_map_bar1_fails = true;
+    reset_create_tracking();
+    memset(&args, 0, sizeof(args));
+    args.width = 1024;
+    args.height = 768;
+    args.bpp = 32;
+    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 79;
+    mock_map_bar1_fails = false;
+    fb_gem = last_created_gem;
+    if (create_calls != 3 || last_create_flags[2] != NV_RS_KMS_ALLOC_FORCE_SYSMEM) return 80;
+    if (fb_gem->kms_mem->is_vidmem) return 81;
+    drm_gem_object_put(&fb_gem->base);
+    /*    From C67E on, and without window channels, the buffer is re-made in system memory and
+     *    remains non-exportable. */
+    for (u32 i = 0; i < 3U; i++) {
+        nv_dev.caps.window_channel_class = i == 0U ? 0xc67eU : i == 1U ? 0xc97eU : 0U;
+        reset_create_tracking();
+        memset(&args, 0, sizeof(args));
+        args.width = 1024;
+        args.height = 768;
+        args.bpp = 32;
+        if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 28;
+        fb_gem = last_created_gem;
+        if (!fb_gem || create_calls != 2) return 29;
+        if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || !last_create_fbdev[1])
+            return 30;
+        if (fb_gem->kms_mem->is_vidmem) return 31;
+        if (PTR_ERR(nv_rs_gem_prime_export(&fb_gem->base, 0)) != -EOPNOTSUPP) return 31;
+        drm_gem_object_put(&fb_gem->base);
+    }
+    nv_dev.caps.window_channel_class = 0xc67eU;
     /*    A userspace dumb buffer keeps its video memory. */
     reset_create_tracking();
     memset(&args, 0, sizeof(args));
@@ -3708,7 +3755,7 @@ int run_fbdev_ttm_tests(void) {
     args.bpp = 32;
     if (nv_rs_dumb_create(&user_fp, &dev, &args) != 0) return 32;
     mock_dynamic_bar1 = false;
-    if (create_calls != 1 || !last_created_gem->kms_mem->is_vidmem) return 33;
+    if (create_calls != 2 || !last_created_gem->kms_mem->is_vidmem) return 33;
     drm_gem_object_put(&last_created_gem->base);
 
     /* 8. An initial -ENOMEM (e.g. VRAM-specific setup returning NULL) retries with

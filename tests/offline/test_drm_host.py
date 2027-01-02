@@ -3200,6 +3200,12 @@ TEST_HARNESS_C = textwrap.dedent(
         zap_mem_bar1_revokers(fb_mem);
         assert(M.active_iomaps == 0);
         assert(fb_obj->funcs->vmap(fb_obj, &map) == -ENODEV);
+
+        /* C97E: a dynamic BAR1 window makes fbdev_ttm retry in system memory, which fails without a PCI device */
+        M.alloc_bar1_cookie = 0x1234ULL;
+        assert(drv->dumb_create(&fb_fp, dev, &dumb) == -ENOMEM);
+        assert((M.last_alloc_flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) != 0);
+        M.alloc_bar1_cookie = 0;
         dev->fb_helper = NULL;
 
         /* 2. Sysmem NVKMS GEM: vmap caches kmap_addr, pin & get_sg_table succeed, GPU removal disowns it */
@@ -3231,9 +3237,10 @@ TEST_HARNESS_C = textwrap.dedent(
         put_page(uvmf.page);
 
         /* Trigger GPU removal while sys_obj & vid_obj are live: vid_obj freed now, sys_obj disowned */
+        int freed = M.free_mem_calls;
         M.captured_cbs->gpu_remove(0x202u);
         assert(M.disown_mem_calls == 1);
-        assert(M.free_mem_calls >= 2); /* vid_obj + fb_obj freed immediately on detach */
+        assert(M.free_mem_calls >= freed + 2); /* vid_obj + fb_obj freed immediately on detach */
 
         /* Subsequent BAR1 fault sees no kms_dev -> SIGBUS */
         assert(vma.vm_ops->fault(&vmf) == VM_FAULT_SIGBUS);
@@ -3409,7 +3416,7 @@ TEST_HARNESS_C = textwrap.dedent(
         fp.filp = &f1;
         assert(drv->open(dev, &fp) == 0);
 
-        /* 1. Dumb create: invalid dims rejected; dynamic BAR1 fbdev_ttm retries to forced sysmem */
+        /* 1. Dumb create: invalid dims rejected; dynamic BAR1 fbdev_ttm retries to forced sysmem (C67E) */
         struct drm_mode_create_dumb bad_dumb = { .width = 0, .height = 64, .bpp = 32 };
         assert(drv->dumb_create(&fp, dev, &bad_dumb) == -EINVAL);
 
