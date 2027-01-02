@@ -11,24 +11,17 @@ use crate::gpu::ga10x_gsp::{wr16, wr32, wr64, Result};
 use crate::gpu::gsp_hs_falcon::{flcn_off, loader_aperture_target};
 use nv_rs_abi::NvStatus;
 
-/// Explicit OS_TIMER override for `GMCAPI_CMD_GSP_INIT` on 620.73.04 silicon.
+/// Explicit OS_TIMER override for `GMCAPI_CMD_GSP_INIT` on R620 silicon.
 /// `timeoutRegistryOverride` converts milliseconds first. `kgspRecvPoll_IMPL`
 /// adds half the result in NvU32 before calling `timeoutSet`. No vGPU offload.
 pub fn init_reply_override_us(
-    profile: &crate::profile::DriverProfile,
-    global: &[u8],
-    per_device: &[u8],
-    device: crate::gpu::gv100::load::access::PciAddress,
+    table: &crate::gpu::registry_options::MergedDwordTable,
 ) -> Option<u32> {
-    use crate::gpu::registry_options::device_dword;
     use crate::gpu::timeout::{
         config::registry::{self, Key},
         OS_DELAY,
     };
-    if !core::ptr::eq(profile, &crate::profile::v620_73_04::PROFILE) {
-        return None;
-    }
-    let read = |key: Key| device_dword(global, per_device, device, key.name().as_bytes());
+    let read = |key| table.init_timer(key);
     let internal = read(Key::OverrideInternalTimeoutsMs).unwrap_or(0);
     let Ok(us) = registry::select_override_us(internal, || {
         Ok::<_, core::convert::Infallible>(read(Key::DefaultTimeout))
@@ -242,59 +235,66 @@ mod tests {
 
     #[test]
     fn gmc_init_registry_timeout() {
-        use crate::gpu::registry_options::parse_pci_address;
-        use crate::profile::v620_73_04;
+        use crate::gpu::registry_options::{parse_pci_address, MergedDwordTable};
         let device = parse_pci_address(b"0000:03:00.0").unwrap();
-        let select = |global: &[u8], local: &[u8]| {
-            init_reply_override_us(&v620_73_04::PROFILE, global, local, device)
-        };
-        // 620.73.04 timeoutRegistryOverride -> kgspRecvPoll_IMPL, silicon, no vGPU.
-        // None means no explicit OS_TIMER override. A forced zero is distinct.
-        let opt = b"RmDefaultTimeout=20000";
-        assert_eq!(select(b"", b""), None);
-        assert_eq!(select(b"RmDefaultTimeout=0", b""), None);
-        assert_eq!(select(opt, b""), Some(30_000_000));
-        assert_eq!(
-            select(opt, b"pci=01:00;RmDefaultTimeout=1"),
-            Some(30_000_000)
-        );
-        assert_eq!(select(opt, b"pci=03:00;RmDefaultTimeout=1"), Some(1500));
-        assert_eq!(select(opt, b"pci=03:00;rmDEFAULTtimeOUT=0"), None);
-        assert_eq!(select(b"RmDefaultTimeout=10000", b""), Some(15_000_000));
-        assert_eq!(
-            select(opt, b"pci=03:00;RmOverrideInternalTimeoutsMs=0x80000000"),
-            Some(0)
-        );
-        assert_eq!(
-            select(opt, b"pci=03:00;RmOverrideInternalTimeoutsMs=0xc1000003"),
-            Some(4500)
-        );
-        assert_eq!(
-            select(opt, b"pci=03:00;RmOverrideInternalTimeoutsMs=0x7f000003"),
-            Some(30_000_000)
-        );
-        // Conversion to us saturates, then the addition of half wraps in NvU32.
-        assert_eq!(
-            select(b"RmDefaultTimeout=4294967", b""),
-            Some(2_147_483_204)
-        );
-        assert_eq!(
-            select(b"RmDefaultTimeout=4294968", b""),
-            Some(2_147_483_646)
-        );
-        assert_eq!(
-            select(b"RmOverrideInternalTimeoutsMs=0xffffffff", b""),
-            Some(2_147_483_646)
-        );
-        assert_eq!(
-            select(opt, b"pci=03:00;RmDefaultTimeoutFlags=4"),
-            Some(30_000_000)
-        );
-        assert_eq!(select(opt, b"pci=03:00;RmDefaultTimeoutFlags=8"), None);
         for profile in crate::profile::PROFILES {
-            if !core::ptr::eq(profile, &v620_73_04::PROFILE) {
-                assert_eq!(init_reply_override_us(profile, opt, b"", device), None);
+            let select = |global: &[u8], local: &[u8]| {
+                let mut table = MergedDwordTable::new();
+                table.reserve_init_timers(profile);
+                table.apply_user_options(global, local, device);
+                init_reply_override_us(&table)
+            };
+            // 620.73.04 and 620.85.02 timeoutRegistryOverride -> kgspRecvPoll_IMPL.
+            // None means no explicit OS_TIMER override. A forced zero is distinct.
+            let opt = b"RmDefaultTimeout=20000";
+            if !profile.version.starts_with("620.") {
+                assert_eq!(select(opt, b""), None);
+                assert_eq!(
+                    select(b"RmOverrideInternalTimeoutsMs=0x80000000", b""),
+                    None
+                );
+                continue;
             }
+            assert_eq!(select(b"", b""), None);
+            assert_eq!(select(b"RmDefaultTimeout=0", b""), None);
+            assert_eq!(select(opt, b""), Some(30_000_000));
+            assert_eq!(
+                select(opt, b"pci=01:00;RmDefaultTimeout=1"),
+                Some(30_000_000)
+            );
+            assert_eq!(select(opt, b"pci=03:00;RmDefaultTimeout=1"), Some(1500));
+            assert_eq!(select(opt, b"pci=03:00;rmDEFAULTtimeOUT=0"), None);
+            assert_eq!(select(b"RmDefaultTimeout=10000", b""), Some(15_000_000));
+            assert_eq!(
+                select(opt, b"pci=03:00;RmOverrideInternalTimeoutsMs=0x80000000"),
+                Some(0)
+            );
+            assert_eq!(
+                select(opt, b"pci=03:00;RmOverrideInternalTimeoutsMs=0xc1000003"),
+                Some(4500)
+            );
+            assert_eq!(
+                select(opt, b"pci=03:00;RmOverrideInternalTimeoutsMs=0x7f000003"),
+                Some(30_000_000)
+            );
+            // Conversion to us saturates, then the addition of half wraps in NvU32.
+            assert_eq!(
+                select(b"RmDefaultTimeout=4294967", b""),
+                Some(2_147_483_204)
+            );
+            assert_eq!(
+                select(b"RmDefaultTimeout=4294968", b""),
+                Some(2_147_483_646)
+            );
+            assert_eq!(
+                select(b"RmOverrideInternalTimeoutsMs=0xffffffff", b""),
+                Some(2_147_483_646)
+            );
+            assert_eq!(
+                select(opt, b"pci=03:00;RmDefaultTimeoutFlags=4"),
+                Some(30_000_000)
+            );
+            assert_eq!(select(opt, b"pci=03:00;RmDefaultTimeoutFlags=8"), None);
         }
     }
 
@@ -689,7 +689,6 @@ mod tests {
     #[test]
     fn encode_system_info_with_merged_registry_matches_boot_and_forwards_user_dwords() {
         use crate::gpu::gv100::load::access::PciAddress;
-        use crate::gpu::nvkv::{decode, Value};
         use crate::gpu::registry_options::MergedDwordTable;
 
         let si_base = full_system_info(&[], &[], &BOOT_REGISTRY);
@@ -718,9 +717,22 @@ mod tests {
             b"pci=01:00.0; RMBlcg=0x2; pci=02:00.0; RMElcg=0x2",
             dev,
         );
-        let mut merged = [0u8; 4096];
+        let pairs = decoded_dwords(&si_base, &table);
+        assert_eq!(pairs.len(), 6);
+        assert!(pairs.contains(&(b"RmLogonRC\0".to_vec(), 0)));
+        assert!(pairs.contains(&(b"RMPowerFeature\0".to_vec(), 4)));
+        assert!(pairs.contains(&(b"RMBlcg\0".to_vec(), 2)));
+        assert!(!pairs.iter().any(|(n, _)| n == b"RMElcg\0"));
+    }
+
+    fn decoded_dwords(
+        si_base: &SystemInfo<'_>,
+        table: &crate::gpu::registry_options::MergedDwordTable,
+    ) -> std::vec::Vec<(std::vec::Vec<u8>, u32)> {
+        use crate::gpu::nvkv::{decode, Value};
+        let mut merged = [0u8; 8192];
         let merged_words =
-            encode_system_info_with_registry(&mut merged, &si_base, Some(&table)).unwrap();
+            encode_system_info_with_registry(&mut merged, si_base, Some(table)).unwrap();
 
         let keys = &crate::profile::keys().si;
         let mut pairs: std::vec::Vec<(std::vec::Vec<u8>, u32)> = std::vec::Vec::new();
@@ -739,11 +751,45 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(pairs.len(), 6);
-        assert!(pairs.contains(&(b"RmLogonRC\0".to_vec(), 0)));
-        assert!(pairs.contains(&(b"RMPowerFeature\0".to_vec(), 4)));
-        assert!(pairs.contains(&(b"RMBlcg\0".to_vec(), 2)));
-        assert!(!pairs.iter().any(|(n, _)| n == b"RMElcg\0"));
+        pairs
+    }
+
+    #[test]
+    fn gmc_init_full_registry() {
+        use crate::gpu::registry_options::{
+            parse_pci_address, MergedDwordTable, MAX_MERGED_ENTRIES,
+        };
+        let dev = parse_pci_address(b"0000:03:00.0").unwrap();
+        for (profile, extra) in [
+            (&crate::profile::v620_85_02::PROFILE, true),
+            (&crate::profile::v621_73_03::PROFILE, false),
+        ] {
+            let mut table = MergedDwordTable::new();
+            populate_boot_registry(&mut table);
+            table.reserve_init_timers(profile);
+            let mut options = std::string::String::new();
+            for i in table.len()..MAX_MERGED_ENTRIES {
+                options.push_str(&std::format!("ReviewKey{i}=1;"));
+            }
+            options.push_str(concat!(
+                "RmDefaultTimeout=20000;RmDefaultTimeoutFlags=8;",
+                "RmOverrideInternalTimeoutsMs=0;rmdefaulttimeoutflags=4;Overflow=1",
+            ));
+            table.apply_user_options(options.as_bytes(), b"", dev);
+            let pairs = decoded_dwords(&SystemInfo::default(), &table);
+            if extra {
+                assert_eq!(pairs.len(), MAX_MERGED_ENTRIES + 3);
+                assert_eq!(table.skipped(), 1);
+                assert!(pairs.contains(&(b"RmDefaultTimeout\0".to_vec(), 20000)));
+                assert!(pairs.contains(&(b"RmDefaultTimeoutFlags\0".to_vec(), 4)));
+                assert!(pairs.contains(&(b"RmOverrideInternalTimeoutsMs\0".to_vec(), 0)));
+                assert_eq!(init_reply_override_us(&table), Some(30_000_000));
+            } else {
+                assert_eq!(pairs.len(), MAX_MERGED_ENTRIES);
+                assert_eq!(table.skipped(), 5);
+                assert_eq!(init_reply_override_us(&table), None);
+            }
+        }
     }
 
     /// The value the reference harness printed for `name`, from the Rust decoder's result.

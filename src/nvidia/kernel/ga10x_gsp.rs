@@ -6613,13 +6613,14 @@ impl Ga10xGsp {
     ) -> Result<Heap<nv_rs_core::gpu::registry_options::MergedDwordTable>, i32> {
         use nv_rs_core::gpu::registry_options::MergedDwordTable;
 
-        // SAFETY: `MergedDwordTable` consists solely of integer primitives and byte arrays,
-        // so the all-zero bit pattern is a valid empty table.
+        // SAFETY: All-zero bytes give empty arrays of integer slots, zero counts
+        // and a false timer flag, exactly the initial state of MergedDwordTable.
         let mut table = unsafe { Heap::<MergedDwordTable>::zeroed() }.ok_or(ENOMEM)?;
         if let Some(opts) = boot_opts {
             fw::populate_boot_registry(table.get(), opts);
         } else {
             gsp_gmc::populate_boot_registry_with_options(table.get(), gmc_relaxed_ordering);
+            table.get().reserve_init_timers(nv_rs_core::profile::current());
         }
         let (_, global, per_device) = crate::irq::module_registry_options();
         if !global.is_empty() || !per_device.is_empty() {
@@ -8981,13 +8982,7 @@ impl Ga10xGsp {
             );
             EINVAL
         })?;
-        let (_, global, per_device) = crate::irq::module_registry_options();
-        let reply_us = gsp_gmc::init_reply_override_us(
-            nv_rs_core::profile::current(),
-            global,
-            per_device,
-            info.address(),
-        );
+        let reply_us = gsp_gmc::init_reply_override_us(table.as_ref());
         Ok((words, reply_us))
     }
 
@@ -9052,7 +9047,11 @@ impl Ga10xGsp {
                 self.running = false;
                 return Err(ETIMEDOUT);
             }
-            sleep_us(100);
+            // If draining events crossed the deadline, take the final snapshot
+            // immediately. Sleeping here would admit another batch of arrivals.
+            if reply_us.is_none() || now_ns() < end {
+                sleep_us(100);
+            }
         }
     }
 
@@ -11068,23 +11067,33 @@ fn test_gmc_rpc_header(function: u32, sequence: u32) -> [u8; 32] {
 fn gsp_init_wait_honors_the_os_timer_and_legacy_deadlines() {
     use crate::clock::tests::freeze_host_clock;
     use nv_rs_core::gpu::registry_options::parse_pci_address;
-    let profile = &nv_rs_core::profile::v620_73_04::PROFILE;
     let dev = parse_pci_address(b"0000:03:00.0").unwrap();
     // The host adapter has a 4 ms tick. OS_TIMER expires at equality, the fallback strictly after.
     for (options, elapsed_ns) in [
-        (b"RmOverrideInternalTimeoutsMs=0x80000000".as_slice(), 4_000_000),
+        (
+            b"RmOverrideInternalTimeoutsMs=0x80000000".as_slice(),
+            4_000_000,
+        ),
         (b"RmDefaultTimeout=1", 5_500_000),
         (b"RmDefaultTimeout=20000", 30_004_000_000),
         (b"", 15_000_100_000),
     ] {
-        let reply = gsp_gmc::init_reply_override_us(profile, options, b"", dev);
-        with_test_gmc_pci(&[], |gsp| {
-            let _clock = freeze_host_clock(0);
-            let start = now_ns();
-            assert_eq!(gsp.wait_gsp_init_gmc(5, reply), Err(ETIMEDOUT));
-            assert_eq!(now_ns() - start, elapsed_ns);
-            assert!(!gsp.running);
-        });
+        for profile in [
+            &nv_rs_core::profile::v620_73_04::PROFILE,
+            &nv_rs_core::profile::v620_85_02::PROFILE,
+        ] {
+            let mut table = nv_rs_core::gpu::registry_options::MergedDwordTable::new();
+            table.reserve_init_timers(profile);
+            table.apply_user_options(options, b"", dev);
+            let reply = gsp_gmc::init_reply_override_us(&table);
+            with_test_gmc_pci(&[], |gsp| {
+                let _clock = freeze_host_clock(0);
+                let start = now_ns();
+                assert_eq!(gsp.wait_gsp_init_gmc(5, reply), Err(ETIMEDOUT));
+                assert_eq!(now_ns() - start, elapsed_ns);
+                assert!(!gsp.running);
+            });
+        }
     }
 }
 
@@ -11106,6 +11115,15 @@ fn gsp_init_wait_drains_published_events_before_timing_out() {
             assert!(gsp.running);
         });
     }
+    // A preemption after sampling expiry, before consuming the event, must
+    // not add a poll sleep before retrieving the already published reply.
+    with_test_gmc_pci(records, |gsp| {
+        let clock = freeze_host_clock(0);
+        let start = now_ns();
+        clock.delay_after(2, 5_000_000);
+        assert_eq!(gsp.wait_gsp_init_gmc(5, Some(0)), Ok(()));
+        assert_eq!(now_ns() - start, 5_000_000);
+    });
     // Firmware posts another event and a reply after the final poll has sampled the head.
     // The first event is retired, the newly published records remain for a later poll.
     with_test_gmc_pci(&[(GMC, &event), (GMC, &event), (GMC, &reply)], |gsp| {

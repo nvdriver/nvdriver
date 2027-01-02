@@ -2567,20 +2567,25 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 
 ### SD-3772: GMCAPI boot timer selection and final queue drain
 
-- **Stock:** NVIDIA 620.73.04 `timeoutInitializeGpuDefault` obtains the Linux defaults from
+- **Stock:** NVIDIA 620.73.04 and 620.85.02 `timeoutInitializeGpuDefault` obtains the Linux defaults from
   `osGetTimeoutParams`. On ordinary silicon without vGPU offload, `kgspRecvPoll_IMPL` adds half the
   configured microseconds to the base in 32 bits. `timeoutSet` adds one tick for OS_TIMER.
   The ordinary graphics default gives 6 seconds before tick rounding. The compute default gives 45.
   `timeoutRegistryOverride` accepts a forced internal interval or a nonzero `RmDefaultTimeout` in ms.
-  The same override precedence appears in 580.178.04 `_nv059508rm`. In 620.73.04, `kgspRecvPoll_IMPL`
+  The same override precedence appears in 580.178.04 `_nv059508rm`. On both releases, `kgspRecvPoll_IMPL`
   samples the timer before `_kgspRpcDrainEvents`, which reads until the expected reply, an empty
-  queue or an error (`kernel_gsp.c:4019` and `:2169`).
-- **nvdriver:** For 620.73.04 the CPU side honors an explicit OS_TIMER interval for the initial
+  queue or an error. The host reads the registry independently. For GSP, `_kgspPrepareRegistry`
+  sizes the packed table with `osPackageRegistry` before allocating it.
+- **nvdriver:** For all supported R620 profiles the CPU side honors an explicit OS_TIMER interval for the initial
   `GSP_INIT` reply, including a forced zero. At boot it reads the module settings `NVreg_RegistryDwords`
-  and `NVreg_RegistryDwordsPerDevice`. Platform registry inputs available to the later runtime
+  and `NVreg_RegistryDwordsPerDevice`. Both sides use one merged table. The fixed table reserves
+  three extra slots and their name bytes exclusively for the two interval keys and the flags key,
+  so ordinary option overflow cannot discard an explicit timer. Other keys keep the existing bounds.
+  Platform registry inputs available to the later runtime
   timeout path are outside this lookup. At expiry the final poll drains complete records up to
-  the sampled producer position. Later arrivals cannot extend the wait. Without an override, with
-  a counted OS_DELAY timer, or for another profile, the existing 15-second boot wait remains.
+  the sampled producer position. If the deadline passes during a poll, the next poll takes the
+  snapshot without sleeping first. Later arrivals cannot extend the drain. With no override,
+  a counted OS_DELAY timer or a non-R620 profile, the 15-second fallback in SD-40 remains.
   Later RPC waits are unchanged.
 - **Why:** The boot queue has a monotonic deadline. It does not own the RM compute-mode reference count,
   the OS_DELAY counter, or the thread timeout state. Inferring these from PCI identity would select
@@ -2769,7 +2774,8 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   `gpuWritePBusScratch_TU102` (not GB10x and later). The count starts again when GSP-RM is booted again; stock keeps it
   as long as the `OBJRPC` lives.
   An ordinary reply is waited for 10 s (`RPC_TIMEOUT_MS`) and `GSP_INIT_DONE` for 15 s (`INIT_DONE_TIMEOUT_MS`),
-  whatever runs on the GPU. The host's timeout path writes no Xid 119 line. A wait that runs out logs `rpc timeout
+  whatever runs on the GPU. For the separate GMCAPI `GSP_INIT` reply, see SD-3772.
+  The host's timeout path writes no Xid 119 line. A wait that runs out logs `rpc timeout
   (fn, seq, cmdq r|w, msgq r|w)`, or `gmc: rpc timeout (function, sequence)` on the GMC transport. A parked request
   (`lock_park`) that is out of time when it is collected logs neither: it is counted only when the queue was read
   to its end (`park_end`), and then the only line is the third count's `GSP-RM left too many requests unanswered

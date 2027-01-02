@@ -330,7 +330,12 @@ static u64 fixture_host_ns(void)
 static u64 fixture_host_stopped_at;
 /* One scheduling delay between sampling a deadline and the next poll. */
 static u64 fixture_after_read_ns;
-void fixture_clock_delay_after_read(u64 ns) { fixture_after_read_ns = ns; }
+static u32 fixture_reads_until_delay;
+void fixture_clock_delay_after_read(u32 reads, u64 ns)
+{
+    fixture_reads_until_delay = reads;
+    fixture_after_read_ns = ns;
+}
 void fixture_clock_stop_host_time(bool stop) { fixture_host_stopped_at = stop ? fixture_host_ns() : 0; }
 /* A DMA revocation due at a time of this clock (TestDmaRevoked::from in ga10x_gsp.rs): it takes effect when the clock
  * is read at or past that time. A host thread that revokes after some host time cannot stand in for it, as the waits
@@ -341,7 +346,7 @@ void fixture_clock_revoke_dma_at(u64 at) { fixture_dma_revoke_at = at; }
 u64 nv_rs_clock_monotonic_ns(void)
 {
     u64 now = (fixture_host_stopped_at ? fixture_host_stopped_at : fixture_host_ns()) + fixture_waited_ns;
-    if (fixture_after_read_ns) {
+    if (fixture_reads_until_delay && --fixture_reads_until_delay == 0) {
         fixture_clock_advance(fixture_after_read_ns);
         fixture_after_read_ns = 0;
     }

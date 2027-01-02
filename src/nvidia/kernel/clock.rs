@@ -37,25 +37,33 @@ pub(crate) mod tests {
     unsafe extern "C" {
         fn fixture_clock_stop_host_time(stop: bool);
         fn fixture_clock_advance(ns: u64);
-        fn fixture_clock_delay_after_read(ns: u64);
+        fn fixture_clock_delay_after_read(reads: u32, ns: u64);
     }
 
     pub(crate) struct ClockReset;
+
+    impl ClockReset {
+        pub(crate) fn delay_after(&self, reads: u32, ns: u64) {
+            // SAFETY: The guard owns the frozen, single-threaded host test clock.
+            unsafe { fixture_clock_delay_after_read(reads, ns) }
+        }
+    }
 
     pub(crate) fn freeze_host_clock(delay_after_read_ns: u64) -> ClockReset {
         // SAFETY: Host tests run one at a time. Only simulated waits and this one-shot delay advance time.
         unsafe {
             fixture_clock_stop_host_time(true);
-            fixture_clock_delay_after_read(delay_after_read_ns);
         }
-        ClockReset
+        let clock = ClockReset;
+        clock.delay_after(1, delay_after_read_ns);
+        clock
     }
 
     impl Drop for ClockReset {
         fn drop(&mut self) {
             // SAFETY: Restores the single-threaded test fixture clock mode on exit or unwind.
             unsafe {
-                fixture_clock_delay_after_read(0);
+                fixture_clock_delay_after_read(0, 0);
                 fixture_clock_stop_host_time(false);
             }
         }
