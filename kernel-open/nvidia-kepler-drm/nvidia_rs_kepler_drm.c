@@ -14,6 +14,7 @@
 #include <linux/module.h>
 
 #include <drm/drm_atomic.h>
+#include <drm/drm_modes.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
@@ -78,8 +79,10 @@ struct nv_rs_kdrm {
     u32 kind; /* NV_RS_KEPLER_OUTPUT_* */
     int fast; /* path of the last copy: 1 BAR1, 0 window, -1 none yet */
     int buffers; /* framebuffers of the lit screen: 2 = hidden buffer flipped in at vblank */
-    /* Written by detect, under mode_config.mutex. */
+    /* Written by detect/get_modes, under mode_config.mutex. */
     struct nv_rs_kepler_monitor monitor;
+    struct drm_display_mode preferred;
+    bool has_preferred;
 #ifdef NV_RS_KDRM_VBLANK
     /* Vblank without an interrupt: a timer aimed at the start of the real vertical blank,
      * re-aimed from the beam position at every tick. */
@@ -219,8 +222,10 @@ nv_rs_kdrm_detect(struct drm_connector *connector, bool force)
 {
     struct nv_rs_kdrm *kdrm = to_kdrm(connector->dev);
 
-    if (nv_rs_kepler_display_detect(kdrm->gpu_id, kdrm->kind, &kdrm->monitor) != 0)
+    if (nv_rs_kepler_display_detect(kdrm->gpu_id, kdrm->kind, &kdrm->monitor) != 0) {
+        kdrm->has_preferred = false;
         return connector_status_disconnected;
+    }
     return connector_status_connected;
 }
 
@@ -228,12 +233,28 @@ static int nv_rs_kdrm_get_modes(struct drm_connector *connector)
 {
     struct nv_rs_kdrm *kdrm = to_kdrm(connector->dev);
     const struct drm_edid *edid;
+    struct drm_display_mode *mode, *first = NULL, *pref = NULL;
     int count;
 
+    kdrm->has_preferred = false;
     edid = drm_edid_alloc(kdrm->monitor.edid, sizeof(kdrm->monitor.edid));
     drm_edid_connector_update(connector, edid);
     count = drm_edid_connector_add_modes(connector);
     drm_edid_free(edid);
+    list_for_each_entry(mode, &connector->probed_modes, head) {
+        if (!first)
+            first = mode;
+        if (mode->type & DRM_MODE_TYPE_PREFERRED) {
+            pref = mode;
+            break;
+        }
+    }
+    if (!pref)
+        pref = first;
+    if (pref) {
+        drm_mode_copy(&kdrm->preferred, pref);
+        kdrm->has_preferred = true;
+    }
     return count;
 }
 
@@ -395,8 +416,15 @@ static int nv_rs_kdrm_crtc_check(struct drm_crtc *crtc, nv_rs_kdrm_state_t *stat
 static enum drm_mode_status
 nv_rs_kdrm_mode_valid(struct drm_crtc *crtc, const struct drm_display_mode *mode)
 {
-    const struct nv_rs_kepler_monitor *monitor = &to_kdrm(crtc->dev)->monitor;
+    const struct nv_rs_kdrm *kdrm = to_kdrm(crtc->dev);
+    const struct nv_rs_kepler_monitor *monitor = &kdrm->monitor;
 
+    if (kdrm->has_preferred) {
+        if (!drm_mode_match(&kdrm->preferred, mode,
+                            DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_CLOCK))
+            return MODE_BAD;
+        return MODE_OK;
+    }
     if (mode->hdisplay != monitor->width || mode->vdisplay != monitor->height ||
         mode->clock != (int)monitor->pixel_khz)
         return MODE_BAD;
