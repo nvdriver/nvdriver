@@ -1,0 +1,28 @@
+# NVIDIA 580.178.04 starts the PMU of a GTX 750 Ti (GM107): the register accesses of the PMU Load in a recording.
+# Left out: page tables, the program upload, the cache flushes of memory writes, and one fuse read.
+# r:REGISTER:VALUE was read, w:REGISTER:VALUE was written.
+# reset, twice
+r:200:fc35f16d w:10a014:ffff r:2240c:2 r:100c10:ff5fa0 w:100c10:ff5fa0 w:10a0a4:2 r:10a0a4:300 r:1221fc:0
+r:200:fc35f16d w:200:fc35d16d r:200:fc35d16d r:200:fc35d16d r:1221fc:0 r:200:fc35d16d w:200:fc35f16d
+r:200:fc35f16d r:10a040:0 w:10a040:0 r:10a10c:7 r:10a10c:5 r:10a10c:1 w:10aa74:a42 w:10aa70:2 r:10a04c:0
+r:0:117000a2 w:10a014:ffff w:10a01c:ff81ff52 w:10a010:f3 r:10a04c:0 r:200:fc35f16d w:10a014:ffff r:2240c:2
+r:100c10:ff5fa0 w:100c10:ff5fa0 w:10a0a4:2 r:10a0a4:300 r:1221fc:0 r:200:fc35f16d w:200:fc35d16d
+r:200:fc35d16d r:200:fc35d16d r:1221fc:0 r:200:fc35d16d w:200:fc35f16d r:200:fc35f16d r:10a040:0 w:10a040:0
+r:10a10c:7 r:10a10c:5 r:10a10c:1 w:10aa74:a42 w:10aa70:2 r:10a04c:0 r:0:117000a2 w:10a014:ffff
+w:10a01c:ff81ff52 w:10a010:f3
+# bind
+r:10a048:4 w:10a048:5 r:10a090:40 w:10a090:10040 w:10a480:700ff5dc w:10a200:30e r:10a20c:ec03d w:10a200:30e
+r:10a20c:ed03d w:10a058:2 w:10a200:30e r:10a20c:e003f w:10a004:8
+# transfer indices
+w:10a600:0 w:10a604:0 w:10a608:4 w:10a60c:5 w:10a610:6
+# second bind
+r:10a108:400cc080 r:10a048:5 w:10a048:5 r:10a090:10040 w:10a090:10040 w:10a480:700ff5dc w:10a200:30e
+r:10a20c:e003f w:10a004:8
+# boot
+r:10a108:400cc080 w:10a1c0:1005fd0 w:10a1c4:134fd900 w:10a1c4:0 w:10a1c4:0 w:10a1c4:0 w:10a1c4:0 w:10a1c4:0
+w:10a1c4:0 w:10a1c4:801e000 w:10a1c4:0 w:10a1c4:20079500 w:10a1c4:4 w:10a1c4:0 w:10a1c0:1000000 w:10a1c4:0
+w:10a1c4:0 w:10a1c4:0 w:10a1c4:0 w:10a1c4:0 w:10a1c4:0 w:10a1c4:0 w:10a1c4:0 w:10a1c4:0 w:10a1c4:8000200
+w:10a1c4:0 w:10a1c4:0 w:10a1c4:260c w:10a1c4:0 w:10a1c4:0 w:10a1c4:0 w:10a1c4:8017f00 w:10a1c4:0 w:10a1c4:17c8
+w:10a1c4:1 w:10a1c4:5fd0 r:10a118:2 w:10a110:7ffa2 r:10a118:2 w:10a114:5e00 w:10a11c:5e00 w:10a118:610
+r:10a118:612 w:10a114:5f00 w:10a11c:5f00 w:10a118:610 w:10a104:5e00 w:10a100:2 w:10a080:2498436 w:10aa74:a42
+w:10aa70:2

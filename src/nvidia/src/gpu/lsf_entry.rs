@@ -147,6 +147,26 @@ impl Loader {
             data_size: at(0x84)?,
         })
     }
+    /// Whether the boot loader and the application lie in the image, code and data lie in the
+    /// application, the boot loader ends within the IMEM when it is placed at its offset in the
+    /// 256-byte blocks its header states, and the data fits below the argument block at the end
+    /// of the DMEM.
+    pub fn fits(&self, image: u32, imem: u32, dmem: u32, arguments: u32) -> bool {
+        let within = |offset: u32, size: u32, limit: u32| {
+            offset.checked_add(size).is_some_and(|end| end <= limit)
+        };
+        self.bootloader_size != 0
+            && self.bootloader_size <= image
+            && self
+                .bootloader_size
+                .checked_next_multiple_of(256)
+                .is_some_and(|bytes| within(self.bootloader_imem_offset, bytes, imem))
+            && self.app_size != 0
+            && within(self.app_start, self.app_size, image)
+            && within(self.code_offset, self.code_size, self.app_size)
+            && within(self.data_offset, self.data_size, self.app_size)
+            && within(self.data_size, arguments, dmem)
+    }
     /// The descriptor027605 and029864 build for FECS and GPCCS.
     pub fn from_layout(layout: &Layout) -> Self {
         Self {
@@ -543,7 +563,7 @@ impl AllocationRequest {
 /// The original logs an assertion and continues when the image address, the
 /// application offset, the data offset or the code offset is not a multiple
 /// of 256; here such a descriptor is rejected.
-fn loader_boot_descriptor(
+pub(super) fn loader_boot_descriptor(
     loader: &Loader,
     image_gpu_base: u64,
     dma_context: u32,
