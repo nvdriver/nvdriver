@@ -279,6 +279,10 @@ impl FanTables {
             || rpm_max == 0
             || flags1 != 0
             || max_fan_pwm_pct != 100
+            // Stock `_nv027030rm` / `_nv027031rm` / `_nv013272rm` (also enforced by
+            // `gv100_pmu_tables.rs`) require `max_fan_pwm_pct` in `1..=pwm_max_pct` when
+            // `max_fan_hold_ms != 0`; refuse a MAXFAN duty above the cooler PWM ceiling.
+            || (max_fan_hold_ms != 0 && max_fan_pwm_pct > pwm_max_pct)
             || trailing != 0
         {
             return Err(FanRefusal::CoolerEntry);
@@ -664,9 +668,9 @@ mod tests {
         // Add a disabled slot 1 (`type = 0`) to confirm multi-entry tables with disabled tails pass.
         cooler_tbl[3] = 2;
         cooler_tbl.extend_from_slice(&[0u8; VBIOS_COOLER_ENTRY_BYTES]);
-        // Custom board: 20% min, 95% max, tach_rate=4, rpm_min=800, rpm_max=3000, prop_gain=0x0800, hold=3000ms.
+        // Custom board: 20% min, 100% max (required when hold > 0 and max_fan_pwm == 100), tach_rate=4, rpm_min=800, rpm_max=3000, prop_gain=0x0800, hold=3000ms.
         cooler_tbl[4 + 2] = 20;
-        cooler_tbl[4 + 3] = 95;
+        cooler_tbl[4 + 3] = 100;
         cooler_tbl[4 + 5] = 4;
         cooler_tbl[4 + 0x0e..4 + 0x10].copy_from_slice(&800u16.to_le_bytes());
         cooler_tbl[4 + 0x10..4 + 0x12].copy_from_slice(&3000u16.to_le_bytes());
@@ -706,7 +710,7 @@ mod tests {
         assert_eq!(idx::u32(&cooler, 0x1c), 800);
         assert_eq!(idx::u32(&cooler, 0x20), 3000);
         assert_eq!(idx::u32(&cooler, 0x24), rom_percent_q16(20));
-        assert_eq!(idx::u32(&cooler, 0x28), rom_percent_q16(95));
+        assert_eq!(idx::u32(&cooler, 0x28), rom_percent_q16(100));
         assert_eq!(idx::u32(&cooler, 0x30), EXPECTED_THERM_REF);
         assert_eq!(
             idx::u32(&cooler, 0x38),
@@ -1119,6 +1123,40 @@ mod tests {
         tables.serialize_cooler(&mut cooler).unwrap();
         assert_eq!(idx::u32(&cooler, COOLER_HEADER_BYTES + 0x20), 0);
         assert_eq!(idx::u32(&cooler, COOLER_HEADER_BYTES + 0x28), 0);
+
+        // Nonzero max_fan_hold_ms with max_fan_pwm_pct (100%) > pwm_max_pct (95%) refuses cleanly.
+        let mut cap_below_maxfan = OUR_VBIOS_COOLER_TABLE;
+        cap_below_maxfan[4 + 3] = 95;
+        let mut policy_cap95 = OUR_VBIOS_POLICY_TABLE;
+        policy_cap95[5 + 0x13] = 95;
+        let rom_cap_hold = build_synthetic_rom(&cap_below_maxfan, &policy_cap95, &OUR_GPIO_ENTRIES);
+        assert_eq!(
+            FanTables::from_rom(
+                &rom_cap_hold,
+                PCI_ID_GTX_1080_TI,
+                EXPECTED_PWM_CONFIG,
+                EXPECTED_THERM_REF,
+            ),
+            Err(FanRefusal::CoolerEntry)
+        );
+        // Same 95% PWM cap with max_fan_hold_ms == 0 is accepted (MAXFAN disabled).
+        cap_below_maxfan[4 + 0x14..4 + 0x16].copy_from_slice(&0u16.to_le_bytes());
+        let rom_cap_no_hold =
+            build_synthetic_rom(&cap_below_maxfan, &policy_cap95, &OUR_GPIO_ENTRIES);
+        let tables_cap95 = FanTables::from_rom(
+            &rom_cap_no_hold,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap();
+        let mut cooler_cap95 = std::vec![0u8; COOLER_GROUP_BYTES];
+        tables_cap95.serialize_cooler(&mut cooler_cap95).unwrap();
+        assert_eq!(
+            idx::u32(&cooler_cap95, COOLER_HEADER_BYTES + 0x18),
+            rom_percent_q16(95)
+        );
+        assert_eq!(idx::u32(&cooler_cap95, COOLER_HEADER_BYTES + 0x20), 0);
 
         // Policy endpoint exceeding cooler RPM maximum (cooler max 3000 < policy high 3700) refuses cleanly.
         let mut lower_rpm_cooler = OUR_VBIOS_COOLER_TABLE;
