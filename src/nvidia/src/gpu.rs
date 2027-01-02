@@ -108,6 +108,7 @@ pub mod gk104_vbios_script;
 pub mod gk104_vpll;
 pub mod gm107_clock;
 pub mod gm107_clock_gating;
+pub mod gm107_fan;
 pub mod gm107_gddr5_timings;
 pub mod gm107_p0_boost;
 pub mod gmmu_fault_buffer_size;

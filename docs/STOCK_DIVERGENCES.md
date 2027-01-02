@@ -7371,6 +7371,16 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/kernel/gsp_bringup/vf_session.rs` (`vf_answer_license_control`, comment `stock divergence SD-5295b`).
 - **Status:** open.
 
+### SD-2996: Opt-in Quadro K2200 dynamic thermal fan curve thresholds and hysteresis
+
+- **Stock:** unverified in stock `580.178.04` internal RM/PMU fan-policy evaluation; `_nv051333rm` only documents the `PGC6_SCI_FAN` register-update sequence (`0x0010_eb10` / `0x0010_eb14`), not the policy thresholds.
+- **nvdriver:** When the opt-in K2200 fan curve is enabled, `gm107_fan` programs `PGC6_SCI_FAN` (`0x0010_eb10` / `0x0010_eb14`) using the `_nv051333rm` update sequence with host-side thresholds (`MIN_FAN_PCT = 30`, `MAX_FAN_PCT = 100`, `RAMP_START_C = 42`, `RAMP_HIGH_C = 72`, `HYSTERESIS_PCT = 4`) and requests a `100%` raw-duty failsafe when the thermal sensor reading is unavailable.
+- **Why:** Provides safe opt-in active cooling under sustained load on the K2200 while native VBIOS thermal policy arbitration is still being built; exact raw boot PWM duty is restored on teardown.
+- **Stock's likely reason:** Guess: stock delegates fan curve evaluation to its full RM/PMU thermal policy stack populated from the card's VBIOS tables.
+- **Suspect it when:** A K2200 with the opt-in fan curve enabled shows different RPM ramp points or hysteresis than stock `580.178.04`, or jumps to `100%` duty after a thermal read fault.
+- **Code:** `src/nvidia/src/gpu/gm107_fan.rs` (`MIN_FAN_PCT`, `MAX_FAN_PCT`, `RAMP_START_C`, `RAMP_HIGH_C`, `HYSTERESIS_PCT`, comment `stock divergence SD-2996`).
+- **Status:** open.
+
 ### SD-5325: `gp106_acr::prepare` fails closed on PRI-fault or bus-loss words in debug-fuse reads
 
 - **Stock:** In 580.178.04 GP106 ACR image preparation (`gp106_acr::prepare`, reading `hs::REG_10AC08` bit 20 to select the image and again to select its signature), the BAR0 fuse readbacks are consumed as read without checking for NVIDIA PRI-error (`0xbad0_0000..=0xbadf_ffff`) or PCIe bus-loss (`0xffff_ffff`) words.

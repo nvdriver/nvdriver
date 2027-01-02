@@ -135,6 +135,7 @@ u32 nv_rs_idle_pstate_gpc_khz(void);
 bool nv_rs_idle_pcie_gen(void);
 u32 nv_rs_pascal_tlb_ack(void);
 bool nv_rs_ri_inforom(void);
+bool nv_rs_gm107_fan_auto(void);
 u32 nv_rs_vram_limit_mb(void);
 u32 nv_rs_gm107_elcg(void);
 u32 nv_rs_v100_internal_vram_mb(void);
