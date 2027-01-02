@@ -6324,7 +6324,15 @@ impl<A: RmAlloc> Table<A> {
         }) else {
             return status::OBJECT_NOT_FOUND;
         };
-        let Some((enable, skip_submit, skip_enable)) = schedule_param_values(params) else {
+        let Some((enable, skip_submit, skip_enable)) =
+            schedule_param_values(params).or_else(|| {
+                if params.len() == super::r470_compat::GPFIFO_SCHEDULE_SIZE {
+                    Some((params[0] != 0, params[1] != 0, false))
+                } else {
+                    None
+                }
+            })
+        else {
             return status::INVALID_PARAM_STRUCT;
         };
         let Some(group) = self.group(client, group_handle) else {
@@ -11662,6 +11670,14 @@ mod unit_tests {
         assert_eq!(
             table.schedule(&mut eng, &resolver, client, group, &[1u8, 0]),
             status::OK
+        );
+        assert_eq!(
+            table.channel_schedule(&mut eng, &resolver, client, channel, &[1u8, 0]),
+            status::OK
+        );
+        assert_eq!(
+            table.channel_schedule(&mut eng, &resolver, client, channel, &[1u8]),
+            status::INVALID_PARAM_STRUCT
         );
         // 1-byte buffer is still rejected.
         assert_eq!(
