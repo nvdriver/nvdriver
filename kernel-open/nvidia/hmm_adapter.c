@@ -7,6 +7,7 @@
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
+#include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/sched.h>
@@ -641,6 +642,29 @@ static bool nv_rs_hmm_cpu_fault_retire(struct page *page, unsigned long addr)
     return retired;
 }
 
+/* The device page at `offset` of devmem copied back to dpage, which *dev maps at dma, under the RM API node lock. After
+ * a sleep that failed the UVM kernel channel refuses every copy (-EIO), or the GPU is still off or gone (-ENODEV), and
+ * the page comes from the system memory that the sleep saved it to: the GPU gives dpage back first (*dev is NULL then),
+ * so that the unmap does not discard what the CPU wrote (stock divergence SD-190). 0 or nv_rs_uvm_hmm_copy's error. */
+static int nv_rs_hmm_devmem_copy_back(struct nv_rs_hmm_devmem *devmem, u64 offset, struct page *dpage, void **dev,
+                                      u64 dma)
+{
+    int err = nv_rs_uvm_hmm_copy(devmem->gpu_id, dma, false, offset, true, PAGE_SIZE);
+    const void *saved = NULL;
+    void *to;
+
+    if (err == -EIO || err == -ENODEV)
+        saved = nv_rs_ga10x_sleep_saved_page(devmem->gpu_id, offset);
+    if (!saved)
+        return err;
+    nv_rs_hmm_dma_unmap(*dev, dma);
+    *dev = NULL;
+    to = kmap_local_page(dpage);
+    memcpy(to, saved, PAGE_SIZE);
+    kunmap_local(to);
+    return 0;
+}
+
 /* devmem_fault -> uvm_va_space_cpu_fault_hmm -> hmm_block_cpu_fault_locked (uvm_hmm.c:2735-2838, 615.71.09): the CPU
  * touched a device page, which goes back to a new system page (alloc_page, uvm_hmm.c:236-242): migrate_vma_setup with
  * the faulting page, the GPU's PTE of the page retired and its TLB invalidate confirmed (the block the page's
@@ -735,7 +759,7 @@ static vm_fault_t nv_rs_hmm_devmem_migrate_to_ram(struct vm_fault *vmf)
         ret = VM_FAULT_SIGBUS;
         goto unmap;
     }
-    err = nv_rs_uvm_hmm_copy(devmem->gpu_id, dma, false, offset, true, PAGE_SIZE);
+    err = nv_rs_hmm_devmem_copy_back(devmem, offset, dpage, &dev, dma);
     if (err == -ETIMEDOUT) {
         /* the GPU may still write the new page and read the device page: the new one stays referenced and mapped, and
          * is not installed, and the device page referenced, so that its video memory is not handed out again (kept
@@ -1220,7 +1244,7 @@ static int nv_rs_hmm_devmem_evict_page(struct nv_rs_hmm_devmem *devmem, u64 offs
     }
     /* not copied from once the GPU went (checked again under the lock) */
     err = nv_rs_hmm_devmem_dead(devmem) ? -ENODEV :
-          nv_rs_uvm_hmm_copy(devmem->gpu_id, dma, false, offset, true, PAGE_SIZE);
+          nv_rs_hmm_devmem_copy_back(devmem, offset, dpage, &dev, dma);
     if (err == -ETIMEDOUT) {
         /* kept before the RM API lock goes: the new page the GPU may still write, and the device page it may still
          * read, whose video memory is then not handed out again */

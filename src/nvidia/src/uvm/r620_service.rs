@@ -1632,6 +1632,17 @@ pub fn start(io: &mut impl ServiceIo, _lock: &ServiceLock, st: &mut ServiceState
     }
 }
 
+/// `uvm_parent_gpu_fault_buffer_resume` (uvm_gpu_replayable_faults.c:284-289): [`start`] after a sleep. When the flush
+/// before the sleep is still owed the buffer may hold entries of before ([`Ring::clear_stale`]); the caller then
+/// retries that flush.
+pub fn resume(io: &mut impl ServiceIo, lock: &ServiceLock, st: &mut ServiceState) -> bool {
+    let started = start(io, lock, st);
+    if st.flush_owed {
+        st.ring.clear_stale(io);
+    }
+    started
+}
+
 /// `fault_buffer_deinit_replayable_faults` (uvm_gpu_replayable_faults.c:223-245) before UNREGISTER: prefetch faults
 /// enabled again when the servicer disabled them. Returns `false` if restoration failed (leaving `prefetch_enabled`
 /// false so the caller can retry); an already-enabled filter is a successful no-op returning `true`.

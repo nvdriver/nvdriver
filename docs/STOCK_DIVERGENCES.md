@@ -3430,8 +3430,22 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   With `1`, a GPU without a CUDA program is torn down as before, also when a graphics program uses it; with `2` it is
   saved whatever uses it. With either, a GPU is torn down while
   video memory is exported to another device as a dma-buf (RM exports; not the PRIME path of the DRM driver). A GPU
-  with the replayable fault service (`uvm_r620_faults`) is not saved either: unless `s2idle_keep_gpu` keeps it powered, it
-  is torn down. On resume or restore the driver opens the entry gate (SD-39) before user tasks run again.
+  with the replayable fault service (`uvm_r620_faults`) is saved too (not run on hardware yet): the buffer is flushed
+  and the service pauses, as in `uvm_suspend`, which ignores a failed flush too; here the service clears what such a
+  flush left in the buffer and flushes again before it goes on. If one of the two flushes breaks the driver's copy
+  channel, no pageable fault can be serviced any more, and the restore fails. When the kernel takes a page back during
+  the sleep, after the programs are frozen, and the page's table is in video memory, the restored table would still
+  map it: the restore fails then. With its table in system memory the page stays allocated until the GPU is back and
+  has confirmed a TLB invalidate. When a sleep or a restore fails so that the GPU can no longer copy, the pages that
+  HMM moved to its video memory come back from the saved copy before the GPU is torn down, unless the GPU no longer
+  confirms a TLB invalidate (SD-114). A GPU that does not power on, or is removed while it sleeps, keeps that copy
+  until its teardown too; without the replayable fault service it is freed at once. A GPU whose sleep fails while it
+  still works lets the programs go on until it is torn down, or for good when that is refused. That holds also when a
+  flush of that sleep broke the driver's copy channel: then their pageable faults are not serviced any more, as after
+  such a failure outside a sleep, and a program that takes one can hang. Without a confirmed TLB invalidate the
+  programs' channels are stopped at once, as stock does, and stay off, and their faults are not serviced. The
+  driver's own copy channel stays on there, because then only the GPU has the pages that HMM moved to it. On resume or
+  restore the driver opens the entry gate (SD-39) before user tasks run again.
   If hibernation stops after the snapshot, the saved GPU stays off until the post-hibernation notifier runs.
   User tasks can already be running then, so calls to other GPUs can wait at the same gate while the notifier
   tries to power on the saved GPU. After two failed attempts the driver gives up the programs' state and opens

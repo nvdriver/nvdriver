@@ -1016,10 +1016,10 @@ mod tests {
         }
         // the wrapper both teardowns call: HMM keeps the ending GPU until its mappings are retired
         let begins = body(ga10x, "fn hmm_end_begins(");
-        assert!(begins.contains("HMM_AREA_ENDING.store((1 << 32)"));
+        assert!(begins.contains("HMM_REACHABLE.store((1 << 32)"));
         let ending = body(ga10x, "fn vid_area_ending(");
         let hook = ending.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
-        assert!(hook < ending.find("HMM_AREA_ENDING.store(0,").unwrap());
+        assert!(hook < ending.find("HMM_REACHABLE.store(0,").unwrap());
 
         let route = include_str!("../../kernel/gsp_route.rs");
         for f in [

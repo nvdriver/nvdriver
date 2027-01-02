@@ -1393,6 +1393,9 @@ bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end)
 void nv_rs_uvm_hmm_tree_lost(u32 gpu_id, u64 va_space) { (void)gpu_id; (void)va_space; }
 void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_uvm_gpu_unpublished(u32 gpu_id) { (void)gpu_id; }
+static bool hmm_gpu_not_awake;
+void nv_rs_test_hmm_gpu_awake(bool confirmed) { hmm_gpu_not_awake = !confirmed; }
+bool nv_rs_uvm_hmm_gpu_awake(u32 gpu_id) { (void)gpu_id; return !hmm_gpu_not_awake; }
 static u32 uvm_drains_scheduled;
 void nv_rs_uvm_schedule_deferred_drain(void) { uvm_drains_scheduled++; }
 u32 nv_rs_test_uvm_drains_scheduled(void) { return uvm_drains_scheduled; }
@@ -1517,7 +1520,10 @@ void nv_rs_gsp_radix3_free(void *handle)
     test_gsp_free_record("nv_rs_gsp_radix3_free", &test_gsp_radix3_frees, handle);
 }
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_gsp_radix3_page, const void *, size_t)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_pause_user_mappings, u32, bool)
+/* the GPU whose programs have no mappings, 0 for none */
+static u32 test_user_mappings_paused;
+void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause) { test_user_mappings_paused = pause ? gpu_id : 0; }
+u32 nv_rs_test_user_mappings_paused(void) { return test_user_mappings_paused; }
 /* A sleep buffer is its size only: chunks of 2 MiB at made-up bus addresses. */
 int nv_rs_sleep_buffer_alloc(void *pci, u64 bytes, void **out)
 {

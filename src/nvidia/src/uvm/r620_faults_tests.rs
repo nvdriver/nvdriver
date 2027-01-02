@@ -1236,6 +1236,39 @@ fn a_flush_skips_every_entry_up_to_put() {
     assert_eq!(ring.cached_get, 3);
 }
 
+/// A flush gave up before a sleep: the entries it left are not read as new ones once GET and PUT started anew.
+#[test]
+fn entries_from_before_a_sleep_are_not_valid_after_it() {
+    let valid =
+        |sim: &Sim| -> Vec<usize> { (0..8).filter(|&i| sim.mem[i][7] >> 31 != 0).collect() };
+    let mut sim = Sim::new(8);
+    let mut ring = Ring::new(8);
+    ring.reinit(&mut sim);
+    sim.budget = 4;
+    sim.fault(fault_at(0), 50);
+    for i in 1..5 {
+        sim.fault(fault_at(i), 0);
+    }
+    assert_eq!(ring.flush(&mut sim, true), FetchEnd::GaveUp);
+    assert_eq!(valid(&sim), [1, 2, 3, 4]);
+    // without a power loss GET and PUT are where they were, and the entries between them stay
+    ring.reinit(&mut sim);
+    ring.clear_stale(&mut sim);
+    assert_eq!(valid(&sim), [1, 2, 3, 4]);
+    (sim.get, sim.put) = (0, 0);
+    ring.reinit(&mut sim);
+    ring.clear_stale(&mut sim);
+    assert!(valid(&sim).is_empty());
+    // wrapped around the end
+    sim.mem.iter_mut().for_each(|w| w[7] |= 1 << 31);
+    (sim.get, sim.put) = (6, 2);
+    ring.reinit(&mut sim);
+    ring.clear_stale(&mut sim);
+    assert_eq!(valid(&sim), [0, 1, 6, 7]);
+    // no buffer
+    Ring::new(0).clear_stale(&mut sim);
+}
+
 /// A model fuzz: random faults (some late, some dropped by overflow), fetches and flushes. Every packet the GPU kept is
 /// read at most once and in order; GET is only ever written as (index, index | clear bits); after each call the GET
 /// register equals the cached GET.

@@ -130,6 +130,10 @@ struct SlotState {
     /// The GPU's teardown has begun ([`close`]): no pass takes it any more, though the buffer stays published until
     /// [`unlink`] or [`abandon`] withdraws it.
     closed: bool,
+    /// The GPU sleeps with its state saved ([`sleep`]): no pass takes it until [`wake`].
+    asleep: bool,
+    /// [`service_lost`] when that sleep began, before its flush.
+    lost_before_sleep: bool,
 }
 
 impl SlotState {
@@ -142,6 +146,8 @@ impl SlotState {
         v3: false,
         userd_vram: false,
         closed: false,
+        asleep: false,
+        lost_before_sleep: false,
     };
 }
 
@@ -260,6 +266,12 @@ pub(crate) fn kchan_broken(gpu_id: u32) {
 /// buffer is withdrawn with the GPU.
 pub(crate) fn service_lost(gpu_id: u32) -> bool {
     slot_of(gpu_id).is_some_and(|s| s.lost.load(Ordering::Acquire))
+}
+
+/// Whether HMM may hold pages for the GPU `gpu_id`, or have moved some to its video memory: it services pageable
+/// faults, or did until it lost the service, which releases none of them ([`kchan_broken`]).
+pub(crate) fn may_have_hmm_pages(gpu_id: u32) -> bool {
+    gpu_hmm(gpu_id) || service_lost(gpu_id)
 }
 
 /// Whether a GPU services faults on pageable addresses ([`HMM_SERVICERS`]).
@@ -672,6 +684,8 @@ pub(crate) fn link(g: &mut Ga10xGpu) {
             v3: g.mem.v3,
             userd_vram,
             closed: false,
+            asleep: false,
+            lost_before_sleep: false,
         };
         if hmm {
             hmm_on(slot);
@@ -765,10 +779,71 @@ fn poll(vram: bool, only: Option<u32>) -> u32 {
     fetched
 }
 
-/// Whether [`poll`] with `vram` passes the GPU of `st`: a servicer, not yet closed for teardown, and USERD where
+/// Whether [`poll`] with `vram` passes the GPU of `st`: a servicer, not yet closed for teardown, awake, and USERD where
 /// `vram` says.
 fn takes_pass(st: &SlotState, vram: bool) -> bool {
-    !st.svc.is_null() && !st.closed && st.userd_vram == vram
+    !st.svc.is_null() && !st.closed && !st.asleep && st.userd_vram == vram
+}
+
+/// Before a system sleep that saves the GPU (`uvm_suspend`, uvm_global.c), with the programs' channels stopped: the
+/// buffer is flushed and no pass touches the GPU until [`wake`]. The deferred pages go with the flushed faults: the
+/// programs' channels fault again when they run on. The buffer stays registered: GSP-RM disables it when it saves
+/// itself and enables it again when it resumes (`kgmmuStateUnload_IMPL`, `kgmmuStateLoad_IMPL`), because its client
+/// does not know that the state was lost. A flush that fails does not stop the sleep, as in `uvm_suspend`, which
+/// ignores its status (uvm_global.c:330): the channels that faulted are stopped, and [`wake`] makes up for it. Nothing
+/// happens when the GPU sleeps already. The caller holds the RM API node lock.
+#[inline(never)]
+pub(crate) fn sleep(g: &Ga10xGpu) {
+    let lock = FaultService::lock();
+    let Some(slot) = slot_of(g.gpu_id) else {
+        return;
+    };
+    let st = state(&lock, slot);
+    if st.asleep {
+        return;
+    }
+    st.lost_before_sleep = service_lost(g.gpu_id);
+    if !st.svc.is_null() {
+        // SAFETY: a published slot's `svc` is its live `Service`, a heap allocation of its own, reached only under the
+        // fault service mutex held here.
+        let svc = unsafe { &mut *st.svc };
+        flush_buffer(&lock, st, g.gpu_id, &g.mem, svc);
+    }
+    st.asleep = true;
+    crate::uvm_node::r620_hmm_gpu_skipped(g.gpu_id);
+}
+
+/// After it (`uvm_resume`: `fault_buffer_reinit_replayable_faults`), before the programs' channels run: GET and PUT are
+/// read back, prefetch faults enabled, and the passes go on. A flush that [`sleep`] still owes is done first, when the
+/// UVM kernel channel is awake. False when the GPU lost the service of pageable faults since [`sleep`] began: the push
+/// of one of the two flushes broke that channel ([`service_lost`]). The caller holds the RM API node lock.
+#[inline(never)]
+pub(crate) fn wake(g: &Ga10xGpu) -> bool {
+    let lock = FaultService::lock();
+    let Some(slot) = slot_of(g.gpu_id) else {
+        return true;
+    };
+    let st = state(&lock, slot);
+    if !core::mem::take(&mut st.asleep) || st.svc.is_null() {
+        return true;
+    }
+    // SAFETY: as in `sleep`.
+    let svc = unsafe { &mut *st.svc };
+    let mut hw = Hw::new(st, g.gpu_id, Some(&g.mem));
+    let (get, put) = (hw.read_get(), hw.read_put());
+    let started = rs::resume(&mut hw, &lock.token(), &mut svc.st);
+    if svc.st.flush_owed {
+        flush_buffer(&lock, st, g.gpu_id, &g.mem, svc);
+    }
+    ga10x_gsp::note(
+        g.pci,
+        b"uvm r620: goes on after the sleep (GET, PUT, prefetch on)\0",
+        u64::from(get),
+        u64::from(put),
+        u64::from(started),
+        0,
+    );
+    st.lost_before_sleep || !service_lost(g.gpu_id)
 }
 
 /// The GPU `gpu_id` leaves the fault service: a pass in progress ends before, none starts after, and the pageable-fault
@@ -994,7 +1069,7 @@ fn flush_buffer(
     if let Err(e) = flushed {
         service_error(
             st.pci,
-            b"uvm r620: buffer flush at a channel's release failed, owed to the next pass (kind, errno)\0",
+            b"uvm r620: buffer flush failed, owed to the next pass (kind, errno)\0",
             e,
         );
     }
@@ -1078,12 +1153,12 @@ pub(crate) mod tests {
         drop(unsafe { Heap::from_raw(svc) });
     }
 
-    /// Runs `body` while `g` has its fault buffer published without the pageable-fault service, as after its UVM
+    /// Runs `body` while `gpu_id` has its fault buffer published without the pageable-fault service, as after its UVM
     /// kernel channel broke.
-    pub(crate) fn with_published_buffer(g: &Ga10xGpu, body: impl FnOnce()) {
+    pub(crate) fn with_published_buffer(gpu_id: u32, body: impl FnOnce()) {
         // SAFETY: ServiceState, Work and InstanceTable are valid all-zero (as in `link`).
         let svc = Heap::into_raw(unsafe { Heap::<Service>::zeroed() }.unwrap());
-        let slot = publish(g, svc);
+        let slot = publish(crate::ga10x::get(gpu_id).unwrap(), svc);
         body();
         withdraw(slot);
     }
@@ -1092,6 +1167,11 @@ pub(crate) mod tests {
     /// withdrawal.
     pub(crate) fn serve_pageable_faults(gpu_id: u32) {
         hmm_on(slot_of(gpu_id).unwrap());
+    }
+
+    /// Whether the fault service of `gpu_id`, whose buffer is published, is paused ([`sleep`]).
+    pub(crate) fn sleeps(gpu_id: u32) -> bool {
+        state(&FaultService::lock(), slot_of(gpu_id).unwrap()).asleep
     }
 
     /// A channel that reuses the handles of a GR channel UVM still retains replaces its entry: the flush that the old
@@ -1164,11 +1244,16 @@ pub(crate) mod tests {
         });
     }
 
+    /// A sleeping GPU gets no pass until it wakes.
+    ///
     /// A GPU whose teardown has begun gets no further pass, with or without the RM API node lock, and no longer serves
     /// pageable faults, while its buffer stays published for `unlink`. The pageable-fault service is counted in
     /// [`HMM_SERVICERS`] only between `hmm_on` and `close` here.
     #[test]
-    fn a_closed_slot_takes_no_pass() {
+    fn a_sleeping_or_closed_slot_takes_no_pass() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
         crate::ga10x_objects::tests::with_ram_backed_test_gpu(0x0007_0095, 0x8a0_0000, 64, false, |g| {
             // SAFETY: as in `a_reused_gr_token_owes_the_old_channels_flush`.
             let svc = Heap::into_raw(unsafe { Heap::<Service>::zeroed() }.unwrap());
@@ -1180,6 +1265,23 @@ pub(crate) mod tests {
             }
             hmm_on(slot);
             assert!(gpu_hmm(g.gpu_id));
+            // SAFETY: the test GPU has no PCI device; its registers are the fixture's until they are switched off.
+            unsafe { fixture_gsp_regs(true) };
+            sleep(g);
+            {
+                let lock = FaultService::lock();
+                assert!(!takes_pass(state(&lock, slot), false), "asleep");
+            }
+            assert!(gpu_hmm(g.gpu_id), "the service is not lost");
+            // SAFETY: `svc` stays allocated until `withdraw`, and this test is its only user.
+            assert!(unsafe { (*svc).st.flush_owed }, "no channel here that takes the replay");
+            wake(g);
+            // SAFETY: as above.
+            unsafe { fixture_gsp_regs(false) };
+            {
+                let lock = FaultService::lock();
+                assert!(takes_pass(state(&lock, slot), false), "awake");
+            }
             close(g.gpu_id);
             {
                 let lock = FaultService::lock();

@@ -145,5 +145,8 @@ bool nv_rs_uvm_hmm_vram_roots_held(u32 gpu_id);
  * -ETIMEDOUT: the push was submitted but not seen to complete, so the GPU may still access both pages */
 int nv_rs_uvm_hmm_copy(u32 gpu_id, u64 dst, bool dst_video, u64 src, bool src_video, u64 size);
 int nv_rs_uvm_hmm_zero(u32 gpu_id, u64 offset, u64 size);
+/* Rust (ga10x.rs): the page of video memory at `offset` as a sleep that failed had saved it, or NULL; caller holds the
+ * RM API node lock, and reads the page under it */
+const void *nv_rs_ga10x_sleep_saved_page(u32 gpu_id, u64 offset);
 
 #endif

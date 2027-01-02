@@ -1084,6 +1084,23 @@ impl Ring {
         self.cached_put = self.read_put(hw);
     }
 
+    /// Clears VALID of every entry that is not between GET and PUT. For a buffer whose last [`Self::flush`] gave up
+    /// before the GPU lost its power: GET and PUT start anew then, and an entry of before would look valid when PUT
+    /// reaches it, before the GPU has written it. Stock's flush gives up only after a fatal error.
+    pub fn clear_stale(&mut self, hw: &mut impl FaultHw) {
+        if self.max_faults == 0 {
+            return;
+        }
+        let mut index = self.cached_put;
+        loop {
+            hw.clear_valid(index);
+            index = self.next(index);
+            if index == self.cached_get {
+                return;
+            }
+        }
+    }
+
     /// `uvm_hal_turing_fault_buffer_read_put` (uvm_turing_fault_buffer.c:87-95): PUT's PTR field. A PUT past the
     /// buffer (stock would walk off it) leaves the cached PUT as it was.
     pub fn read_put(&mut self, hw: &mut impl FaultHw) -> u32 {

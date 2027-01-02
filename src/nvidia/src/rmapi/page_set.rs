@@ -42,6 +42,32 @@ pub fn count(set: &[u64]) -> u64 {
     set.iter().map(|w| u64::from(w.count_ones())).sum()
 }
 
+/// How many words of the set one word of its index stands for.
+const INDEX_WORDS: usize = 64;
+
+/// Fills the index that [`rank`] needs: how many pages of the set lie before each [`INDEX_WORDS`] words. An index that
+/// is too short covers the front of the set only.
+pub fn fill_index(set: &[u64], index: &mut [u64]) {
+    let mut before = 0;
+    for (slot, words) in index.iter_mut().zip(set.chunks(INDEX_WORDS)) {
+        *slot = before;
+        before += count(words);
+    }
+}
+
+/// How many pages of the set lie before `page`, by the index of [`fill_index`], in a time that does not grow with the
+/// set. `None` when `page` is not in the set, or past the index.
+pub fn rank(set: &[u64], index: &[u64], page: u64) -> Option<u64> {
+    let at = usize::try_from(page / 64).ok()?;
+    let (word, bit) = (*set.get(at)?, 1u64 << (page % 64));
+    if word & bit == 0 {
+        return None;
+    }
+    let group = at / INDEX_WORDS;
+    let before = index.get(group)? + count(&set[group * INDEX_WORDS..at]);
+    Some(before + u64::from((word & (bit - 1)).count_ones()))
+}
+
 /// The first page at or after `from` that is in the set (`member`), or that is not.
 fn next(set: &[u64], from: u64, member: bool) -> Option<u64> {
     let mut mask = u64::MAX << (from % 64);
@@ -102,5 +128,32 @@ mod tests {
         assert_eq!(count(&set), 131 + 64, "a refused run adds nothing");
         clear(&mut set);
         assert_eq!((count(&set), next_run(&set, 0)), (0, None));
+    }
+
+    #[test]
+    fn a_rank_counts_the_pages_before() {
+        let mut set = vec![0u64; 3 * INDEX_WORDS + 1];
+        let pages = set.len() as u64 * 64;
+        for (first, last) in [
+            (1, 3),
+            (63, 64),
+            (4000, 9000),
+            (12_287, 12_288),
+            (pages - 1, pages - 1),
+        ] {
+            assert!(insert(&mut set, first, last));
+        }
+        let mut index = vec![u64::MAX; 4];
+        fill_index(&set, &mut index);
+        let mut before = 0;
+        for page in 0..pages {
+            let member = set[(page / 64) as usize] >> (page % 64) & 1 != 0;
+            assert_eq!(rank(&set, &index, page), member.then_some(before), "{page}");
+            before += u64::from(member);
+        }
+        assert_eq!((before, rank(&set, &index, pages)), (count(&set), None));
+        // without the last word of the index
+        assert_eq!(rank(&set, &index[..3], pages - 1), None);
+        assert_eq!(rank(&set, &index[..3], 12_287), Some(3 + 2 + 5001));
     }
 }

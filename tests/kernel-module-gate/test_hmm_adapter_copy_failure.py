@@ -99,6 +99,8 @@ static const char *scenario = "";
 
 /* the model: copies fail as scripted, the GPU can go when the RM API lock is taken, installs are recorded */
 static int copy_script[8], copy_calls, cleared, allocs, installs, dma_mapped, kept;
+static u64 saved_from = NPAGES;
+static int saved_reads;
 static bool die_at_lock, pages_called, setup_migrates = true;
 static struct page *installed[8];
 static void set_dead(void);
@@ -147,7 +149,7 @@ static u64 nv_rs_hmm_dma_map(u32 gpu_id, u64 hmm_pfn, void **dev_out)
     dma_mapped++;
     return 0x100000 + ((hmm_pfn & ~HMM_PFN_VALID) << PAGE_SHIFT);
 }
-static void nv_rs_hmm_dma_unmap(void *dev, u64 dma) { (void)dev; (void)dma; dma_mapped--; }
+static void nv_rs_hmm_dma_unmap(void *dev, u64 dma) { (void)dma; dma_mapped -= dev != NULL; }
 static int nv_rs_rmapi_node_trylock(void)
 {
     if (die_at_lock)
@@ -167,6 +169,30 @@ static int nv_rs_uvm_hmm_copy(u32 gpu_id, u64 dst, bool dst_video, u64 src, bool
         memcpy(pages[(dst - 0x100000) >> PAGE_SHIFT].data, pages[DEV_BASE + (src >> PAGE_SHIFT)].data, 16);
     return err;
 }
+
+/* the saved copy of a sleep that failed holds the device pages from `saved_from` on */
+static const void *nv_rs_ga10x_sleep_saved_page(u32 gpu_id, u64 offset)
+{
+    static unsigned char page[PAGE_SIZE];
+    u64 index = offset >> PAGE_SHIFT;
+
+    (void)gpu_id;
+    if (index < saved_from)
+        return NULL;
+    saved_reads++;
+    memset(page, 'A' + (int)index, sizeof(page));
+    return page;
+}
+/* the CPU writes the page only after the GPU gave it back; `data` models its first bytes */
+static unsigned char cpu_view[PAGE_SIZE];
+static struct page *cpu_page;
+static void *kmap_local_page(struct page *p)
+{
+    CHECK(!dma_mapped, "the CPU writes a page that is still mapped for the GPU");
+    cpu_page = p;
+    return cpu_view;
+}
+static void kunmap_local(const void *addr) { memcpy(cpu_page->data, addr, sizeof(cpu_page->data)); }
 
 /* a page is installed by finalize only after migrate_*_pages, and only as a copy of its device page */
 static void finalize_one(unsigned long src, unsigned long dst);
@@ -239,6 +265,8 @@ static void reset(const char *name, int n_device, const int *script, int n_scrip
         memcpy(copy_script, script, (size_t)n_script * sizeof(*script));
     copy_calls = cleared = allocs = installs = dma_mapped = kept = 0;
     die_at_lock = pages_called = false;
+    saved_from = NPAGES;
+    saved_reads = 0;
     setup_migrates = true;
     devmem.pagemap.range.start = PFN_PHYS(DEV_BASE);
     devmem.roots.next = devmem.roots.prev = &root.link;
@@ -357,6 +385,39 @@ int main(void)
         CHECK(cpu_fault(0) == 0, "the next access does not succeed");
         CHECK(installs == 1 && installed[0]->data[0] == 'A', "the next access does not install the data");
     }
+    {
+        const int script[] = { -EIO, -EIO, -EIO, -EIO }, off[] = { -ENODEV };
+
+        reset("after a failed sleep the pages come from the memory it saved", 3, script, 4);
+        saved_from = 0;
+        CHECK(!nv_rs_hmm_devmem_evict(&devmem, evict_all, NULL, true), "a page with a saved copy is left");
+        CHECK(installs == 3 && saved_reads == 3 && !root.pages[0], "not every page was installed");
+        CHECK(!dma_mapped && !cleared, "a DMA mapping left or a page zeroed");
+
+        reset("so does a page that the CPU reads before the GPU ends", 2, script, 4);
+        saved_from = 0;
+        CHECK(cpu_fault(1) == 0 && installs == 1 && installed[0]->data[0] == 'B', "the access has not its data");
+        CHECK(!dma_mapped, "a DMA mapping left");
+
+        reset("so does a page that the CPU reads while the GPU is still off", 2, off, 1);
+        saved_from = 0;
+        CHECK(cpu_fault(1) == 0 && installs == 1 && installed[0]->data[0] == 'B', "the access has not its data");
+        CHECK(!dma_mapped, "a DMA mapping left");
+
+        reset("a page that was not saved stays", 2, script, 4);
+        saved_from = 1;
+        CHECK(nv_rs_hmm_devmem_evict(&devmem, evict_all, NULL, true) == 2 && !installs, "a page without data moved");
+        CHECK(!system_pages_held() && !dma_mapped, "the new page or its DMA mapping is still held");
+    }
+    {
+        const int script[] = { -ETIMEDOUT, -EINVAL };
+
+        reset("another error than a refused copy does not use the saved memory", 1, script, 2);
+        saved_from = 0;
+        CHECK(nv_rs_hmm_devmem_evict(&devmem, evict_all, NULL, true) == 1 && kept == 2, "the page is not left");
+        CHECK(nv_rs_hmm_devmem_evict(&devmem, evict_all, NULL, true) == 1, "the page is not left");
+        CHECK(!saved_reads && !installs, "the saved memory was used");
+    }
     if (failures)
         return 1;
     printf("hmm adapter copy failure: all scenarios passed\n");
@@ -377,6 +438,7 @@ class HmmAdapterCopyFailure(unittest.TestCase):
             text.function("u64 nv_rs_hmm_devmem_pfn("),
             text.function("u64 nv_rs_hmm_devmem_hmm_pfn("),
             text.function("bool nv_rs_hmm_devmem_dead("),
+            text.function("static int nv_rs_hmm_devmem_copy_back("),
             text.function("static vm_fault_t nv_rs_hmm_devmem_migrate_to_ram("),
             text.function("static int nv_rs_hmm_devmem_evict_page("),
             text.function("u32 nv_rs_hmm_devmem_evict("),

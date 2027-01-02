@@ -2341,12 +2341,32 @@ bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end)
 
 /* GA10x end (ga10x.rs), right after the GPU's record left its slot: an HMM invalidation that got the record before
  * holds nv_rs_hmm_lock until it is done with it, so taking the lock once waits for it before the record is freed;
- * later ones find no GPU (their TLB invalidate fails, and their pages are held). */
+ * later ones find no GPU (their TLB invalidate fails, and their pages are held). The same before a system sleep saves
+ * the GPU, whose record nobody finds until it is back (nv_rs_uvm_hmm_gpu_awake then lets those pages go). */
 void nv_rs_uvm_gpu_unpublished(u32 gpu_id)
 {
     (void)gpu_id;
     nv_rs_hmm_lock();
     nv_rs_hmm_unlock();
+}
+
+/* The end of a sleep (ga10x.rs hmm_wakes), before the programs' channels run: gpu_id can be reached again.
+ * Invalidations that found no GPU meanwhile cleared their PTEs and left their pages held. One TLB invalidate after
+ * those clears, under the lock they take, and the pages that no PTE maps any more go; one whose PTE could not be
+ * cleared stays held. An invalidation that is still trying is confirmed by its own. False when the invalidate was not
+ * confirmed: nothing goes then. The caller holds the RM API node lock. */
+bool nv_rs_uvm_hmm_gpu_awake(u32 gpu_id)
+{
+    bool confirmed, mapped_left = false;
+
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_hmm_lock();
+    confirmed = nv_rs_uvm_hmm_tlb_invalidate(gpu_id);
+    if (confirmed)
+        (void)nv_rs_uvm_hmm_gpu_blocks_step(gpu_id, true, &mapped_left);
+    nv_rs_hmm_unlock();
+    mutex_unlock(&nv_rs_uvm_lock);
+    return confirmed;
 }
 
 /* A new block, charged to the memory cgroup of the process whose mm it serves: the fault worker allocates it, and

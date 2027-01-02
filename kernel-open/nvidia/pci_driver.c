@@ -497,7 +497,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * diagnostic open before tearing down RMAPI/GA10x state so a diagnostic
      * open in BOOTING cannot publish ACTIVE via LeaveActive after ga10x::end. */
     nv_rs_gpu_owner_unregister_open(owner);
-    /* Removed while it sleeps: drops what was saved, so that the teardown below finds the GPU. */
+    /* Removed while it sleeps: gives up what was saved, so that the teardown below finds the GPU. */
     if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
         (void)nv_rs_ga10x_sleep_restore(nv_rs_pdev_gpu_id(pdev), false);
     nv_rs_ga10x_sleep_reserve(nv_rs_pdev_gpu_id(pdev), false);

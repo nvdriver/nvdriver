@@ -158,6 +158,15 @@ static inline long PTR_ERR(const void *ptr)
 #endif
 """
 
+MOCK_HIGHMEM_H = r"""
+#ifndef LINUX_HIGHMEM_H
+#define LINUX_HIGHMEM_H
+#include <linux/mm.h>
+static inline void *kmap_local_page(struct page *page) { return page; }
+static inline void kunmap_local(const void *addr) { (void)addr; }
+#endif
+"""
+
 MOCK_ERRNO_H = r"""
 #ifndef _MOCK_LINUX_ERRNO_H
 #define _MOCK_LINUX_ERRNO_H
@@ -1182,6 +1191,14 @@ int nv_rs_uvm_hmm_copy(u32 gpu_id, u64 dst, bool dst_video, u64 src, bool src_vi
     return mock_copy_ret;
 }
 
+const void *nv_rs_ga10x_sleep_saved_page(u32 gpu_id, u64 offset)
+{
+    (void)gpu_id;
+    (void)offset;
+    assert(mock_rmapi_lock_depth > 0);
+    return NULL;
+}
+
 static int mock_migrate_setup_ret = 0;
 static unsigned long mock_migrate_setup_src = 0;
 static int mock_migrate_pages_calls = 0;
@@ -1967,8 +1984,8 @@ def _write_mock_headers(inc_dir: Path) -> None:
         "device.h": MOCK_DEVICE_H,
         "dma-mapping.h": MOCK_DMA_MAPPING_H,
         "errno.h": MOCK_ERRNO_H,
+        "highmem.h": MOCK_HIGHMEM_H,
         "fs.h": MOCK_EMPTY_H,
-        "highmem.h": MOCK_EMPTY_H,
         "hmm.h": MOCK_HMM_H,
         "hugetlb.h": MOCK_EMPTY_H,
         "ioport.h": MOCK_IOPORT_H,

@@ -34,4 +34,5 @@ void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id);
 void nv_rs_uvm_hmm_tree_held(u32 gpu_id, u64 va_space);
 bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end);
 void nv_rs_uvm_gpu_unpublished(u32 gpu_id);
+bool nv_rs_uvm_hmm_gpu_awake(u32 gpu_id);
 #endif

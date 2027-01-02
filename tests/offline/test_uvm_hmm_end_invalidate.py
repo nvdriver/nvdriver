@@ -12,7 +12,9 @@ attempts failed:
   stops at once;
 - the end's own unmap retires every block of its GPU, the orphans' too but not a lost tree's, and only those, under
   nv_rs_uvm_lock and nv_rs_hmm_lock, with one TLB invalidate a round for all of them, and tries again while the GPU is
-  reachable, for at most NV_RS_UVM_HMM_END_MS.
+  reachable, for at most NV_RS_UVM_HMM_END_MS;
+- the end of a sleep lets the pages of its GPU go that invalidations cleared meanwhile, after one confirmed TLB
+  invalidate, and none without it.
 
 The notifier itself (nv_rs_hmm_invalidate, hmm_adapter.c) reports an unmap of the block's pages to the deferred faults
 (nv_rs_uvm_hmm_vma_unmapped) before it retires them, clamped to the block, and reports no other event.
@@ -286,6 +288,19 @@ int main(void)
     nv_rs_uvm_hmm_gpu_unmap(7);
     assert(a1.passes == 1 && sleeps == 0 && kept_logs == 1);
     assert(!uvm_locked && !hmm_locked);
+
+    /* the end of a sleep: one TLB invalidate, then the released pages of every block of the GPU go; no PTE cleared */
+    for (unsigned k = 0; k < 5; k++)
+        all[k]->passes = all[k]->released = 0;
+    reset(false, true, 0);
+    assert(nv_rs_uvm_hmm_gpu_awake(7));
+    assert(attempts == 1 && a1.released == 1 && c1.released == 1 && o1.released == 1 && !a2.released && !o2.released);
+    assert(a1.passes == 0 && c1.passes == 0 && o1.passes == 0);
+
+    /* not confirmed: nothing goes */
+    reset(false, true, 1);
+    assert(!nv_rs_uvm_hmm_gpu_awake(7));
+    assert(attempts == 1 && a1.released == 1 && !uvm_locked && !hmm_locked);
     puts("ok");
     return 0;
 }
@@ -300,6 +315,7 @@ def program(source):
         function(source, "nv_rs_uvm_hmm_gpu_block_step"),
         function(source, "nv_rs_uvm_hmm_gpu_blocks_step"),
         function(source, "nv_rs_uvm_hmm_gpu_unmap"),
+        function(source, "nv_rs_uvm_hmm_gpu_awake"),
         CHECKS,
     )
 

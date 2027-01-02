@@ -27384,7 +27384,7 @@ mod tests {
                 )
             };
             assert_eq!(target(), None, "no fault buffer published");
-            crate::uvm_r620::tests::with_published_buffer(g, || {
+            crate::uvm_r620::tests::with_published_buffer(g.gpu_id, || {
                 let t = tree();
                 let expected = Some((GPU, t.va_space_key(), t.generation));
                 assert_eq!(PageableService::of(GPU), PageableService::Withdrawn);

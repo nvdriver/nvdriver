@@ -62,6 +62,14 @@ fn heap_list_bytes(pages: u64) -> usize {
 /// Memory for one [`Ga10xGsp::sleep_register_heap`]: the page list, then the message.
 pub(crate) struct HeapRequest(Bytes);
 
+#[cfg(test)]
+impl HeapRequest {
+    /// One that nothing sends.
+    pub(crate) fn for_test() -> Self {
+        Self(Bytes::zeroed(8).unwrap())
+    }
+}
+
 impl Ga10xGsp {
     /// A whole sleep, with the programs' memory: on GPUs that boot through FSP, and on AD10x. The other GPUs of
     /// [`Self::saves_itself`] have only the self-test so far.
