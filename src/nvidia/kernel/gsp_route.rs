@@ -4983,7 +4983,21 @@ pub(crate) fn pre_for_file(
     }
     // Deprecated v1 NV2080_CTRL_CMD_GPU_GET_ENGINES (0x2080_0123): translate through GSP-RM
     // 0x2080_0170 (GPU_GET_ENGINES_V2) + kernel_view filtering.
+    let kernel_caller = owner == KERNEL_MODESET_OWNER;
     if cmd == 0x2080_0123 && m.class == 0x2080 && params.len() == 16 {
+        // R580 embeddedParamCopyIn skips kernel parameters. A null list asks for
+        // the count, and a zero capacity is checked against the actual engines.
+        // Keep the 1 MiB mapping limit for a nonempty list (stock divergence SD-124).
+        let skip_pairing = kernel_caller
+            && rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED == 0
+            && (rd64(params, 8) == 0 || rd(params, 0) == 0);
+        if !skip_pairing {
+            let refused = nv_rs_core::rmapi::providers::kernel_ce::engines_v1_request(params);
+            if refused != nv_rs_core::rmapi::status::OK {
+                wr(top, 28, refused.0);
+                return Some(0);
+            }
+        }
         return gpu_get_engines_v1_gsp(g, client, object, top, params, nested);
     }
     // Deprecated v1 NV2080_CTRL_CMD_BUS_GET_INFO (0x2080_1802): translate through GSP-RM
@@ -5017,7 +5031,6 @@ pub(crate) fn pre_for_file(
         wr(top, 28, st);
         return Some(0);
     }
-    let kernel_caller = owner == KERNEL_MODESET_OWNER;
     let has_nice_cap = unsafe { nv_rs_os_capable_admin() || nv_rs_os_capable_nice() };
     let allow_nice_boost = matches!(cmd, 0xa06c_0107 | 0xa06f_0109)
         && (has_nice_cap
@@ -7293,11 +7306,6 @@ fn gpu_get_engines_v1_gsp(
     params: &mut [u8],
     nested: &mut [u8],
 ) -> Option<i32> {
-    let refused = nv_rs_core::rmapi::providers::kernel_ce::engines_v1_request(params);
-    if refused != nv_rs_core::rmapi::status::OK {
-        wr(top, 28, refused.0);
-        return Some(0);
-    }
     let v2 = scratch(340);
     let r = require_copyback(gpu_engines_v2_cached(g, client, object, v2).map_err(|(e, _)| e));
     if r != Ok(0) {
@@ -22489,30 +22497,79 @@ mod tests {
         });
     }
 
+    fn add_engine_client(gpu: u32, owner: u64, client: u32, sub: u32) {
+        assert!(add(Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY }));
+        assert!(add(Mirror { gpu, owner, client, parent: client, object: sub, class: 0x2080, ..EMPTY }));
+    }
+
+    #[test]
+    fn get_engines_v1_only_kernel_callers_skip_the_list_pairing_check() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        let (gpu, client, sub) = (1, 0xc1d0_0099, 0x2080_0099);
+        let mut node = Node::new();
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut engines = [0u8; 340];
+                wr(&mut engines, 0, 1);
+                wr(&mut engines, 4, 1);
+                ga10x::get(gpu).unwrap().rm_ctrl_cache.note_answer(0x2080, 0x2080_0170, None, 0, Some(&mut engines));
+                for owner in [0x7789, KERNEL_MODESET_OWNER] {
+                    add_engine_client(gpu, owner, client, sub);
+                    for (count, list, flags, kernel) in [
+                        (5, 0, 0, (0, 1)),
+                        (u32::MAX, 0, 0, (0, 1)),
+                        (0, 0x1000, 0, (0x2, 0)),
+                        (0x4_0001, 0x1000, 0, (ST_INVALID_ARGUMENT, 0x4_0001)),
+                        (5, 0, nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED, (ST_INVALID_ARGUMENT, 5)),
+                    ] {
+                        let (mut top, mut params) = ([0u8; 32], [0u8; 16]);
+                        wr(&mut top, 0, client);
+                        wr(&mut top, 4, sub);
+                        wr(&mut top, 8, 0x2080_0123);
+                        wr(&mut top, 12, flags);
+                        wr(&mut top, 16, 0x1000);
+                        wr(&mut top, 24, 16);
+                        wr(&mut params, 0, count);
+                        wr(&mut params, 8, list);
+                        let r = pre(&mut node, &mut NoEngine, owner, true, 0x2a, &mut top, &mut params, &mut []);
+                        assert_eq!(r, Some(0));
+                        let expected = if owner == KERNEL_MODESET_OWNER { kernel } else { (ST_INVALID_ARGUMENT, count) };
+                        assert_eq!((rd(&top, 28), rd(&params, 0)), expected);
+                    }
+                    drop_client(gpu, client);
+                }
+            })
+        });
+    }
+
     /// With GSP-RM, GET_ENGINES v1 answers by the rules of stock `_nv057801rm` as well.
     #[test]
     fn get_engines_v1_refuses_a_list_without_room_for_every_engine() {
         const ENGINES: [u32; 4] = [0x1, 0x9, 0x13, 0x26];
         const GPU: u32 = 1;
+        let (owner, client, sub) = (0x7789, 0xc1d0_009a, 0x2080_009a);
+        let mut node = Node::new();
         crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
             ga10x::with_test_control_gpu(GPU, gsp, || {
-                let g = ga10x::get(GPU).unwrap();
+                add_engine_client(GPU, owner, client, sub);
+                let mut ask = |params: &mut [u8], nested: &mut [u8]| {
+                    control_through_pre(&mut node, (client, owner), sub, 0x2080_0123, params, nested)
+                };
                 // A bad request is refused without asking GSP-RM: the engines are not cached yet,
                 // and this test has no kernel call to ask for them.
                 for (count, list) in [(5, 0), (0, 0x1000), (0x4_0001, 0x1000)] {
-                    let (mut top, mut params) = ([0u8; 32], [0u8; 16]);
+                    let mut params = [0u8; 16];
                     wr(&mut params, 0, count);
                     wr(&mut params, 8, list);
-                    let sent = gpu_get_engines_v1_gsp(g, 2, 3, &mut top, &mut params, &mut []);
-                    assert_eq!((sent, rd(&top, 28), rd(&params, 0)), (Some(0), 0x1f, count));
+                    assert_eq!(ask(&mut params, &mut []), (Some(0), 0x1f));
+                    assert_eq!(rd(&params, 0), count);
                 }
                 let mut v2 = [0u8; 340];
                 wr(&mut v2, 0, ENGINES.len() as u32);
                 for (i, engine) in ENGINES.into_iter().enumerate() {
                     wr(&mut v2, 4 + 4 * i, engine);
                 }
-                let cache = &mut g.rm_ctrl_cache;
-                cache.note_answer(0x2080, 0x2080_0170, None, 0, Some(&mut v2));
+                ga10x::get(GPU).unwrap().rm_ctrl_cache.note_answer(0x2080, 0x2080_0170, None, 0, Some(&mut v2));
                 // (count, list pointer) -> (status, count)
                 for (count, list, expected) in [
                     (0, 0, (0, 4)),
@@ -22522,19 +22579,20 @@ mod tests {
                     (4, 0x1000, (0, 4)),
                     (6, 0x1000, (0, 4)),
                 ] {
-                    let (mut top, mut params) = ([0u8; 32], [0u8; 16]);
+                    let mut params = [0u8; 16];
                     let mut nested = std::vec![0xa5u8; if list == 0 { 0 } else { 4 * count as usize }];
                     wr(&mut params, 0, count);
                     wr(&mut params, 8, list);
-                    let sent = gpu_get_engines_v1_gsp(g, 2, 3, &mut top, &mut params, &mut nested);
+                    let (sent, status) = ask(&mut params, &mut nested);
                     assert_eq!(sent, Some(0));
-                    assert_eq!((rd(&top, 28), rd(&params, 0)), expected, "{count} {list:#x}");
+                    assert_eq!((status, rd(&params, 0)), expected, "{count} {list:#x}");
                     for i in 0..nested.len() / 4 {
                         let written = expected.0 == 0 && i < ENGINES.len();
                         let word = if written { ENGINES[i] } else { 0xa5a5_a5a5 };
                         assert_eq!(rd(&nested, 4 * i), word, "{count} word {i}");
                     }
                 }
+                drop_client(GPU, client);
             })
         });
     }
