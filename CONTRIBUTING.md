@@ -176,23 +176,14 @@ SHELLCHECK_OPTS='-e SC2012' actionlint               # same shellcheck option as
 python3 tools/check_workflow_policy.py               # policy checks for .yml and .yaml workflows
 ```
 
-CI also runs the `ruff` error subset below (the `lint` job in `.github/workflows/build.yml` is the authority for the exclusion list; the 12 `tools/` files in it still fail on master and are a baseline):
+From the repository root, run the same `ruff` error subset as CI. The `lint`
+job in `.github/workflows/build.yml` is the authority for the baseline exclusions:
 
 ```sh
-ruff check --select E9,F63,F7,F82 \
+ruff check --select E9,F63,F7,F82,B006,B012,B025,PLE0704 \
   --extend-exclude reports \
   --extend-exclude analysis \
-  --extend-exclude tools/check_gpu_acr_construct_binary.py \
-  --extend-exclude tools/check_gpu_acr_load_binary.py \
-  --extend-exclude tools/check_gpu_acr_unload_binary.py \
   --extend-exclude tools/check_gpu_bar1_setup_binary.py \
-  --extend-exclude tools/check_gpu_falcon_ls_start_binary.py \
-  --extend-exclude tools/check_gpu_falcon_vaspace_binary.py \
-  --extend-exclude tools/check_gpu_pmu_fbq_binary.py \
-  --extend-exclude tools/check_gpu_pmu_level_binary.py \
-  --extend-exclude tools/check_gpu_pmu_ls_start_binary.py \
-  --extend-exclude tools/check_gpu_pmu_service_binary.py \
-  --extend-exclude tools/check_gpu_pmu_unbind_binary.py \
   --extend-exclude tools/pmu_original_environment.py
 ```
 
