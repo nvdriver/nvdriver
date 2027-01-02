@@ -1584,7 +1584,6 @@ int nv_rs_runtime_request_gr_reset(void *pci)
     return test_gr_reset_rc;
 }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 /* Armed: a port without PCIe link registers. Every word reads 0, which the callers take as "not known".
  * A test that runs the end of a GPU start arms it too: that start asks for the port, the BAR and the DMA bits. */
 static bool test_link_caps_armed = false;
@@ -2113,6 +2112,11 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, co
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 256u
 static bool gsp_regs_on;
+/* Words `nv_rs_ga10x_bar0_fill32` was asked to set to zero since the register window was last switched on. The fill
+ * stores its value only in registers already read or written, so a test writes a word first to see it filled. */
+static u64 bar0_zero_words;
+u64 fixture_bar0_zero_words(void);
+u64 fixture_bar0_zero_words(void) { return bar0_zero_words; }
 /* A PCI handle of the DMA fixture that reaches these registers too; access through any other one aborts. */
 static void *gsp_regs_pci;
 /* One failing register read (`fixture_gsp_read_fails_nth` / `_once`): after `skip` reads of `offset`, the next read returns `rc`. */
@@ -2219,6 +2223,7 @@ static void bar1_get(u64 rel_off, void *dst, u64 bytes)
 void fixture_gsp_regs(bool on)
 {
     gsp_regs_on = on;
+    bar0_zero_words = 0;
     tlb_inv_stuck = false;
     pmc_en_set_ignored = false;
     test_irq_bind_fail_once = 0;
@@ -2352,13 +2357,28 @@ void fixture_tlb_invalidate_stuck(bool stuck)
 bool fixture_gsp_reg_touched(u64 offset);
 bool fixture_gsp_reg_touched(u64 offset)
 {
-    for (unsigned i = 0; i < gsp_reg_count; i++)
-        if (gsp_reg_offsets[i] == offset)
+    /* The access log keeps the original offsets, not the PRAMIN keys of `gsp_key`. */
+    for (unsigned i = 0; i < access_count && i < NV_RS_TEST_ACCESS_LOG; i++)
+        if ((access_log[i].kind == 'r' || access_log[i].kind == 'w') && access_log[i].offset == offset)
             return true;
     return false;
 }
+static u32 *gsp_reg(u64 offset);
+
+/* Keep PRAMIN keys separate from MMIO and resolve the selected 64 KiB window at access time. */
+static u64 gsp_key(u64 offset)
+{
+    if (offset < 0x700000 || offset >= 0x800000)
+        return offset;
+    u32 window = *gsp_reg(0x1700);
+    if (!window)
+        window = *gsp_reg(0x10fd40);
+    return (1ull << 63) + ((u64)window << 16) + (offset - 0x700000);
+}
+
 static u32 *gsp_reg(u64 offset)
 {
+    offset = gsp_key(offset);
     for (unsigned i = 0; i < gsp_reg_count; i++)
         if (gsp_reg_offsets[i] == offset)
             return &gsp_reg_values[i];
@@ -2370,12 +2390,28 @@ static u32 *gsp_reg(u64 offset)
 }
 int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
 {
-    (void)offset;
-    (void)value;
-    (void)count;
     if (pci || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_ga10x_bar0_fill32\n", stderr);
         abort();
+    }
+    offset = gsp_key(offset);
+    for (unsigned i = 0; i < gsp_reg_count; i++)
+        if (gsp_reg_offsets[i] >= offset && gsp_reg_offsets[i] - offset < 4ull * count)
+            gsp_reg_values[i] = value;
+    if (!value)
+        bar0_zero_words += count;
+    return 0;
+}
+int nv_rs_ga10x_bar0_write_vram_ptes(void *pci, u64 offset, u64 phys_start, u64 step_bytes, u64 flags, u32 count)
+{
+    if (pci || !gsp_regs_on) {
+        fputs("unexpected kernel call: nv_rs_ga10x_bar0_write_vram_ptes\n", stderr);
+        abort();
+    }
+    for (u32 i = 0; i < count; i++) {
+        u64 pte = ((phys_start + (u64)i * step_bytes) >> 4) | flags;
+        *gsp_reg(offset + 8ull * i) = (u32)pte;
+        *gsp_reg(offset + 8ull * i + 4) = (u32)(pte >> 32);
     }
     return 0;
 }

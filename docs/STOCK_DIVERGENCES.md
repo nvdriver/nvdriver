@@ -4934,7 +4934,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   them there. A falcon context buffer is zeroed by the CPU (`memmgrMemDescMemSet` with `TRANSFER_FLAGS_NONE`,
   `kernel_falcon.c:159`; `memmgrGetMemTransferType`, `mem_utils.c:68`).
 - **nvdriver:** before a GR, 2D, inline-to-memory or media object, `rmapi_node::spill_top_up` lends the fixed
-  kernel-side area 32 MiB, 2 MiB-aligned chunks of the client heap (at most 8, owned by internal client `KERNEL_SPILL`;
+  kernel-side area 32 MiB, 2 MiB-aligned chunks of the client heap (at most 32, owned by internal client `KERNEL_SPILL`;
   above the BAR1 window when there is a free chunk there, else anywhere in the heap)
   until two context sets would be placed. After such an object, a free or a file's close, whose clients are freed
   (`spill_after_free`), it gives an empty chunk back
@@ -4944,17 +4944,23 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   half of it free (`ctx_headroom`) for page tables, instance blocks and USERD; with no chunk lent, anywhere in the area.
   Half, not an eighth: each client brings its own page tables, instance blocks and USERD, and with an eighth 32
   concurrent Vulkan clients filled an 80 MiB area on an RTX 3060 (stock runs 96).
+  While a chunk is lent, a page table takes an area page (the BAR1 window's or another) only while an eighth of the
+  area stays free for instance blocks and USERD (`inst_reserve`); below that it comes from a lent chunk
+  (`Ga10xMem::alloc_lent_page`), zeroed and written through the BAR0 window like a table outside the BAR1 window, and
+  keeps its chunk lent until it is freed. It takes that last eighth only when no lent chunk has a page.
 - **Why:** the area is sized for a fixed number of contexts (`plan_internal_vram_split`); on a 256 MiB BAR1 it filled and
-  GR objects failed with `NV_ERR_NO_MEMORY` (#2489). Chunks keep the area's own bitmap allocator. `alloc_ctx_zeroed`
-  zeroes every context buffer with the copy engine, since both can hold what an earlier context left. That waits behind
+  GR objects failed with `NV_ERR_NO_MEMORY` (#2489). Each client also brings its own page tables: 96 concurrent
+  Vulkan clients on an RTX 3060 (80 MiB area) filled the area and then 8 chunks, about 3.5 MiB a client. Chunks keep
+  the area's own bitmap allocator. `alloc_ctx_zeroed` zeroes every context buffer with the copy engine, since both
+  can hold what an earlier context left. That waits behind
   queued scrubs, so then the CPU zeroes a buffer of the area through the 1:1 BAR1 window. A lent chunk, or an area above a
   small BAR1, still waits. So does a buffer whose window cannot be mapped.
 - **Stock's likely reason:** stock has one heap (PMA) for RM and clients, so there is no area to outgrow.
 - **Suspect it when:** a context made right after a large free takes up to one zero of the video memory longer (0.4 s
-  on an RTX 4090) while chunks are lent or with the area above a small BAR1, free video memory reads up to 256 MiB lower
+  on an RTX 4090) while chunks are lent or with the area above a small BAR1, free video memory reads up to 1 GiB lower
   than stock while context-heavy workloads run, a client allocation of nearly all free memory fails while context
   buffers are live, or dmesg shows `could not lend a client-heap chunk` or
-  `kernel-side video memory full (in use, wanted, lent in use, chunks lent)` with 8 chunks lent, or
+  `kernel-side video memory full (in use, wanted, lent in use, chunks lent)` with 32 chunks lent, or
   `kernel-side video memory full (in use, wanted)` (a page table, instance block or USERD) while chunks are lent: the
   headroom was too small.
 - **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`SPILL_CHUNK`, `alloc_ctx`, `ctx_headroom`, `fits`, `spill_wanted`),
