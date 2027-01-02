@@ -144,18 +144,20 @@ pub struct Gk104IrqServicer {
     /// Set when `take_pending_outcome()` delivers an in-flight FECS record so a subsequent
     /// retry finishes acknowledging that interrupt without delivering the same record again.
     fecs_record_delivered: bool,
-    /// Set when a core display channel error is captured and cleared right after
-    /// `PDISP_RM_INTR_ERR` is acknowledged, mirroring `fecs_record_in_flight`.
-    disp_err_in_flight: bool,
+    /// Channel whose `PDISP_RM_INTR_ERR` acknowledgement is in flight, or `None`.
+    disp_err_in_flight_chid: Option<u32>,
     /// Set when `take_pending_outcome()` delivers an in-flight display channel error so a
     /// retry finishes acknowledging `PDISP_RM_INTR_ERR` without delivering it again.
     disp_err_delivered: bool,
-    /// Set once a channel's `PDISP_RM_INTR_ERR` bit is cleared and cleared only after
-    /// `PDISP_CHANNEL_ERROR_CLEAR` (`0x9000_0000`) succeeds for that channel register.
-    pending_disp_err_clear_reg: Option<u32>,
-    /// Consecutive calls where a deferred PDISP/PGRAPH latch remained asserted.
+    /// Bitmask of channels whose `PDISP_RM_INTR_ERR` bit is cleared and whose
+    /// `PDISP_CHANNEL_ERROR_CLEAR` (`0x9000_0000`) write still needs to complete.
+    pending_disp_err_clear_mask: u32,
+    /// Consecutive calls where the same deferred PDISP/PGRAPH record stayed asserted
+    /// without clearing progress.
     pdisp_defer_streak: u32,
     pgraph_defer_streak: u32,
+    last_deferred_fecs: (u32, u32, u32),
+    last_deferred_disp_err: Option<(u32, [u32; 3])>,
     /// Acknowledged work retained across an error return so callers can still observe
     /// supervisor stops and FECS error details cleared in hardware before a later failure.
     pending_outcome: Gk104IrqOutcome,
@@ -170,11 +172,13 @@ impl Gk104IrqServicer {
             pending_fifo_restore: false,
             fecs_record_in_flight: false,
             fecs_record_delivered: false,
-            disp_err_in_flight: false,
+            disp_err_in_flight_chid: None,
             disp_err_delivered: false,
-            pending_disp_err_clear_reg: None,
+            pending_disp_err_clear_mask: 0,
             pdisp_defer_streak: 0,
             pgraph_defer_streak: 0,
+            last_deferred_fecs: (0, 0, 0),
+            last_deferred_disp_err: None,
             pending_outcome: Gk104IrqOutcome {
                 pfifo_serviced: 0,
                 pgraph_serviced: 0,
@@ -202,7 +206,7 @@ impl Gk104IrqServicer {
         if self.fecs_record_in_flight && taken.fecs_err_info != 0 {
             self.fecs_record_delivered = true;
         }
-        if self.disp_err_in_flight && taken.display_channel_error.is_some() {
+        if self.disp_err_in_flight_chid.is_some() && taken.display_channel_error.is_some() {
             self.disp_err_delivered = true;
         }
         taken
@@ -367,44 +371,59 @@ impl Gk104IrqServicer {
             }
             let disp_err = read_checked(io, PDISP_RM_INTR_ERR)?;
             if disp_err != 0 {
-                let chid = disp_err.trailing_zeros();
-                let ch_bit = 1u32 << chid;
-                let err_reg = PDISP_CHANNEL_ERROR_METHOD + chid * 12;
-                if (outcome.display_channel_error.is_some() || self.disp_err_delivered)
-                    && !self.disp_err_in_flight
-                {
-                    pdisp_deferred = true;
-                } else {
-                    if !self.disp_err_delivered {
-                        let mut words = [0u32; 3];
-                        for (i, word) in words.iter_mut().enumerate() {
-                            *word = io.read32(err_reg + (i as u32) * 4)?;
-                        }
-                        if outcome.display_channel_error.is_none() {
-                            self.disp_err_in_flight = true;
-                            outcome.display_channel_error = Some(words);
-                            outcome.display_channel_error_chid = chid;
-                            self.pending_outcome.display_channel_error = Some(words);
-                            self.pending_outcome.display_channel_error_chid = chid;
-                        }
+                // If an earlier channel acknowledgement failed mid-flight, finish that exact
+                // channel before picking any other pending channel (such as a lower chid).
+                let target_chid = match self.disp_err_in_flight_chid {
+                    Some(in_flight) if (disp_err & (1u32 << in_flight)) != 0 => Some(in_flight),
+                    Some(_) => {
+                        self.disp_err_in_flight_chid = None;
+                        self.disp_err_delivered = false;
+                        Some(disp_err.trailing_zeros())
                     }
-                    io.write32(PDISP_RM_INTR_ERR, ch_bit)?;
-                    self.disp_err_in_flight = false;
-                    self.disp_err_delivered = false;
-                    self.pending_disp_err_clear_reg = Some(err_reg);
-                    io.write32(err_reg, PDISP_CHANNEL_ERROR_CLEAR)?;
-                    self.pending_disp_err_clear_reg = None;
-                    if (disp_err & !ch_bit) != 0 {
+                    None => Some(disp_err.trailing_zeros()),
+                };
+                if let Some(chid) = target_chid {
+                    let ch_bit = 1u32 << chid;
+                    let err_reg = PDISP_CHANNEL_ERROR_METHOD + chid * 12;
+                    let in_flight_this = self.disp_err_in_flight_chid == Some(chid);
+                    if (outcome.display_channel_error.is_some() || self.disp_err_delivered)
+                        && !in_flight_this
+                    {
                         pdisp_deferred = true;
+                    } else {
+                        if !self.disp_err_delivered {
+                            let mut words = [0u32; 3];
+                            for (i, word) in words.iter_mut().enumerate() {
+                                *word = io.read32(err_reg + (i as u32) * 4)?;
+                            }
+                            if outcome.display_channel_error.is_none() {
+                                self.disp_err_in_flight_chid = Some(chid);
+                                outcome.display_channel_error = Some(words);
+                                outcome.display_channel_error_chid = chid;
+                                self.pending_outcome.display_channel_error = Some(words);
+                                self.pending_outcome.display_channel_error_chid = chid;
+                            }
+                        }
+                        io.write32(PDISP_RM_INTR_ERR, ch_bit)?;
+                        self.disp_err_in_flight_chid = None;
+                        self.disp_err_delivered = false;
+                        self.pending_disp_err_clear_mask |= ch_bit;
+                        io.write32(err_reg, PDISP_CHANNEL_ERROR_CLEAR)?;
+                        self.pending_disp_err_clear_mask &= !ch_bit;
+                        if (disp_err & !ch_bit) != 0 {
+                            pdisp_deferred = true;
+                        }
                     }
                 }
             }
-            if let Some(err_reg) = self.pending_disp_err_clear_reg {
-                let ch_bit = 1u32 << ((err_reg - PDISP_CHANNEL_ERROR_METHOD) / 12);
-                if (disp_err & ch_bit) == 0 {
-                    io.write32(err_reg, PDISP_CHANNEL_ERROR_CLEAR)?;
-                    self.pending_disp_err_clear_reg = None;
-                }
+            let mut rem_clear = self.pending_disp_err_clear_mask & !disp_err;
+            while rem_clear != 0 {
+                let ch = rem_clear.trailing_zeros();
+                let ch_bit = 1u32 << ch;
+                rem_clear &= !ch_bit;
+                let err_reg = PDISP_CHANNEL_ERROR_METHOD + ch * 12;
+                io.write32(err_reg, PDISP_CHANNEL_ERROR_CLEAR)?;
+                self.pending_disp_err_clear_mask &= !ch_bit;
             }
             if !pdisp_already_acked && (dispatch & disp_irq_regs::DISPATCH_SV_BIT) != 0 {
                 let stop = gk104_disp_super::ack_supervisor_irq(io)?;
@@ -546,21 +565,48 @@ impl Gk104IrqServicer {
             }
             remaining = non_deferred;
         }
+        let cur_fecs = (
+            outcome.fecs_err_info,
+            outcome.fecs_err_mthd,
+            outcome.fecs_err_data,
+        );
+        let cur_disp_err = outcome
+            .display_channel_error
+            .map(|w| (outcome.display_channel_error_chid, w));
+        let same_fecs = pgraph_deferred && cur_fecs.0 != 0 && self.last_deferred_fecs == cur_fecs;
+        let same_disp =
+            pdisp_deferred && cur_disp_err.is_some() && self.last_deferred_disp_err == cur_disp_err;
         if pdisp_deferred && (last_tail & self.active_mask & NV_PMC_INTR_PDISP_BIT) != 0 {
-            self.pdisp_defer_streak = self.pdisp_defer_streak.saturating_add(1);
-            if self.pdisp_defer_streak >= MAX_SERVICE_PASSES {
-                self.pdisp_defer_streak = 0;
+            if same_disp {
+                self.pdisp_defer_streak = self.pdisp_defer_streak.saturating_add(1);
+                if self.pdisp_defer_streak >= MAX_SERVICE_PASSES {
+                    self.pdisp_defer_streak = 0;
+                    self.last_deferred_disp_err = None;
+                }
+            } else {
+                // Distinct display error cleared this call: reset lack-of-progress streak.
+                self.pdisp_defer_streak = 1;
+                self.last_deferred_disp_err = cur_disp_err;
             }
         } else {
             self.pdisp_defer_streak = 0;
+            self.last_deferred_disp_err = None;
         }
         if pgraph_deferred && (last_tail & self.active_mask & PMC_BIT_PGRAPH) != 0 {
-            self.pgraph_defer_streak = self.pgraph_defer_streak.saturating_add(1);
-            if self.pgraph_defer_streak >= MAX_SERVICE_PASSES {
-                self.pgraph_defer_streak = 0;
+            if same_fecs {
+                self.pgraph_defer_streak = self.pgraph_defer_streak.saturating_add(1);
+                if self.pgraph_defer_streak >= MAX_SERVICE_PASSES {
+                    self.pgraph_defer_streak = 0;
+                    self.last_deferred_fecs = (0, 0, 0);
+                }
+            } else {
+                // Distinct FECS error cleared this call: reset lack-of-progress streak.
+                self.pgraph_defer_streak = 1;
+                self.last_deferred_fecs = cur_fecs;
             }
         } else {
             self.pgraph_defer_streak = 0;
+            self.last_deferred_fecs = (0, 0, 0);
         }
 
         if remaining != 0 {
