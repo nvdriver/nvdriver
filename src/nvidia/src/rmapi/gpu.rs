@@ -2600,7 +2600,7 @@ impl FbGeometry {
     #[inline]
     fn pre_gsp_fb_arch(boot0: u32) -> Option<u32> {
         let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
-        matches!(arch, 0x110 | 0x120 | 0x130 | 0x140).then_some(arch)
+        matches!(arch, 0x0e0 | 0x110 | 0x120 | 0x130 | 0x140).then_some(arch)
     }
 
     /// Decodes active FBPA subpartition mask (`i * 2 + s`), subpartition count, and FBIO partition
@@ -2684,7 +2684,7 @@ impl FbGeometry {
         }
         let (active_subp_mask, active_subpartitions, fbio_mask) =
             Self::decode_active_fbpa_subps(boot0, words[1], words[3], words[4])?;
-        let fbio_bc = if matches!(arch, 0x110 | 0x120) {
+        let fbio_bc = if matches!(arch, 0x0e0 | 0x110 | 0x120) {
             words[10]
         } else {
             words[9]
@@ -2722,7 +2722,11 @@ impl FbGeometry {
         if ltc_count == 0 {
             return None;
         }
-        let fbio_word = if matches!(arch, 0x110 | 0x120) { 10 } else { 9 };
+        let fbio_word = if matches!(arch, 0x0e0 | 0x110 | 0x120) {
+            10
+        } else {
+            9
+        };
         let mut rests_on = 0x3f | 1u16 << fbio_word;
         if matches!(arch, 0x110 | 0x120) && Self::is_valid_fb_pri(words[6]) && (words[6] >> 28) != 0
         {
@@ -4608,7 +4612,7 @@ impl GpuFacts {
     }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
-        matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
+        matches!(self.arch()[0], 0x0e0 | 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
     }
     /// An Ampere GA10x GPU (GA102..GA107), driven through GSP-RM.
     pub fn is_ga10x(&self) -> bool {
@@ -7033,6 +7037,7 @@ pub fn write_uuid_text(out: &mut [u8], prefix: &[u8], uuid: &[u8; 16]) -> usize 
 /// Returns `(sms_per_tpc, sm_version)` for pre-GSP architectures (Maxwell/Pascal/Volta).
 pub const fn gr_arch_sm_params(arch: [u32; 3]) -> (u32, u32) {
     match (arch[0], arch[1]) {
+        (0x0e0, _) => (1, 0x300),   // GK10x (SM 3.0)
         (0x110, _) => (1, 0x500),   // GM10x (SM 5.0)
         (0x120, _) => (1, 0x502),   // GM20x (SM 5.2)
         (0x130, 0) => (1, 0x600),   // GP100 (SM 6.0)
@@ -7187,14 +7192,15 @@ fn fill_gr_info(
             // GPU_CORE_COUNT, `_nv032881rm` / `_nv032882rm`: the same rule on every chip.
             0x1d => tpc_count * 128,
             0x20 | 0x28 | 0x2b | 0x2d => 0x2,
-            // TENSOR_CORE_COUNT, `_nv033141rm`: none on Maxwell and Pascal.
-            0x23 if matches!(arch[0], 0x110 | 0x120 | 0x130) => 0,
+            // TENSOR_CORE_COUNT, `_nv033141rm`: none on Kepler, Maxwell, and Pascal.
+            0x23 if matches!(arch[0], 0x0e0 | 0x110 | 0x120 | 0x130) => 0,
             0x23 => sm_count * 8,
             0x2c | 0x2e => 0x40,
             0x34 => 0xf,
             _ => 0,
         };
         let val = match (arch, gm107_gr_info(idx, sm_count)) {
+            ([0x0e0, _, _], _) => super::r470_compat::gk104_gr_info(idx, sm_count).unwrap_or(val),
             ([0x110, 7, _], Some(gm107)) => gm107,
             ([0x130, chip, _], _) => pascal_gr_info(chip, idx).unwrap_or(val),
             _ => val,
@@ -7667,7 +7673,7 @@ pub fn ce_all_caps_for_arch(
     params: &mut [u8],
 ) -> NvStatus {
     match arch[0] {
-        0x110 | 0x120 => {
+        0x0e0 | 0x110 | 0x120 => {
             clear(params);
             let mut present = (!mapping.stubbed()) & 0x07;
             if present == 0 {
@@ -24400,5 +24406,24 @@ mod lowest_indexed_slot_tests {
             );
             assert_eq!(word(&params, 24), 1 << 27, "parent {parent:#x}");
         }
+    }
+
+    #[test]
+    fn kepler_gr_sm_params_and_info_match_gk104() {
+        let gk104 = [0x0e0, 4, 0xa1];
+        assert_eq!(gr_arch_sm_params(gk104), (1, 0x300));
+        // K4200: 7 SMs (4 GPCs, TPC masks [2, 2, 2, 1]) -> 7 * 192 = 1344 cores, 0 tensor cores.
+        let fs = GrFloorsweeping {
+            gpc_mask: 0xf,
+            tpc_masks: [0x3, 0x3, 0x3, 0x1, 0, 0, 0, 0],
+        };
+        let mut entries = [[0u8; 8]; 3];
+        put(&mut entries[0], 0, 0x0c); // SM_VERSION
+        put(&mut entries[1], 0, 0x1d); // GPU_CORE_COUNT
+        put(&mut entries[2], 0, 0x23); // TENSOR_CORE_COUNT
+        assert_eq!(fill_gr_info(gk104, &fs, 0, &mut entries), status::OK);
+        assert_eq!(get(&entries[0], 4), 0x300);
+        assert_eq!(get(&entries[1], 4), 1344);
+        assert_eq!(get(&entries[2], 4), 0);
     }
 }
