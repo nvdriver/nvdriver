@@ -6,8 +6,9 @@
 //!
 //! - `_nv044344rm` / `_nv044316rm` (via `_nv044619rm`) give `FB+0x8cba = fecs[15] | fecs[19]`
 //!   and `FB+0x8cbb = fecs[19] & fecs[16]`. `fecs[12]` is read and discarded by `_nv044619rm`.
-//! - `_nv044317rm` sets `FB+0x1330 = 1` on a physical GPU when `0x9a050c` bit 4 is set.
-//!   `_nv005807rm` hardwires `FB+0x1332 = 1` on GP100.
+//! - `_nv044317rm` sets `FB+0x1330 = 1` on a physical GPU when `0x9a050c` bit 4 is set, and
+//!   skips the `0x9a050c` read on a virtual GPU. `_nv005807rm` hardwires `FB+0x1332 = 1` on
+//!   GP100.
 //! - `_nv044321rm` reads `0x9a0470`: bit 0 becomes `FB+0x8cf2`, bit 6 is unused by
 //!   `_nv044618rm`, and bit 0 of the child object field `0x318` becomes `FB+0x8cb9`. That child
 //!   field is not identified statically; it is supplied as
@@ -55,7 +56,8 @@ use crate::rmapi::status;
 pub const FECS_ECC_READOUT: u64 = 0x40_9658;
 /// FBPA register read by `_nv044321rm` (through the `0x9a0000 + 0x470` broadcast mapping).
 pub const FBPA_ECC_STATE: u64 = 0x9a_0470;
-/// FBPA ECC control read by `_nv044317rm`; bit 4 sets `FB+0x1330` on a physical GPU.
+/// FBPA ECC control read by `_nv044317rm`; bit 4 sets `FB+0x1330` on a physical GPU, and a
+/// virtual GPU skips the read.
 pub const FBPA_ECC_CONTROL: u64 = 0x9a_050c;
 
 /// GPU config bytes, child field and virtual-GPU inputs the pure decode needs beyond the three
@@ -191,10 +193,11 @@ pub fn read_gp100_ecc_state(rd32: impl FnMut(u64) -> Option<u32>) -> Option<Gp10
 /// with caller-supplied GPU config / child-field / virtual inputs.
 ///
 /// Refuses the whole state (`None`) on a failed read, all-ones (`0xffff_ffff`) or a PRI fault
-/// word (`0xbad0_0000..=0xbadf_ffff`) in any of the three words: stock does not test for PRI
-/// fault words and would decode arbitrary bits, while nvdriver fails closed and never falls
-/// back to bit 0 of `0x9a050c`. The initial `FB+0x1330` is 0 and `FB+0x1332` is 1
-/// (`_nv005807rm`).
+/// word (`0xbad0_0000..=0xbadf_ffff`) in any register read: stock does not test for PRI fault
+/// words and would decode arbitrary bits, while nvdriver fails closed and never falls back to
+/// bit 0 of `0x9a050c`. A virtual GPU skips the `0x9a050c` read (`_nv044317rm`), so only
+/// `0x409658` and `0x9a0470` are read and checked there. The initial `FB+0x1330` is 0 and
+/// `FB+0x1332` is 1 (`_nv005807rm`).
 pub fn read_gp100_ecc_state_with_overrides(
     mut rd32: impl FnMut(u64) -> Option<u32>,
     overrides: Gp100EccOverrides,
@@ -203,7 +206,12 @@ pub fn read_gp100_ecc_state_with_overrides(
     let mut read = |addr: u64| rd32(addr).filter(|&word| !is_pri_fault_word(word));
     let fecs = read(FECS_ECC_READOUT)?;
     let reg_9a0470 = read(FBPA_ECC_STATE)?;
-    let reg_9a050c = read(FBPA_ECC_CONTROL)?;
+    // `_nv044317rm` skips this read on a virtual GPU.
+    let reg_9a050c = if overrides.virtual_gpu {
+        0
+    } else {
+        read(FBPA_ECC_CONTROL)?
+    };
     Some(gp100_ecc_decode(
         fecs, reg_9a0470, reg_9a050c, false, true, overrides,
     ))
@@ -447,6 +455,37 @@ mod tests {
         assert!(d.unit7_enabled);
         assert!(d.unit8_enabled);
         assert_eq!(d.mask_0xc0e1_0108, 3);
+    }
+
+    #[test]
+    fn reader_skips_fbpa_control_on_a_virtual_gpu() {
+        let mut seen = vec::Vec::new();
+        let d = read_gp100_ecc_state_with_overrides(
+            |a| {
+                seen.push(a);
+                match a {
+                    FECS_ECC_READOUT => Some(1 << 3),
+                    FBPA_ECC_STATE => Some(1),
+                    FBPA_ECC_CONTROL => None,
+                    _ => Some(0),
+                }
+            },
+            Gp100EccOverrides {
+                virtual_gpu: true,
+                ..overrides()
+            },
+        )
+        .expect("virtual GPU does not read 0x9a050c");
+        assert_eq!(seen, vec![FECS_ECC_READOUT, FBPA_ECC_STATE]);
+        assert!(d.unit0_enabled);
+        assert!(!d.fb_1330);
+        assert_eq!(d.mask_0xc0e1_0108, 2);
+        // A physical GPU still reads and checks 0x9a050c.
+        assert!(read_gp100_ecc_state_with_overrides(
+            |a| if a == FBPA_ECC_CONTROL { None } else { Some(0) },
+            overrides(),
+        )
+        .is_none());
     }
 
     #[test]
