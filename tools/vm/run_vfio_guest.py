@@ -2118,6 +2118,46 @@ def guest_loaded_uvm(text: str) -> bool:
     return False
 
 
+# A kernel console message header (`[   25.334974] `). The guest kernel writes to the same serial
+# console as the workload, so a message can land in the middle of a line the workload is printing.
+_CONSOLE_MSG_HEAD = re.compile(r"\[\s*\d+\.\d+\] ")
+_MAX_CONSOLE_SPLICES = 16
+
+
+def _splice_console_message(t: str, lines: Sequence[str], nxt: int) -> Optional[Tuple[Dict[str, Any], int]]:
+    """Rebuild a summary line that kernel console messages cut in two.
+
+    On the serial console the bytes look like `{"passed":true,"a":tr[  25.3] msg` then (after more
+    whole kernel lines, if any) `ue,...}`. Only a line that does not parse as it is (the caller tries
+    that first) and that carries a message header after its first character is rebuilt: the text
+    before the header plus the next line that is not a kernel message. The result must be a strict
+    JSON object with a `passed` key, else
+    None (and the caller fails the line closed as before). Returns the object and the index after the
+    last line used.
+    """
+    for _ in range(_MAX_CONSOLE_SPLICES):
+        m = _CONSOLE_MSG_HEAD.search(t, 1)
+        if m is None:
+            return None
+        prefix = t[: m.start()]
+        while nxt < len(lines) and _CONSOLE_MSG_HEAD.match(lines[nxt].lstrip()):
+            nxt += 1
+        if nxt >= len(lines):
+            return None
+        t = prefix + lines[nxt].rstrip()
+        nxt += 1
+        if not t.endswith("}"):
+            continue
+        try:
+            obj = strict_json_loads(t, outer_depth=1)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            continue
+        if isinstance(obj, dict) and "passed" in obj:
+            return obj, nxt
+        return None
+    return None
+
+
 def parse_suite_summaries(text: str, *, rejected: Optional[List[int]] = None) -> List[Dict[str, Any]]:
     """Every `{...}` line of `text` that parses as a strict JSON object with a `passed` key, in order.
 
@@ -2126,10 +2166,14 @@ def parse_suite_summaries(text: str, *, rejected: Optional[List[int]] = None) ->
     `NaN`/`Infinity`, non-finite float, or excessive nesting) are recorded as explicit failure
     entries (`passed: False`) so malformed summaries always fail closed rather than being silently
     dropped. Record their indices separately: valid guest objects can also contain `parse_error`.
+    A summary line that kernel console messages cut in two is rebuilt before it is failed (`_splice_console_message`).
     """
     found: List[Dict[str, Any]] = []
-    for line in serial_lines(text):
-        t = line.strip()
+    lines = serial_lines(text)
+    i = 0
+    while i < len(lines):
+        t = lines[i].strip()
+        i += 1
         if not t.startswith("{"):
             continue
         if t.endswith("}"):
@@ -2144,6 +2188,11 @@ def parse_suite_summaries(text: str, *, rejected: Optional[List[int]] = None) ->
                 continue
         else:
             reason = "truncated suite JSON summary"
+        spliced = _splice_console_message(t, lines, i)
+        if spliced is not None:
+            obj, i = spliced
+            found.append(obj)
+            continue
         if _looks_like_suite_summary_line(t):
             if rejected is not None:
                 rejected.append(len(found))
