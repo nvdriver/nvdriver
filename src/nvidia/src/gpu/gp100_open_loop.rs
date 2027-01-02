@@ -83,11 +83,111 @@ impl From<NvStatus> for Error {
     }
 }
 
+/// Whose word is in each request. Every read and write of a request goes through here, and only a
+/// word this driver left in a request makes the request its to write. It knows nothing of
+/// temperatures, nor of where the clocks should go: that is the move below and, when the card is
+/// hot, the thermal recovery of [`OpenLoop`].
+///
+/// A request holds the word this driver last read back from it, or the word of a write that went
+/// out and has not been read back: that write may have landed or not. Any other word is somebody
+/// else's, and no write goes on top of it. A move that meets one gives the request up: what this
+/// driver had there is gone, and the request is its own again only once it holds the VBIOS's word.
+#[derive(Debug, PartialEq, Eq)]
+struct Ownership {
+    /// The requests as the VBIOS left them.
+    boot: [u32; CLOCKS.len()],
+    /// The word that this driver last read back from each request: at first the VBIOS's.
+    kept: [u32; CLOCKS.len()],
+    /// The word of a write of this driver to each request that has not been read back yet. It is
+    /// recorded before the write goes out.
+    sent: [Option<u32>; CLOCKS.len()],
+}
+
+impl Ownership {
+    const fn new(boot: [u32; CLOCKS.len()]) -> Self {
+        Self {
+            boot,
+            kept: boot,
+            sent: [None; CLOCKS.len()],
+        }
+    }
+
+    /// The words of this driver that request `index` can hold.
+    fn words(&self, index: usize) -> impl Iterator<Item = u32> {
+        core::iter::once(self.kept[index]).chain(self.sent[index])
+    }
+
+    /// Takes what a read of request `index` found: a word of this driver is the one it holds now,
+    /// which also settles a write that was not read back. Any other word is refused, and nothing
+    /// changes.
+    fn found(&mut self, index: usize, word: u32) -> Result<(), Error> {
+        if !self.words(index).any(|ours| ours == word) {
+            return Err(Error::Request(CLOCKS[index].request, word));
+        }
+        (self.kept[index], self.sent[index]) = (word, None);
+        Ok(())
+    }
+
+    /// Reads request `index`, and refuses it if it holds a word of somebody else. Writes nothing.
+    fn read<I: RegisterIo>(&mut self, io: &mut I, index: usize) -> Result<(), Error> {
+        let word = io.read32(CLOCKS[index].request)?;
+        self.found(index, word)
+    }
+
+    /// A move found a word of somebody else in request `index`.
+    fn give_up(&mut self, index: usize) {
+        (self.kept[index], self.sent[index]) = (self.boot[index], None);
+    }
+
+    /// Writes `word` to request `index`. It is recorded first: if the write lands and its readback
+    /// fails, the request holds this word, and it is this driver's.
+    fn send<I: RegisterIo>(&mut self, io: &mut I, index: usize, word: u32) -> Result<(), NvStatus> {
+        self.sent[index] = Some(word);
+        io.write32(CLOCKS[index].request, word)
+    }
+
+    /// Reads back the write of `word` to request `index`. The read comes after the write on the bus,
+    /// so it finds what the request holds: `word`, or the word before when the write was dropped.
+    fn confirm<I: RegisterIo>(&mut self, io: &mut I, index: usize, word: u32) -> Result<(), Error> {
+        let request = CLOCKS[index].request;
+        let kept = io.read32(request)?;
+        self.found(index, kept)?;
+        if kept != word {
+            // The write was dropped.
+            return Err(Error::Request(request, kept));
+        }
+        Ok(())
+    }
+
+    /// Puts request `index` back to its VBIOS word if it is not there, and reads it back. A request
+    /// that holds a word of somebody else stays, and is an error; one that holds the VBIOS's word is
+    /// this driver's again whoever wrote it. The settle time follows every write, also one that
+    /// fails, so that a move which comes next starts after it.
+    fn put_back<I: RegisterIo>(
+        &mut self,
+        io: &mut I,
+        index: usize,
+        delay_us: &mut impl FnMut(&mut I, u32),
+    ) -> Result<(), Error> {
+        let word = self.boot[index];
+        let found = io.read32(CLOCKS[index].request)?;
+        if found == word {
+            (self.kept[index], self.sent[index]) = (word, None);
+            return Ok(());
+        }
+        self.found(index, found)?;
+        let written = self.send(io, index, word);
+        delay_us(io, SETTLE_US);
+        written?;
+        self.confirm(io, index, word)
+    }
+}
+
 /// The clocks of one card that this driver moves.
 #[derive(Debug, PartialEq, Eq)]
 pub struct OpenLoop {
-    /// The requests as the VBIOS left them.
-    boot: [u32; CLOCKS.len()],
+    /// Whose word is in each request.
+    own: Ownership,
     /// The multiplier of the core clock before the last move.
     now: u16,
     /// Where that move goes. While it is not `now`, a move has broken off, and each clock is at the
@@ -95,28 +195,9 @@ pub struct OpenLoop {
     target: u16,
     /// The one that was asked for.
     wanted: u16,
-    /// While the VBIOS's words are written in one move, the ends of the move before: `now` and `target`.
-    restoring: Option<[u16; 2]>,
-    /// The request a fresh move was refused at: it holds a word this driver did not write, and no
-    /// move, finish, check or restore writes on top of it. The clocks the refused move had already
-    /// moved keep their words, so the `restoring` ends above span them too, unless the move was the
-    /// way back of a hot card: [`settle`](Self::settle) then puts them back to the VBIOS's. The
-    /// refusal ends when the request holds the VBIOS's word again. A restore that finds it there
-    /// writes nothing and ends the refusal at once. A move goes on over it, writing the request's
-    /// own word from there; the refusal is kept until that write lands and reads back, so a failed
-    /// write or readback keeps the ownership of the accepted word for the next attempt.
-    /// The core request is the one exception to going on over it: [`settle`](Self::settle) and
-    /// [`stop`](Self::stop) put every clock back first, because the VBIOS's word can be far below
-    /// the ends of the move that broke off, and finishing that move would jump the core in one
-    /// write.
-    disputed: Option<u32>,
-    /// The word the last write to the [`disputed`](Self::disputed) request issued, recorded just
-    /// before it went out. When the readback of that write fails, the request holds this word, and
-    /// it is this driver's own even though it is not the VBIOS's and not an end of any move:
-    /// [`write`](Self::write), [`check`](Self::check) and the restore of
-    /// [`restore_all`](Self::restore_all) take it for ours and put it back. `None` while no write
-    /// to the disputed request was issued, or once its dispute is cleared.
-    attempted: Option<u32>,
+    /// A restore put the core clock back and broke off at another request. It is finished before
+    /// anything moves.
+    restoring: bool,
     /// The chip was hot, or without a temperature, and has not been cool since. The core clock belongs
     /// at the VBIOS's, also when the move there broke off and the chip is no longer hot.
     hot: bool,
@@ -124,43 +205,6 @@ pub struct OpenLoop {
 
 const fn ndiv(word: u32) -> u16 {
     ((word & NDIV) >> 4) as u16
-}
-
-/// Puts one request back to `word` if it is not there, and reads it back. A word that is not one of
-/// `ours` is somebody else's and stays. A request a fresh move was refused at takes only the
-/// `boot` `word` itself (returned above) and `attempted`, the word the last write of this driver
-/// issued on it: that write may have landed with its readback failing, and then the request holds
-/// this driver's own word, which is put back. Any other word of the refused request is somebody
-/// else's and stays, whatever it is. The settle time follows every write, also one that fails, so
-/// that a move which comes next starts after it.
-fn restore<I: RegisterIo>(
-    io: &mut I,
-    request: u32,
-    word: u32,
-    ours: [u32; 2],
-    disputed: bool,
-    attempted: Option<u32>,
-    delay_us: &mut impl FnMut(&mut I, u32),
-) -> Result<(), Error> {
-    let found = io.read32(request)?;
-    if found == word {
-        return Ok(());
-    }
-    if disputed {
-        if Some(found) != attempted {
-            return Err(Error::Request(request, found));
-        }
-    } else if !ours.contains(&found) {
-        return Err(Error::Request(request, found));
-    }
-    let written = io.write32(request, word);
-    delay_us(io, SETTLE_US);
-    written?;
-    let kept = io.read32(request)?;
-    if kept != word {
-        return Err(Error::Request(request, kept));
-    }
-    Ok(())
 }
 
 impl OpenLoop {
@@ -182,13 +226,11 @@ impl OpenLoop {
         }
         let now = ndiv(boot[0]);
         Ok(Self {
-            boot,
+            own: Ownership::new(boot),
             now,
             target: now,
             wanted: wanted.min(MAX_NDIV).max(now),
-            restoring: None,
-            disputed: None,
-            attempted: None,
+            restoring: false,
             hot: false,
         })
     }
@@ -200,121 +242,9 @@ impl OpenLoop {
 
     /// The request of clock `index` for a core clock: never below what the VBIOS left.
     fn word(&self, index: usize, core: u16) -> u32 {
-        let boot = self.boot[index];
+        let boot = self.own.boot[index];
         let share = (u32::from(core) * CLOCKS[index].percent / 100) as u16;
         boot & !NDIV | u32::from(share.max(ndiv(boot))) << 4
-    }
-
-    /// The words of this driver that clock `index` can hold while a move between these `ends` has broken
-    /// off.
-    fn words(&self, index: usize, ends: [u16; 2]) -> [u32; 2] {
-        ends.map(|core| self.word(index, core))
-    }
-
-    /// One move, from `now` to `target`. The clocks that follow rise before the core clock and fall
-    /// after it. After an error `target` stays, for [`go`](Self::go) to finish. `finishing` says the move
-    /// being made broke off and is finished here: only then may a request already hold the new word.
-    fn step<I: RegisterIo>(
-        &mut self,
-        io: &mut I,
-        delay_us: &mut impl FnMut(&mut I, u32),
-        finishing: bool,
-    ) -> Result<(), Error> {
-        let moved = self.write(io, finishing);
-        // Also after an error: some of the clocks may have moved, and the next move can come at once.
-        delay_us(io, SETTLE_US);
-        moved?;
-        self.now = self.target;
-        Ok(())
-    }
-
-    /// The four requests of a [`step`](Self::step). A fresh move that meets a word it did not write is
-    /// refused, and the request is recorded as [`disputed`](Self::disputed): the clocks it had already
-    /// moved keep their words, and no later move, finish or restore writes on top of the refusal. The
-    /// refusal ends when the refused request holds the VBIOS's word again, or [`attempted`](Self::attempted),
-    /// the word the last write of this driver issued on it and only its readback failed: the dispute is
-    /// then cleared and the move goes on over it, writing the request's word from there. The dispute is
-    /// kept until that write lands and reads back, so a failed write or readback keeps the ownership of
-    /// the attempted word for the next attempt; a move endpoint the request holds without such a write
-    /// is not proof that this driver wrote it, and does not end the refusal.
-    fn write<I: RegisterIo>(&mut self, io: &mut I, finishing: bool) -> Result<(), Error> {
-        let up = self.target > self.now;
-        for n in 0..CLOCKS.len() {
-            let index = if up { CLOCKS.len() - 1 - n } else { n };
-            let (request, old) = (CLOCKS[index].request, self.word(index, self.now));
-            let found = io.read32(request)?;
-            let new = self.word(index, self.target);
-            let mut cleared = false;
-            if self.disputed == Some(request) {
-                // The VBIOS's word is the one word of this driver that a refusal cannot be about:
-                // the request that was refused holds it again, the stranger is gone, and the move
-                // goes on over it, in both fresh and finishing mode. The word the last write of
-                // this driver issued on it ends the refusal too, even where that write is no
-                // longer an end of the move being made: it landed, only the readback failed, and
-                // the word is this driver's own. The dispute is kept until the write below lands
-                // and reads back, so that a failed attempt keeps the ownership of the attempted
-                // word for the next one.
-                if found != self.boot[index] && Some(found) != self.attempted {
-                    return Err(Error::Request(request, found));
-                }
-                cleared = true;
-            }
-            // A move that broke off has left some of the clocks at the new multiplier, so finishing it
-            // accepts either end. A fresh move accepts only the old one: a request that already holds
-            // the new word was written by somebody else, and taking it for ours would go on moving
-            // clocks on top of it. The word a cleared dispute ended on is accepted too: it is the
-            // VBIOS's, or the one the last write of this driver issued, so the request is ours to
-            // move from there again.
-            if found != old && !cleared && !(finishing && found == new) {
-                if !finishing {
-                    // The refusal is recorded, so that no finishing, check or restore takes its word
-                    // for one end of a move of ours and writes on top of the stranger.
-                    self.disputed = Some(request);
-                }
-                return Err(Error::Request(request, found));
-            }
-            if cleared {
-                // The attempted word is recorded before the write goes out: if it lands and its
-                // readback fails, the request holds this word and the next write, check or restore
-                // must still take it for this driver's own.
-                self.attempted = Some(new);
-            }
-            io.write32(request, new)?;
-            let kept = io.read32(request)?;
-            if kept != new {
-                return Err(Error::Request(request, kept));
-            }
-            if cleared {
-                self.disputed = None;
-                self.attempted = None;
-            }
-        }
-        Ok(())
-    }
-
-    fn go<I: RegisterIo>(
-        &mut self,
-        io: &mut I,
-        core: u16,
-        delay_us: &mut impl FnMut(&mut I, u32),
-    ) -> Result<(), Error> {
-        // Whichever way a move went that broke off, the clocks are its two ends: finish it downwards.
-        (self.now, self.target) = (self.now.max(self.target), self.now.min(self.target));
-        if self.now != self.target {
-            self.step(io, delay_us, true)?;
-        } else if self.now == core {
-            // No move reads the requests, and the clock may be somebody else's by now.
-            return self.check(io);
-        }
-        while self.now != core {
-            self.target = if core > self.now {
-                core.min(self.now + STEP)
-            } else {
-                core.max(self.now.saturating_sub(STEP))
-            };
-            self.step(io, delay_us, false)?;
-        }
-        Ok(())
     }
 
     /// Moves the clocks to where they belong at this temperature of the chip. Without a temperature that
@@ -326,15 +256,8 @@ impl OpenLoop {
         mut delay_us: impl FnMut(&mut I, u32),
     ) -> Result<(), Error> {
         // Before anything that can fail: the next temperature may be between the two.
-        self.hot |= celsius.is_none_or(|celsius| celsius >= HOT_C);
-        // A cool sample ends the heat before the ramp down below chooses a target: a hot move that
-        // broke off above the VBIOS's clocks must not make a full trip down to them only to climb back
-        // to the wanted one. `go` still finishes any interrupted move downwards first.
-        let cool = celsius.is_some_and(|celsius| celsius <= COOL_C);
-        if cool {
-            self.hot = false;
-        }
-        if self.restoring.is_some() {
+        let cool = self.sample(celsius);
+        if self.restore_due() {
             // A hot card goes straight to the restore: it checks each request before it writes it
             // and puts the core clock back first, so a follower that is still refused does not keep
             // the core clock and the others raised. A card that is not hot is checked first, and
@@ -344,29 +267,7 @@ impl OpenLoop {
             }
             self.restore_all(io, &mut delay_us)?;
         }
-        // A core request the refusal stands on is restored before any move goes on over it: the
-        // core is the one clock whose VBIOS word can be far below the ends of the move that broke
-        // off, and finishing that move would write its end over the VBIOS's in one write. The
-        // restore accepts a core that is already back and puts the other clocks back with it; a
-        // core that still holds the stranger's word is refused here, as the move would have been.
-        if self.disputed == Some(CLOCKS[0].request) {
-            self.restore_all(io, &mut delay_us)?;
-        }
-        if self.hot {
-            if let Err(error) = self.go(io, ndiv(self.boot[0]), &mut delay_us) {
-                // The step down broke off after the core clock had fallen: every later call would
-                // finish that same step and break off again at the same request, with the clocks
-                // of this driver still raised. Put them back as stop() does, core clock first; a
-                // request that holds somebody else's word stays, and the error is returned. A core
-                // clock that did not fall is left for the next call to finish.
-                if self.target < self.now
-                    && io.read32(CLOCKS[0].request) == Ok(self.word(0, self.target))
-                {
-                    let _ = self.restore_all(io, &mut delay_us);
-                }
-                return Err(error);
-            }
-        }
+        self.recover(io, &mut delay_us)?;
         // After the restore, which sets `now`: between the two temperatures the clock stays where it is.
         let core = if cool {
             self.wanted
@@ -388,95 +289,150 @@ impl OpenLoop {
     ) -> Result<(), Error> {
         // The steps end early where a move broke off, and there is no step to make if that was the first
         // one. Lower is safe in one move, so write every request of ours that is not back yet and look: the
-        // restore meets what ended the steps again, and returns it. A restore that broke off is only
-        // finished: a step would change what the requests may hold.
-        // A core request the refusal stands on is restored before the step down goes on over it, for
-        // the reason settle() gives: finishing the stale move would write its end over the VBIOS's
-        // in one write.
-        if self.disputed == Some(CLOCKS[0].request) {
-            self.restore_all(io, &mut delay_us)?;
-        }
-        if self.restoring.is_none() {
-            let _ = self.go(io, ndiv(self.boot[0]), &mut delay_us);
+        // restore meets what ended the steps again, and returns it. A restore that is due is only
+        // finished: a step would start from where the core clock is not.
+        if !self.restore_due() {
+            let _ = self.go(io, ndiv(self.own.boot[0]), &mut delay_us);
         }
         self.restore_all(io, &mut delay_us)
     }
 
-    /// Writes the VBIOS's words in one move. Once the core clock is back, `now` and `target` say so, also
-    /// when another request then fails.
+    /// Whether the requests go back to the VBIOS's before anything moves: a restore broke off, or the
+    /// core request can hold a word of this driver that is not an end of the move before. That is the
+    /// VBIOS's word, after a move gave the request up to somebody else who has left since, or after
+    /// the write of a restore that was not read back. Finishing the move from there would write its
+    /// end over the VBIOS's word, and the core clock can be far below it.
+    fn restore_due(&self) -> bool {
+        let ends = [self.word(0, self.now), self.word(0, self.target)];
+        self.restoring || self.own.words(0).any(|word| !ends.contains(&word))
+    }
+
+    /// Refuses a request that does not hold a word of this driver. Writes nothing.
+    fn check<I: RegisterIo>(&mut self, io: &mut I) -> Result<(), Error> {
+        (0..CLOCKS.len()).try_for_each(|index| self.own.read(io, index))
+    }
+
+    fn go<I: RegisterIo>(
+        &mut self,
+        io: &mut I,
+        core: u16,
+        delay_us: &mut impl FnMut(&mut I, u32),
+    ) -> Result<(), Error> {
+        // Whichever way a move went that broke off, the clocks are its two ends: finish it downwards.
+        (self.now, self.target) = (self.now.max(self.target), self.now.min(self.target));
+        if self.now != self.target {
+            self.step(io, delay_us)?;
+        } else if self.now == core {
+            // No move reads the requests, and the clock may be somebody else's by now.
+            return self.check(io);
+        }
+        while self.now != core {
+            self.target = if core > self.now {
+                core.min(self.now + STEP)
+            } else {
+                core.max(self.now.saturating_sub(STEP))
+            };
+            self.step(io, delay_us)?;
+        }
+        Ok(())
+    }
+
+    /// One move, from `now` to `target`. The clocks that follow rise before the core clock and fall
+    /// after it. After an error `target` stays, for [`go`](Self::go) to finish.
+    fn step<I: RegisterIo>(
+        &mut self,
+        io: &mut I,
+        delay_us: &mut impl FnMut(&mut I, u32),
+    ) -> Result<(), Error> {
+        let moved = self.write(io);
+        // Also after an error: some of the clocks may have moved, and the next move can come at once.
+        delay_us(io, SETTLE_US);
+        moved?;
+        self.now = self.target;
+        Ok(())
+    }
+
+    /// The four requests of a [`step`](Self::step). Each is written only while it holds a word of this
+    /// driver; one that holds a word of somebody else ends the move and is given up, and the clocks
+    /// the move had already moved keep their words.
+    fn write<I: RegisterIo>(&mut self, io: &mut I) -> Result<(), Error> {
+        let up = self.target > self.now;
+        for n in 0..CLOCKS.len() {
+            let index = if up { CLOCKS.len() - 1 - n } else { n };
+            let new = self.word(index, self.target);
+            if let Err(error) = self.own.read(io, index) {
+                if let Error::Request(..) = error {
+                    self.own.give_up(index);
+                }
+                return Err(error);
+            }
+            self.own.send(io, index, new)?;
+            self.own.confirm(io, index, new)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the VBIOS's words in one move, the core clock first: if it does not go back, nothing else
+    /// moves. Once it is back, `now` and `target` say so, also when another request then fails.
     fn restore_all<I: RegisterIo>(
         &mut self,
         io: &mut I,
         delay_us: &mut impl FnMut(&mut I, u32),
     ) -> Result<(), Error> {
-        let ends = *self.restoring.get_or_insert([self.now, self.target]);
-        // The others fall after the core clock, never before it. A request the refusal stands on is
-        // refused here too, unless it holds the VBIOS's word, which ends the refusal, or the word
-        // the last write of this driver issued on it, which is put back with the rest.
-        let ours = self.words(0, ends);
-        let disputed = self.disputed == Some(CLOCKS[0].request);
-        let attempted = if disputed { self.attempted } else { None };
-        restore(
-            io,
-            CLOCKS[0].request,
-            self.boot[0],
-            ours,
-            disputed,
-            attempted,
-            delay_us,
-        )?;
-        if disputed {
-            self.disputed = None;
-            self.attempted = None;
-        }
-        let boot = ndiv(self.boot[0]);
-        (self.now, self.target) = (boot, boot);
-        let mut result: Result<(), Error> = Ok(());
-        for (index, clock) in CLOCKS.iter().enumerate().skip(1) {
-            let ours = self.words(index, ends);
-            let disputed = self.disputed == Some(clock.request);
-            let attempted = if disputed { self.attempted } else { None };
-            let restored = restore(
-                io,
-                clock.request,
-                self.boot[index],
-                ours,
-                disputed,
-                attempted,
-                delay_us,
-            );
-            if disputed && restored.is_ok() {
-                self.disputed = None;
-                self.attempted = None;
-            }
-            result = result.and(restored);
+        self.own.put_back(io, 0, delay_us)?;
+        let boot = ndiv(self.own.boot[0]);
+        (self.now, self.target, self.restoring) = (boot, boot, true);
+        let mut result = Ok(());
+        for index in 1..CLOCKS.len() {
+            result = result.and(self.own.put_back(io, index, delay_us));
         }
         result?;
-        self.restoring = None;
+        self.restoring = false;
         Ok(())
     }
+}
 
-    /// Refuses a request that does not hold a word of this driver: one of the two ends of the move
-    /// before, or the VBIOS's after a restore that broke off. A request the refusal stands on is
-    /// refused while it holds any other word, the word the last write of this driver issued on it
-    /// ([`attempted`](Self::attempted)) excepted: that write may have landed with its readback
-    /// failing, and the word is this driver's own. Writes nothing.
-    fn check<I: RegisterIo>(&self, io: &mut I) -> Result<(), Error> {
-        let ends = self.restoring.unwrap_or([self.now, self.target]);
-        for (index, clock) in CLOCKS.iter().enumerate() {
-            let found = io.read32(clock.request)?;
-            if self.disputed == Some(clock.request) {
-                if found != self.boot[index] && Some(found) != self.attempted {
-                    return Err(Error::Request(clock.request, found));
-                }
-                continue;
-            }
-            let back = self.restoring.is_some() && found == self.boot[index];
-            if !back && !self.words(index, ends).contains(&found) {
-                return Err(Error::Request(clock.request, found));
-            }
+/// Thermal recovery: when the clocks go back to the VBIOS's, and how a hot card gets there. It moves
+/// the clocks only through the moves and the restore above, so which request may be written stays
+/// the business of [`Ownership`].
+impl OpenLoop {
+    /// Takes in a temperature, and says whether the chip is cool. From [`HOT_C`], or without a
+    /// temperature, the chip is hot until a temperature of [`COOL_C`] or less.
+    fn sample(&mut self, celsius: Option<i32>) -> bool {
+        let cool = celsius.is_some_and(|celsius| celsius <= COOL_C);
+        // A cool sample ends the heat before the way down below chooses a target: a hot move that
+        // broke off above the VBIOS's clocks must not make a full trip down to them only to climb back
+        // to the wanted one. `go` still finishes any interrupted move downwards first.
+        if celsius.is_none_or(|celsius| celsius >= HOT_C) {
+            self.hot = true;
+        } else if cool {
+            self.hot = false;
         }
-        Ok(())
+        cool
+    }
+
+    /// A hot card goes back to the VBIOS's clocks, one step at a time. When a step of that way back
+    /// breaks off after the core clock has fallen, every later call would finish that same step and
+    /// break off again at the same request, with the clocks of this driver still raised: they are put
+    /// back as [`stop`](OpenLoop::stop) does, core clock first, and the error is returned. A request
+    /// that holds somebody else's word stays. A core clock that did not fall is left for the next
+    /// call to finish.
+    fn recover<I: RegisterIo>(
+        &mut self,
+        io: &mut I,
+        delay_us: &mut impl FnMut(&mut I, u32),
+    ) -> Result<(), Error> {
+        if !self.hot {
+            return Ok(());
+        }
+        let descent = self.go(io, ndiv(self.own.boot[0]), delay_us);
+        if descent.is_err()
+            && self.target < self.now
+            && io.read32(CLOCKS[0].request) == Ok(self.word(0, self.target))
+        {
+            let _ = self.restore_all(io, delay_us);
+        }
+        descent
     }
 }
 
@@ -1306,6 +1262,68 @@ mod tests {
         assert_eq!(card.multipliers()[0], 80);
         clocks.settle(&mut card, Some(75), nap).unwrap();
         assert_eq!(card.multipliers(), [32, 60, 60, 65]);
+    }
+
+    #[test]
+    fn a_foreign_core_word_is_not_taken_for_the_end_of_a_move_that_wrote_nothing() {
+        // #5140 review: the first read of the first step up, SYS's, fails, so the move breaks off
+        // before it writes anything and the core request still holds the VBIOS word. Something
+        // else then sets the core request to 36, the word of the upper end of that move. No retry,
+        // hot or not, and no stop takes that 36 for a word of this driver and writes 32 over it.
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        card.unread = Some(CLOCKS[3].request);
+        let error = Error::Register(NvStatus(0x51));
+        assert_eq!(clocks.settle(&mut card, Some(40), nap), Err(error));
+        assert!(card.writes.is_empty());
+        let stranger = clocks.word(0, 36);
+        card.words.insert(CLOCKS[0].request, stranger);
+        let error = Error::Request(CLOCKS[0].request, stranger);
+        for celsius in [Some(40), Some(75), Some(HOT_C), None] {
+            assert_eq!(clocks.settle(&mut card, celsius, nap), Err(error));
+        }
+        assert_eq!(clocks.stop(&mut card, nap), Err(error));
+        assert!(card.writes.is_empty());
+        assert_eq!(card.words[&CLOCKS[0].request], stranger);
+        // Once the core request holds its VBIOS word again, the card climbs.
+        card.words.insert(CLOCKS[0].request, VBIOS[0]);
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        assert_eq!((clocks.ndiv(), card.multipliers()), (80, [80, 77, 79, 72]));
+    }
+
+    #[test]
+    fn ownership_takes_only_the_words_this_driver_left() {
+        let mut card = Card::new();
+        let mut own = Ownership::new(VBIOS);
+        let request = CLOCKS[1].request;
+        // A word that no write of this driver issued is refused, and changes nothing.
+        let error = Error::Request(request, VBIOS[1] + (1 << 4));
+        assert_eq!(own.found(1, VBIOS[1] + (1 << 4)), Err(error));
+        assert_eq!(own, Ownership::new(VBIOS));
+        // A write that landed and was not read back: both words are this driver's, and a read
+        // settles which.
+        card.break_after_write = Some((request, 70));
+        own.send(&mut card, 1, VBIOS[1] & !NDIV | 70 << 4).unwrap();
+        assert_eq!(
+            own.confirm(&mut card, 1, VBIOS[1] & !NDIV | 70 << 4),
+            Err(Error::Register(NvStatus(0x51)))
+        );
+        assert_eq!(
+            own.words(1).collect::<Vec<_>>(),
+            [VBIOS[1], VBIOS[1] & !NDIV | 70 << 4]
+        );
+        own.read(&mut card, 1).unwrap();
+        assert_eq!(
+            own.words(1).collect::<Vec<_>>(),
+            [VBIOS[1] & !NDIV | 70 << 4]
+        );
+        // A move that meets somebody else's word gives the request up: only the VBIOS's is ours.
+        own.give_up(1);
+        assert_eq!(own.words(1).collect::<Vec<_>>(), [VBIOS[1]]);
+        assert_eq!(
+            own.read(&mut card, 1),
+            Err(Error::Request(request, VBIOS[1] & !NDIV | 70 << 4))
+        );
     }
 
     /// A card at 80 whose [`OpenLoop::stop`] has put back the core clock and then broken off.
