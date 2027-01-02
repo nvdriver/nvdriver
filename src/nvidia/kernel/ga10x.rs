@@ -23,7 +23,7 @@ use crate::pci::{
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
 use nv_rs_core::gpu::gsp_xid::ChannelProcess;
 use nv_rs_core::uvm::r620_nonreplay::{self, RunlistBases};
-use nv_rs_core::gpu::{nvlink_gsp, nvlink_gsp_ctrl};
+use nv_rs_core::gpu::{nvlink_core, nvlink_gsp, nvlink_gsp_ctrl};
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
 };
@@ -1223,17 +1223,18 @@ pub(crate) struct NvencOverflowSlot {
     pub count: u32,
 }
 
-/// The NVLink queries of `ga10x_nvlink` on GSP-RM's internal client and subdevice. Only the probe's read-only
-/// controls leave through it.
-struct NvlinkGsp<'a>(&'a mut Ga10xGpu);
+/// GSP-RM's internal client and subdevice of a GPU, for the `ga10x_nvlink` controls the second field allows (the
+/// probe's read-only ones, or the core library's). They are all optional ([`Ga10xGpu::optional_rpcs`]): one GSP-RM
+/// leaves unanswered takes no slot of the three that give it up.
+struct NvlinkGsp<'a>(&'a mut Ga10xGpu, fn(u32) -> bool);
 
 impl nvlink_gsp::ProbeTransport for NvlinkGsp<'_> {
     fn control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(u32, bool), i32> {
-        if !nvlink_gsp::is_probe_command(cmd) {
+        if !(self.1)(cmd) {
             return Err(EINVAL);
         }
         let (c, s) = (self.0.mem.info.client, self.0.mem.info.subdevice);
-        self.0.rm_control_with_copyback(c, s, cmd, params)
+        self.0.optional_rpcs(|g| g.rm_control_with_copyback(c, s, cmd, params)).unwrap_or(Err(ENODEV))
     }
 }
 
@@ -2969,6 +2970,24 @@ impl Ga10xGpu {
         // skips the registers whose pointer is null.
         unsafe { nv_rs_ga10x_link_caps(pci, none, none, none, none, &mut irq) };
         irq
+    }
+
+    /// Runs `f`, a bring-up step that can do without GSP-RM's answers, with the requests it sends marked optional
+    /// (`Ga10xGsp::set_optional_rpcs`): one GSP-RM leaves unanswered is logged but takes no slot of the three unanswered
+    /// requests that give it up (`rpc_timed_out`), so the step cannot cost a later required request its place. `None`
+    /// without a transport.
+    fn optional_rpcs<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        if self.gsp.is_null() {
+            return None;
+        }
+        // SAFETY: as in `transport_running`: a non-null `self.gsp` is this GPU's `Ga10xGsp`; one field is written
+        unsafe { (*self.gsp).set_optional_rpcs(true) };
+        let r = f(self);
+        if !self.gsp.is_null() {
+            // SAFETY: as above
+            unsafe { (*self.gsp).set_optional_rpcs(false) };
+        }
+        Some(r)
     }
 
     /// The GSP-RM transport still runs (a reply it cannot skip stops it: `drop_message`) and no fatal event stopped
@@ -5161,33 +5180,36 @@ impl Ga10xGpu {
     /// Whether GSP-RM has left any request unanswered (or there is no transport): an opt-in NVLink request is then
     /// not sent ([`Self::nvlink_boot_budget_spent`], [`Self::nvlink_status`]).
     fn nvlink_query_budget_spent(&self) -> bool {
-        // SAFETY: `gsp` is checked non-null first and points to this GPU's transport, owned by `self`; this is a
-        // plain read of one field.
-        self.gsp.is_null() || unsafe { (*self.gsp).rpc_timeouts() } != 0
+        // SAFETY: `gsp` is checked non-null first and points to this GPU's transport, owned by `self`; these are plain
+        // reads of two fields.
+        self.gsp.is_null() || unsafe { (*self.gsp).any_unanswered() }
     }
 
     /// Whether the opt-in NVLink boot step (`ga10x_nvlink=probe` or `status`) must be skipped. It shares boot's GSP-RM
-    /// transport, whose third unanswered request gives GSP-RM up (`rpc_timed_out`). The step stops at its first
-    /// transport error, so it can add at most one; it runs only while none has been counted, so an optional NVLink
-    /// step can never be the request that fails the boot. Logged when it skips.
+    /// transport, whose third unanswered request gives GSP-RM up (`rpc_timed_out`). Its requests are optional
+    /// ([`NvlinkGsp`]): one left unanswered is not counted, so the step takes no slot from the requests boot and later
+    /// work need. It also runs only while none has been counted, and stops at its first transport error. Logged when
+    /// it skips.
     fn nvlink_boot_budget_spent(&self) -> bool {
         if self.gsp.is_null() {
             return true;
         }
         // SAFETY: `gsp` is non-null (checked above) and points to this GPU's transport, owned by `self` for the
-        // whole boot; this is a plain read of one field.
-        let timeouts = unsafe { (*self.gsp).rpc_timeouts() };
-        if timeouts != 0 {
+        // whole boot; these are plain reads of its fields.
+        let (timeouts, optional) = unsafe { ((*self.gsp).rpc_timeouts(), (*self.gsp).optional_timeouts()) };
+        // SAFETY: as above
+        let spent = unsafe { (*self.gsp).any_unanswered() };
+        if spent {
             ga10x_gsp::error(
                 self.pci,
-                b"ga10x_nvlink: skipped, GSP-RM already left requests unanswered this boot (count)\0",
+                b"ga10x_nvlink: skipped, GSP-RM already left requests unanswered this boot (counted, optional)\0",
                 u64::from(timeouts),
-                0,
+                u64::from(optional),
                 0,
                 0,
             );
         }
-        timeouts != 0
+        spent
     }
 
     /// `ga10x_nvlink`, once GSP-RM is up. Off (the default) sends nothing; an unknown value is logged and sends
@@ -5211,8 +5233,24 @@ impl Ga10xGpu {
                 }
                 return None;
             }
+            Some(nvlink_gsp::Mode::Train) => {
+                if !self.nvlink_boot_budget_spent() {
+                    self.nvlink_discover();
+                    if self.nvlink.present && !self.nvlink_boot_budget_spent() {
+                        self.nvlink_core_discovery();
+                    }
+                }
+                return None;
+            }
             None => {
-                ga10x_gsp::error(self.pci, b"ga10x_nvlink: unknown value (off, probe or status); off\0", 0, 0, 0, 0);
+                ga10x_gsp::error(
+                    self.pci,
+                    b"ga10x_nvlink: unknown value (off, probe, status or train); off\0",
+                    0,
+                    0,
+                    0,
+                    0,
+                );
                 return None;
             }
         }
@@ -5225,7 +5263,7 @@ impl Ga10xGpu {
             return None;
         };
         let mut log = NvlinkLog(self.pci);
-        Some(nvlink_gsp::run_probe(layout, &mut NvlinkGsp(self), pb.get(), &mut log))
+        Some(nvlink_gsp::run_probe(layout, &mut NvlinkGsp(self, nvlink_gsp::is_probe_command), pb.get(), &mut log))
     }
 
     /// `ga10x_nvlink=status` on a GA10x other than GA100: stock's `knvlinkIsPresent_IMPL` (`GET_NVLINK_DEVICE_INFO`,
@@ -5248,7 +5286,7 @@ impl Ga10xGpu {
         };
         // `pGpu->idInfo.PCIDeviceID`: device << 16 | NVIDIA's vendor ID
         let pci_device_id = u32::from(self.pci_device_id) << 16 | 0x10de;
-        let found = nvlink_gsp_ctrl::discover(layout, &mut NvlinkGsp(self), pb.get(), pci_device_id);
+        let found = nvlink_gsp_ctrl::discover(layout, &mut NvlinkGsp(self, nvlink_gsp::is_probe_command), pb.get(), pci_device_id);
         match found {
             Ok(state) => {
                 self.nvlink = state;
@@ -5272,12 +5310,68 @@ impl Ga10xGpu {
         }
     }
 
+    /// `ga10x_nvlink=train` after discovery: this GPU registered in an NVLink core library of its own (StateLoad's
+    /// `knvlinkCoreAddDevice` / `knvlinkCoreAddLink`), then stock's `knvlinkCoreGetRemoteDeviceInfo` for it, which
+    /// brings its links from OFF to SWCFG over `CORE_CALLBACK` and pairs them ([`nvlink_core`]). StateLoad's own
+    /// controls (SYNC, `ENABLE_LINKS`, ...) are not sent, the library is not kept, and a second GPU is never paired
+    /// with this one: that is S5's per-node library (stock divergence SD-302). The first transport error ends it.
+    fn nvlink_core_discovery(&mut self) {
+        let state = self.nvlink;
+        // SAFETY: `CoreLib` holds only integers, booleans and arrays of them; all-zero is the empty library.
+        let Some(mut lib) = (unsafe { Heap::<nvlink_core::CoreLib>::zeroed() }) else {
+            ga10x_gsp::error(self.pci, b"nvlink train: no memory for the core library; skipped\0", 0, 0, 0, 0);
+            return;
+        };
+        let id = nvlink_core::DeviceId::from_gpu_id(self.gpu_id, state.ip_ver_nvlink, state.pci_device_id);
+        if let Err(e) = nvlink_core::register_gpu(lib.get(), &state, &id) {
+            ga10x_gsp::note(
+                self.pci,
+                b"nvlink train: not registered (1 = full, 2 = not NVLink 3.x, 3 = bad link; ipVerNvlink)\0",
+                e as u64 + 1,
+                u64::from(state.ip_ver_nvlink),
+                0,
+                0,
+            );
+            return;
+        }
+        let pci = self.pci;
+        let mut gsp = NvlinkGsp(self, nvlink_core::is_core_command);
+        let mut t = nvlink_core::OneGpu::new(&mut gsp, |ms| ga10x_gsp::sleep_us(ms.saturating_mul(1000)));
+        let changed = lib.get().get_remote_device_info(&mut t, 0)[0];
+        let (sent, failed, transport_error) = (t.sent, t.failed, t.transport_error);
+        let lib = lib.as_ref();
+        let (mut rx_detected, mut connected, mut lanes) = (0u64, 0u64, 0u64);
+        for i in 0..nvlink_core::MAX_LINKS as u8 {
+            let l = lib.link(nvlink_core::End { dev: 0, link: i });
+            rx_detected |= u64::from(l.rx_detected) << i;
+            connected |= u64::from(l.remote.connected) << i;
+            lanes |= u64::from(l.lane_rxdet_status_mask & 0xf) << (4 * u32::from(i));
+        }
+        ga10x_gsp::note(
+            pci,
+            b"nvlink train: discovery done (controls sent, of them failed, links with a receiver, connected links)\0",
+            u64::from(sent),
+            u64::from(failed),
+            rx_detected,
+            connected,
+        );
+        ga10x_gsp::note(
+            pci,
+            b"nvlink train: RXDET lanes (4 bits a link), links whose state changed, conns, -errno of a transport error\0",
+            lanes,
+            changed,
+            u64::from(lib.conn_count),
+            transport_error.map_or(0, |e| e.unsigned_abs().into()),
+        );
+    }
+
     /// `ga10x_nvlink=status`: GSP-RM's `GET_LINK_AND_CLOCK_INFO` (`0x20800a93`) for the links `GET_NVLINK_STATUS`
     /// reports, on GSP-RM's internal client as stock sends it (`common_nvlinkapi.c` 580.178.04 :922-934), and the
     /// caller's block answered from it ([`nvlink_gsp_ctrl::encode_status`]). `Err` is the status to answer with:
     /// GSP-RM's refusal, `INVALID_STATE` for a lost reply. Once GSP-RM has left any request unanswered nothing is
-    /// sent and the answer is that of a lost reply: as with the boot step ([`Self::nvlink_boot_budget_spent`]), an
-    /// opt-in NVLink query is never the request that gives GSP-RM up (`rpc_timed_out`). Not logged: STATUS is polled.
+    /// sent and the answer is that of a lost reply, and the request is optional ([`Self::optional_rpcs`]): as with the
+    /// boot step ([`Self::nvlink_boot_budget_spent`]), an opt-in NVLink query takes no slot of the three unanswered
+    /// requests that give GSP-RM up (`rpc_timed_out`). Not logged: STATUS is polled.
     pub(crate) fn nvlink_status(&mut self, params: &mut [u8]) -> Result<(), u32> {
         if self.nvlink_query_budget_spent() {
             return Err(nv_rs_core::rmapi::status::INVALID_STATE.0);
@@ -5286,9 +5380,17 @@ impl Ga10xGpu {
         let links = nvlink_gsp_ctrl::status_links(&state);
         let (client, subdevice, gpu_id) = (self.mem.info.client, self.mem.info.subdevice, self.gpu_id);
         let bytes = state.layout.param_bytes(nvlink_gsp::CMD_GET_LINK_AND_CLOCK_INFO);
+        // optional, as the boot step's: an unanswered STATUS takes no slot of the three that give GSP-RM up. The mark is
+        // set by hand around the call (not `optional_rpcs`): the reply borrows the GPU's scratch.
+        let gsp = self.gsp;
+        // SAFETY: `nvlink_query_budget_spent` returned early for a null `gsp`; it is this GPU's transport, owned by
+        // `self` for the call, and one field is written
+        unsafe { (*gsp).set_optional_rpcs(true) };
         let r = self.rm_control_in_scratch(client, subdevice, nvlink_gsp::CMD_GET_LINK_AND_CLOCK_INFO, bytes, |b| {
             nvlink_gsp::encode_link_and_clock(state.layout, links, b).map(|_| ()).ok_or(0x40)
         });
+        // SAFETY: as above
+        unsafe { (*gsp).set_optional_rpcs(false) };
         let reply = match r {
             Ok((0, Some(reply))) => reply,
             Ok((st, _)) if st != 0 => return Err(st),
@@ -5816,9 +5918,7 @@ impl Ga10xGpu {
         crate::uvm_kchan::bring_up(self);
         // opt-in (`ga10x_nvlink=probe`) and read-only, and the last request of `boot_rm`: skipped once a request went
         // unanswered and stopped at its first transport error, so it adds at most one unanswered request and is never
-        // itself the one that gives GSP-RM up. That one counts toward the session's limit like any other (SD-40): so does
-        // stock's own `GET_NVLINK_DEVICE_INFO`, sent at KernelNvlink's construction on every boot of a GPU with NVLink
-        // (SD-300). Later requests, `publish_facts`' among them, find the count where it left it.
+        // itself the one that gives GSP-RM up: its requests are optional ([`NvlinkGsp`]) and not counted.
         let _ = self.nvlink_probe();
         // the best-effort steps above swallow RPC errors; a transport any of them stopped must not be published
         nv_rs_core::gpu::class_list_gmc::boot_transport_check(self.transport_running()).map_err(|_| {
@@ -10597,6 +10697,26 @@ mod tests {
         assert!(!state.present);
     }
 
+    /// `ga10x_nvlink=train` whose discovery GSP-RM refuses: NVLink stays absent and no core-library request follows.
+    #[test]
+    fn nvlink_train_without_nvlink_sends_no_core_callback() {
+        let _param = NvlinkParam::set(c"train");
+        let mut refused = std::vec![0u8; RM_CONTROL_HEADER_BYTES + 1056];
+        fw::wr32(&mut refused, 12, 0x56).unwrap();
+        let (state, writes) =
+            crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_CONTROL, &refused)], |gsp| {
+                let state = crate::ga10x::with_test_control_gpu(0x0007_0207, &mut *gsp, || {
+                    let g = crate::ga10x::get(0x0007_0207).unwrap();
+                    g.test_set_ga102();
+                    let _ = g.nvlink_probe();
+                    g.nvlink
+                });
+                (state, gsp.test_cmdq_writes())
+            });
+        assert!(!state.present);
+        assert_eq!(writes, 1);
+    }
+
     /// A refused discovery (`NV_ERR_NOT_SUPPORTED`, as on a GPU without NVLink) ends the probe after one control.
     #[test]
     fn nvlink_probe_stops_when_gsp_has_no_nvlink() {
@@ -10619,10 +10739,22 @@ mod tests {
     /// sent, so the optional NVLink step never spends the unanswered-request budget the boot needs (`rpc_timed_out`).
     #[test]
     fn nvlink_probe_is_skipped_once_a_request_went_unanswered() {
-        for (value, counted) in [(c"probe", 1u8), (c"probe", 2), (c"status", 1), (c"status", 2)] {
+        // (counted, optional): an unanswered optional request alone (not counted) skips it too
+        for (value, (counted, optional)) in [
+            (c"probe", (1u8, 0u8)),
+            (c"probe", (2, 0)),
+            (c"probe", (0, 1)),
+            (c"status", (1, 0)),
+            (c"status", (2, 0)),
+            (c"status", (0, 1)),
+            (c"train", (1, 0)),
+            (c"train", (2, 0)),
+            (c"train", (0, 1)),
+        ] {
             let _param = NvlinkParam::set(value);
             let (report, writes) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
                 gsp.set_rpc_timeouts_for_test(counted);
+                gsp.set_optional_timeouts_for_test(optional);
                 let report = crate::ga10x::with_test_control_gpu(0x0007_0204, &mut *gsp, || {
                     let g = crate::ga10x::get(0x0007_0204).unwrap();
                     // a GA102, so that without the guard `status` would go on to discovery and send a control
@@ -10631,8 +10763,8 @@ mod tests {
                 });
                 (report, gsp.test_cmdq_writes())
             });
-            assert_eq!(report, None, "{value:?} {counted}");
-            assert_eq!(writes, 0, "{value:?} {counted}");
+            assert_eq!(report, None, "{value:?} {counted} {optional}");
+            assert_eq!(writes, 0, "{value:?} {counted} {optional}");
         }
     }
 
@@ -10641,9 +10773,12 @@ mod tests {
     #[test]
     fn nvlink_status_sends_nothing_once_a_request_went_unanswered() {
         let _param = NvlinkParam::set(c"status");
-        for counted in [1u8, 2] {
+        // (counted, optional): an unanswered optional request alone (an earlier STATUS's) stops the polling too, so a
+        // GSP-RM gone quiet is waited on once, not on every poll
+        for (counted, optional) in [(1u8, 0u8), (2, 0), (0, 1)] {
             let (st, writes) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
                 gsp.set_rpc_timeouts_for_test(counted);
+                gsp.set_optional_timeouts_for_test(optional);
                 let st = crate::ga10x::with_test_control_gpu(0x0007_0205, &mut *gsp, || {
                     let g = crate::ga10x::get(0x0007_0205).unwrap();
                     g.test_set_ga102();
@@ -10652,9 +10787,23 @@ mod tests {
                 });
                 (st, gsp.test_cmdq_writes())
             });
-            assert_eq!(st, Err(nv_rs_core::rmapi::status::INVALID_STATE.0), "{counted}");
-            assert_eq!(writes, 0, "{counted}");
+            assert_eq!(st, Err(nv_rs_core::rmapi::status::INVALID_STATE.0), "{counted} {optional}");
+            assert_eq!(writes, 0, "{counted} {optional}");
         }
+    }
+
+    /// `optional_rpcs` marks the requests of its step only: set while the step runs, cleared after it.
+    #[test]
+    fn optional_rpcs_marks_only_the_requests_of_its_step() {
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let inside = crate::ga10x::with_test_control_gpu(0x0007_0205, &mut *gsp, || {
+                let g = crate::ga10x::get(0x0007_0205).unwrap();
+                // SAFETY: the test GPU's transport is `gsp`, live for the closure
+                g.optional_rpcs(|g| unsafe { (*g.gsp).optional_rpcs() })
+            });
+            assert_eq!(inside, Some(true));
+            assert!(!gsp.optional_rpcs());
+        });
     }
 
     #[test]

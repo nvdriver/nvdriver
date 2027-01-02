@@ -274,6 +274,7 @@ pub mod nvdec_hs_run;
 pub mod nvkv;
 pub mod nvlink;
 pub mod nvlink_c2c;
+pub mod nvlink_core;
 pub mod nvlink_gsp;
 pub mod nvlink_gsp_ctrl;
 pub mod nvlink_gv100;

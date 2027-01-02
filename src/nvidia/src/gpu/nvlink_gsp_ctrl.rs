@@ -98,6 +98,9 @@ pub struct KernelNvlinkLite {
     pub l2_power_state: bool,
     /// `pGpu->idInfo.PCIDeviceID`: device ID << 16 | vendor ID.
     pub pci_device_id: u32,
+    /// `nvlinkLinks[i].ipVerDlPl` from `linkInfo[i]` (`knvlinkCopyNvlinkDeviceInfo_IMPL`, `kernel_nvlink.c` A :1856),
+    /// for the links the core library may register ([`super::nvlink_core::MAX_LINKS`]).
+    pub ip_ver_dlpl: [u32; super::nvlink_core::MAX_LINKS],
 }
 
 impl KernelNvlinkLite {
@@ -113,6 +116,7 @@ impl KernelNvlinkLite {
         nvlink_enabled: false,
         l2_power_state: false,
         pci_device_id: 0,
+        ip_ver_dlpl: [0; super::nvlink_core::MAX_LINKS],
     };
 
     /// The state stock's StateLoad leaves on a GA10x GeForce after discovery (module comment): every discovered link
@@ -135,6 +139,7 @@ impl KernelNvlinkLite {
             nvlink_enabled: true,
             l2_power_state: false,
             pci_device_id,
+            ip_ver_dlpl: [0; super::nvlink_core::MAX_LINKS],
         }
     }
 }
@@ -177,6 +182,10 @@ pub fn discover<T: ProbeTransport>(
     }
     let dev =
         gsp::decode_device_info(layout, block).ok_or(absent(CMD_GET_NVLINK_DEVICE_INFO, 0))?;
+    let mut ip_ver_dlpl = [0; super::nvlink_core::MAX_LINKS];
+    for (i, v) in ip_ver_dlpl.iter_mut().enumerate() {
+        *v = gsp::decode_device_link(layout, block, i).map_or(0, |l| l.ip_ver_dlpl);
+    }
     for idx in 0..MAX_IOCTRLS {
         if dev.ioctrl_mask & (1 << idx) == 0 {
             continue;
@@ -189,11 +198,9 @@ pub fn discover<T: ProbeTransport>(
             Err(e) => return Err(absent(CMD_GET_IOCTRL_DEVICE_INFO, e as i64 as u64)),
         }
     }
-    Ok(KernelNvlinkLite::after_discovery(
-        layout,
-        &dev,
-        pci_device_id,
-    ))
+    let mut state = KernelNvlinkLite::after_discovery(layout, &dev, pci_device_id);
+    state.ip_ver_dlpl = ip_ver_dlpl;
+    Ok(state)
 }
 
 /// The caller's layout of `GET_NVLINK_CAPS`, by its size.

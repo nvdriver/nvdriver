@@ -555,10 +555,13 @@ pub enum Mode {
     /// Discovery once after GSP-RM is up, kept, and `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS` answered on the kernel side
     /// from it (`nvlink_gsp_ctrl`).
     Status,
+    /// What `status` does, then the NVLink core library's discovery for this GPU alone (`nvlink_core`): stock's
+    /// `knvlinkCoreGetRemoteDeviceInfo`, which brings the links from OFF to SWCFG over `CORE_CALLBACK` and pairs them.
+    Train,
 }
 
 impl Mode {
-    /// The module parameter's value: `off` (or empty, or `0`), `probe` and `status`; anything else is `None`.
+    /// The module parameter's value: `off` (or empty, or `0`), `probe`, `status` and `train`; anything else is `None`.
     pub fn parse(value: &[u8]) -> Option<Mode> {
         let v = value.trim_ascii();
         if v.is_empty() || le::idx::eq(v, b"off") || le::idx::eq(v, b"0") {
@@ -567,6 +570,8 @@ impl Mode {
             Some(Mode::Probe)
         } else if le::idx::eq(v, b"status") {
             Some(Mode::Status)
+        } else if le::idx::eq(v, b"train") {
+            Some(Mode::Train)
         } else {
             None
         }

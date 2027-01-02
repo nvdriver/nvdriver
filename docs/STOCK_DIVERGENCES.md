@@ -3127,7 +3127,10 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   `0x20800a87` discovered (580 layout: `0x20800a90` for the links below 32, as stock's `KNVLINK_GET_MASK(..., 32)`),
   with nothing before them, logs the answers and keeps nothing. A failed discovery (`0x20800a87` or any
   `0x20800a8e`) ends it, as stock then treats KernelNvlink as absent; a refused `0x20800a90` or `0x20800a93` is
-  logged and the next query is still sent.
+  logged and the next query is still sent. Its requests are optional (`Ga10xGpu::optional_rpcs`): one GSP-RM leaves
+  unanswered is logged but not counted toward the three that give GSP-RM up (SD-40), where stock counts every
+  request; it is not sent once a request went unanswered, counted or optional (`Ga10xGsp::any_unanswered`), and
+  stops at its first transport error.
 - **Why:** to see what GSP-RM reports on a GSP-route GPU when the CPU side has sent it nothing, before any of the
   StateLoad, training and peer setup steps are written. The probe needs only controls whose stock use is a query.
 - **Stock's likely reason:** guess: stock asks for the state of links it has set up itself, and has no use for a view
@@ -3169,6 +3172,35 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/gpu/nvlink_gsp_ctrl.rs` (`discover`, `encode_caps`, `encode_status`),
   `src/nvidia/kernel/ga10x.rs` (`nvlink_discover`, `nvlink_status`), `src/nvidia/kernel/gsp_route.rs` (the
   `0x20803001`/`0x20803002` arms), comments `stock divergence SD-301`.
+- **Status:** open (opt-in, default off). Not run on hardware.
+
+### SD-302: `ga10x_nvlink=train` runs the NVLink core library's discovery without StateLoad, for one GPU at a time
+
+- **Stock:** the NVLink core library runs on the CPU and reaches GSP-RM through one `CORE_CALLBACK` (`0x20800a24`) per
+  link step (`kernel_nvlinkcorelibcallback.c` 580.178.04, the same in 620.85.02). The GPU is registered with it in
+  StateLoad, after SYNC (`0x20803039`), `PROCESS_INIT_DISABLED_LINKS` (`0x2080303b`), `PROGRAM_LINK_SPEED`
+  (`0x20800a8f`) and before `ENABLE_LINKS` (`0x2080303a`, `kernel_nvlinkstate.c` :374-553). Discovery
+  (`knvlinkCoreGetRemoteDeviceInfo_IMPL`, `kernel_nvlinkcorelibtrain.c` :72-285) initialises every registered link of
+  every GPU in the system (one library per node) and pairs them; each new GPU connection then gets
+  `UPDATE_LINK_CONNECTION` (`0x20800a82`), `UPDATE_PEER_LINK_MASK` (`0x20800a7d`) on both GPUs, SYNC and
+  `UPDATE_CURRENT_CONFIG` (`0x20800a78`) and the CE remap (:249-257, :1565-1837). The library's discovery token is the
+  `nvlink_link`'s kernel address (`nvlink_kern_registration_entry.c` :303). `POST_INITOPTIMIZE` is resent a second
+  apart until GSP-RM answers `bPollDone`; only a failed request or the 10 s thread timeout set before the loop ends it
+  (KCB :583-662). `knvlinkCoreSetRxSublinkModeCallback` alone sends its block without clearing it first (:989-1029).
+- **nvdriver:** `nvlink_core.rs` ports the core library's NVLink 3.x path (OFF to SWCFG, SID/token discovery, the
+  ALT training to ACTIVE, `knvlinkTrainP2pLinksToActive`) and is exercised offline against a simulated bridge. With
+  `ga10x_nvlink=train` the boot registers the GPU alone in a library of its own after discovery, sends none of the
+  StateLoad controls above, runs discovery for it once and drops the library (nothing kept, no second GPU, no
+  connection RPCs, no training). The token is a per-library counter; `POST_INITOPTIMIZE` is sent at most 11 times (10
+  s of polls); the `SET_RX_SUBLINK_MODE` block is zeroed like every other one.
+- **Why:** S4 of the NVLink plan is the state machine; StateLoad's controls are S3 and the per-node library, the
+  connection RPCs and the lazy training trigger are S5. The token only has to be unique among the registered links.
+- **Stock's likely reason:** StateLoad's controls tell GSP-RM which links the CPU side will drive, and `ENABLE_LINKS`
+  may be what makes MINION take `CORE_CALLBACK` link steps (not verified: GSP-RM's handlers are closed).
+- **Suspect it when:** with `train`, the `nvlink train:` lines show every request failing, INITPHASE1 or receiver
+  detect failing on a GPU with a bridge, a GSP-RM error or Xid after them, or a link stuck in INITOPTIMIZE.
+- **Code:** `src/nvidia/src/gpu/nvlink_core.rs` (comments `stock divergence SD-302`), `src/nvidia/kernel/ga10x.rs`
+  (`nvlink_core_discovery`).
 - **Status:** open (opt-in, default off). Not run on hardware.
 
 ## Channel preemption
