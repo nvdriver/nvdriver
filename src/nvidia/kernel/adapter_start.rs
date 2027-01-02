@@ -3765,6 +3765,18 @@ const fn pascal_pmu_i2c_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> b
     }
 }
 
+/// A GP104 with its runtime firmware starts FECS and GPCCS later, in
+/// `gp104_pmu_i2c::Session::start` (notes `0x5049_0001` 04..06). Before that session
+/// PGRAPH is still gated and FECS CPUCTL reads `0xbadf1201`, so the "FECS is not running"
+/// check waits until the session has run.
+#[cfg(not(nv_rs_edu_guest))]
+const fn fecs_started_by_pmu_session(
+    id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    runtime_fw_loaded: bool,
+) -> bool {
+    matches!(id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104) && runtime_fw_loaded
+}
+
 /// Chips routed through the Pascal PMU Devinit cold-POST path (`devinit_bringup::gp104_runtime_vram`).
 #[cfg(not(nv_rs_edu_guest))]
 const fn pascal_cold_post_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
@@ -4406,9 +4418,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     };
 
-    // Nothing after this point starts FECS, so a FECS that does not run now means no CUDA for this
-    // whole runtime. GP100 has its own line below.
-    if runtime && profile.id.no_compute_log().is_none() {
+    // Nothing after this point starts FECS, except the GP104 PMU session (checked after it), so a
+    // FECS that does not run now means no CUDA for this whole runtime. GP100 has its own line below.
+    #[cfg(not(nv_rs_edu_guest))]
+    let fecs_deferred = fecs_started_by_pmu_session(
+        profile.id,
+        gp104_runtime_fw.as_ref().is_some_and(Result::is_ok),
+    );
+    #[cfg(nv_rs_edu_guest)]
+    let fecs_deferred = false;
+    if runtime && profile.id.no_compute_log().is_none() && !fecs_deferred {
         let cpuctl = guard
             .read(pre_gsp_boot::NV_PGRAPH_PRI_FECS_CPUCTL)
             .unwrap_or(u32::MAX);
@@ -4583,6 +4602,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 _ => None,
             };
             let mut park_err: Option<i32> = pmu_i2c_err;
+            // The check before activation waited for the GP104 PMU session, which starts FECS.
+            #[cfg(not(nv_rs_edu_guest))]
+            if fecs_deferred {
+                let cpuctl = lease
+                    .lock_register_io()
+                    .ok()
+                    .and_then(|mut g| g.read(pre_gsp_boot::NV_PGRAPH_PRI_FECS_CPUCTL).ok())
+                    .unwrap_or(u32::MAX);
+                if pre_gsp_boot::fecs_is_stopped(cpuctl) {
+                    let (acr_state, acr_mailbox) = match acr {
+                        None => (1, 0),
+                        Some(Ok(mailbox)) => (0, mailbox),
+                        Some(Err(err)) => (err, 0),
+                    };
+                    nv_rs_legacy_no_compute_log(pci, cpuctl, acr_state, acr_mailbox);
+                }
+            }
             // GP104 leaves PGRAPH/FECS gated until `gp104_pmu_i2c::Session::start` finishes;
             // arming earlier causes repeated `NOTE_IRQ_STORM(-5)` retries against PRI-faulting
             // `PGRAPH_INTR`. Skip arming if `Session::start` returned an unresolved error, or if
@@ -8444,6 +8480,34 @@ mod pm_verify_tests {
             assert_eq!(validated_gv100_cg(), Ok(value), "gv100_cg={value}");
         }
         fixture_gv100_cg_set(0);
+    }
+
+    #[test]
+    fn gp104_fecs_check_waits_for_the_pmu_session_only_with_its_firmware() {
+        use super::fecs_started_by_pmu_session;
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+        assert!(fecs_started_by_pmu_session(ChipId::Gp104, true));
+        assert!(!fecs_started_by_pmu_session(ChipId::Gp104, false));
+        // GP106 shares the PMU session but does not boot GR in it.
+        for chip in [
+            ChipId::Gm107,
+            ChipId::Gm204,
+            ChipId::Gp100,
+            ChipId::Gp102,
+            ChipId::Gp106,
+            ChipId::Gp107,
+            ChipId::Gp108,
+        ] {
+            assert!(!fecs_started_by_pmu_session(chip, true), "{chip:?}");
+        }
+        // The deferred check reads FECS again after the session and logs with the same helper.
+        let src = include_str!("adapter_start.rs");
+        let start = &src[src.find("fn boot_maxwell_pascal_pre_gsp_inner(").unwrap()..];
+        let session = start.find("gp104_pmu_i2c::Session::start(").unwrap();
+        let deferred = start.find("if fecs_deferred {").expect("no check after the session");
+        assert!(session < deferred);
+        assert!(start[deferred..].find("nv_rs_legacy_no_compute_log(").is_some());
     }
 
     #[test]
