@@ -3584,6 +3584,15 @@ pub struct MappingContext {
 pub const CAP_MINOR_MIG_CONFIG: u32 = 1;
 pub const CAP_MINOR_MIG_MONITOR: u32 = 2;
 
+/// Target of a BAR1 doorbell map. A kernel caller may request the physical address
+/// for a subsequent user mapping instead of an uncached kernel virtual address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoorbellTarget {
+    User(i32),
+    Kernel,
+    Physical,
+}
+
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
@@ -3836,11 +3845,11 @@ pub trait OsMemory {
         _gpu: u32,
         _offset: u64,
         _length: u64,
-        _descriptor: i32,
+        _target: DoorbellTarget,
     ) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
-    /// Hardware: the end of a BAR0 register-window mapping.
+    /// Hardware: the end of a user register-window mapping.
     fn unmap_register(&mut self, _gpu: u32, _address: u64) {}
     /// Stores `bytes` at byte `offset` of a page allocation through its kernel mapping
     /// (`memdescGetKernelMapping`, else `memmgrMemBeginTransfer`/`EndTransfer`): how the
@@ -4396,7 +4405,7 @@ pub struct Mapping {
     /// True when created by a kernel caller (e.g. `kernel_map_register` / `kernel_map_va`).
     pub kernel: bool,
     /// True for kernel `NVOS33_FLAGS_MEM_SPACE_USER` (`0x4000`) mappings that returned a raw
-    /// BAR1 physical address without calling `ioremap_wc`.
+    /// BAR1 physical address without a kernel virtual mapping.
     pub phys_only: bool,
     /// True when the mapping is a kernel `ioremap` of a video/register aperture with no
     /// object-table entry to look up at unmap (channel USERD through `kernel_map_video`).
@@ -4407,12 +4416,21 @@ pub struct Mapping {
     /// Stored separately from `address` so `NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO` (`0x5e`) never
     /// corrupts BAR1 teardown.
     pub bar1_cookie: u64,
-    /// True when this video mapping belongs to a dynamic/hybrid BAR1 runtime (even if it used the
+    /// True for a kernel doorbell or a dynamic/hybrid BAR1 video mapping (even if it used the
     /// permanent static BAR1 prefix with `bar1_cookie == 0`) and must be cleaned up on runtime stop.
     pub runtime_bar1: bool,
 }
 
 impl Mapping {
+    /// Explicit unmap and object destruction release the same register mapping.
+    pub(super) fn release_register(&self, os: &mut dyn OsMemory) {
+        if self.has_kernel_io() {
+            os.kernel_unmap_io(self.address);
+        } else if !self.kernel {
+            os.unmap_register(self.gpu, self.address);
+        }
+    }
+
     /// True when this video/BAR1 mapping owns a kernel `ioremap` virtual address that must be
     /// released with [`OsMemory::kernel_unmap_io`].
     pub const fn has_kernel_io(&self) -> bool {
@@ -10038,6 +10056,12 @@ impl<A: RmAlloc> Table<A> {
             .map(|object| object.handle)
             .max()
     }
+    /// Register objects reserve before the OS call. Other objects add a record after
+    /// mapping and report a different status if the slab cannot grow.
+    pub(super) fn reserve_mapping(&mut self, exhausted: NvStatus) -> Result<usize, NvStatus> {
+        self.mappings.alloc_slot().ok_or(exhausted)
+    }
+
     pub fn add_mapping(&mut self, mapping: Mapping) -> Result<(), NvStatus> {
         // First: some callers have mapped the pages already and go on without the record.
         if self.watched.is_some()
@@ -10050,15 +10074,12 @@ impl<A: RmAlloc> Table<A> {
                 self.touch_video(slot);
             }
         }
-        let slot = self
-            .mappings
-            .alloc_slot()
-            .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        let slot = self.reserve_mapping(status::INSUFFICIENT_RESOURCES)?;
         self.commit_mapping(slot, mapping);
         Ok(())
     }
 
-    /// Publish a CPU mapping in the empty slot reserved with `mappings.alloc_slot()`.
+    /// Publish a CPU mapping in the empty slot from [`Self::reserve_mapping`].
     /// If the optional index cannot grow, lookups fall back to the populated slab.
     pub(super) fn commit_mapping(&mut self, slot: usize, mapping: Mapping) {
         self.mappings[slot] = Some(mapping);

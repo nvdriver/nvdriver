@@ -2223,6 +2223,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if !self.classes.memory.mapping_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        let phys_only = is_kernel && (sent & 0x4000) != 0;
         match object.backing {
             Backing::System { pages, spilled, .. } => {
                 // The client sees a spilled object as video memory, where REFLECTED is accepted: it maps DIRECT.
@@ -2331,7 +2332,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 else {
                     return status::INVALID_BASE;
                 };
-                let phys_only = is_kernel && (sent & 0x4000) != 0;
                 let read_only = (flags & 3) == 1;
                 // A user BAR1 map leaves a record on the device file that outlives the unmap
                 // and the free; its pin slot is taken before the OS makes it.
@@ -2453,19 +2453,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 // 580 serverMap (_nv056350rm) calls refAddMapping (_nv053879rm)
                 // before resMap. A BAR1 doorbell's subsequent address update needs
                 // this record even when the OS mapping itself needs no allocation.
-                let Some(slot) = self.classes.memory.mappings.alloc_slot() else {
-                    return status::NO_MEMORY;
+                let slot = match self.classes.memory.reserve_mapping(status::NO_MEMORY) {
+                    Ok(slot) => slot,
+                    Err(error) => return error,
                 };
-                let (mapped, returned_flags) = if is_kernel {
+                let (mapped, returned_flags) = if bar1 {
+                    // _nv043676rm selects the aperture from the descriptor first.
+                    // Both OS paths use the same uncached, reflected BAR1 window.
+                    let target = if phys_only {
+                        memory::DoorbellTarget::Physical
+                    } else if is_kernel {
+                        memory::DoorbellTarget::Kernel
+                    } else {
+                        memory::DoorbellTarget::User(descriptor)
+                    };
+                    (
+                        os.map_doorbell(object.gpu, offset, length, target),
+                        memory::map_reflected(flags, 1),
+                    )
+                } else if is_kernel {
                     (
                         os.kernel_map_register(object.gpu, base + offset, length),
                         flags,
-                    )
-                } else if bar1 {
-                    // Once the client sees FBMEM, a failed map must not fall back to BAR0.
-                    (
-                        os.map_doorbell(object.gpu, offset, length, descriptor),
-                        memory::map_reflected(flags, 1),
                     )
                 } else {
                     (
@@ -2487,11 +2496,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     address,
                     video: false,
                     kernel: is_kernel,
-                    phys_only: false,
+                    phys_only: bar1 && phys_only,
                     kernel_io: false,
                     userd_cookie: 0,
                     bar1_cookie: 0,
-                    runtime_bar1: false,
+                    runtime_bar1: bar1 && is_kernel,
                 };
                 self.classes.memory.commit_mapping(slot, mapping);
                 set_quad(top, 32, address);
@@ -2531,13 +2540,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Some((gpu, Backing::Video { .. })) => {
                 memory::release_video_mapping(os, gpu, &mapping);
             }
-            Some((gpu, Backing::Register { .. })) => {
-                if is_kernel {
-                    os.kernel_unmap_io(mapping.address);
-                } else {
-                    os.unmap_register(gpu, mapping.address);
-                }
-            }
+            Some((_, Backing::Register { .. })) => mapping.release_register(os),
             _ => {
                 // A channel USERD mapping has no memory-table object: the mapping
                 // record carries `kernel_io` / `bar1_cookie` / `gpu` for teardown.

@@ -16603,6 +16603,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// 0xc361 (`VOLTA_USERMODE_A`, `_nv059710rm`) and 0x90e6 (`GF100_SUBDEVICE_MASTER`,
     /// `_nv029257rm`): BAR0 register-window objects under a subdevice.
+    /// Hopper and later usermode objects can select the BAR1 doorbell instead.
     fn register_window(
         &mut self,
         object: &ObjectRef,
@@ -18262,13 +18263,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         Backing::Video { .. } => {
                             memory::release_video_mapping(os, memory.gpu, mapping);
                         }
-                        Backing::Register { .. } => {
-                            if mapping.kernel {
-                                os.kernel_unmap_io(mapping.address);
-                            } else {
-                                os.unmap_register(memory.gpu, mapping.address);
-                            }
-                        }
+                        Backing::Register { .. } => mapping.release_register(os),
                         _ => {}
                     }
                 });
