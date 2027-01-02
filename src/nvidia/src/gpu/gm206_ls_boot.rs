@@ -114,6 +114,19 @@ pub struct BootError {
     pub detail: u32,
 }
 
+/// [`BootError::detail`] of a bind wait that ran out; the wanted state is in the low bits.
+const BIND_TIMEOUT: u32 = 0x00b1_0000;
+/// [`BootError::detail`] of an IMEM/DMEM scrub wait that ran out.
+const SCRUB_TIMEOUT: u32 = 0x00c0_0001;
+
+impl BootError {
+    /// Whether [`rebind_pmu_inst`] or [`reset_pmu`] failed because a bounded wait ran out.
+    pub fn is_wait_timeout(self) -> bool {
+        (self.stage == Stage::Handover && self.detail & 0xffff_0000 == BIND_TIMEOUT)
+            || (self.stage == Stage::ResetPmu && self.detail == SCRUB_TIMEOUT)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootNotes {
     pub clock_khz: u32,
@@ -180,12 +193,17 @@ fn wait_bind_state<R: RegisterIo>(
     }
     Err(BootError {
         stage: Stage::Handover,
-        detail: 0x00b1_0000 | want,
+        detail: BIND_TIMEOUT | want,
     })
 }
 
+/// Binds a video-memory instance block to the Maxwell Gen2 PMU Falcon
+/// (`gm200_pmu_flcn_bind_inst`), for the ACR load and the handover check.
+///
+/// Not shared with `gp100_secure_boot::pmu::bind`: that one needs a `Host` with a clock and a
+/// scheduler, and its error has no [`Stage`] and detail for the bring-up note.
 #[inline(never)]
-fn rebind_pmu_inst<R: RegisterIo>(
+pub fn rebind_pmu_inst<R: RegisterIo>(
     io: &mut R,
     pmu_inst: u64,
     delay_us: &mut impl FnMut(u32),
@@ -316,7 +334,8 @@ fn write_arguments<R: RegisterIo>(io: &mut R, clock_khz: u32) -> Result<u32, Boo
 }
 
 /// Quiesces and resets the GM206 PMU Falcon (`NV_PMC_ENABLE` bit 13 cycle + scrub wait +
-/// `FALCON_RM = BOOT0`). Matches `gp100_secure_boot::pmu::reset`.
+/// `FALCON_RM = BOOT0`). Same steps as `gp100_secure_boot::pmu::reset`, and not shared with it
+/// for the reason given at [`rebind_pmu_inst`].
 #[inline(never)]
 pub fn reset_pmu<R: RegisterIo>(
     io: &mut R,
@@ -364,7 +383,7 @@ pub fn reset_pmu<R: RegisterIo>(
     if !scrubbed {
         return Err(BootError {
             stage: Stage::ResetPmu,
-            detail: 0x00c0_0001,
+            detail: SCRUB_TIMEOUT,
         });
     }
     let boot0 = read_valid(io, BOOT0, Stage::ResetPmu)?;

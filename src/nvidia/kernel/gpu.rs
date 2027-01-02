@@ -8041,17 +8041,18 @@ mod pm_tests {
             fn fixture_pci_set_dsn(pci: *mut c_void, dsn: u64);
         }
         // SAFETY: host fixture exposes isolated module pin counter.
-        let pins_before = unsafe { fixture_module_pins() };
+        let pins = || unsafe { fixture_module_pins() };
+        let pins_before = pins();
         // Identity isolation across non-zero DSN, zero DSN, boot0, and unreadable DSN (0).
         assert!(retain_gm206_pending_wpr_for_identity(
             id, dsn, boot0, primary
         ));
-        assert_eq!(unsafe { fixture_module_pins() }, pins_before + 1);
+        assert_eq!(pins(), pins_before + 1);
         // Updating the same entry keeps a single balanced module pin.
         assert!(retain_gm206_pending_wpr_for_identity(
             id, dsn, boot0, primary
         ));
-        assert_eq!(unsafe { fixture_module_pins() }, pins_before + 1);
+        assert_eq!(pins(), pins_before + 1);
         // Unreadable DSN (0) with a non-zero-DSN record at this BDF/boot0 stays unverified.
         assert_eq!(
             load_retained_gm206_pending_wpr(id, 0, boot0),
@@ -8063,7 +8064,7 @@ mod pm_tests {
             boot0,
             primary + 0x10_0000
         ));
-        assert_eq!(unsafe { fixture_module_pins() }, pins_before + 2);
+        assert_eq!(pins(), pins_before + 2);
         assert_eq!(
             load_retained_gm206_pending_wpr(id, dsn, boot0),
             RetainedGm206WprLoad::Verified(primary)
@@ -8086,7 +8087,7 @@ mod pm_tests {
             RetainedGm206WprLoad::None
         );
         clear_retained_gm206_pending_wpr(id, dsn, boot0);
-        assert_eq!(unsafe { fixture_module_pins() }, pins_before);
+        assert_eq!(pins(), pins_before);
         assert_eq!(
             load_retained_gm206_pending_wpr(id, dsn, boot0),
             RetainedGm206WprLoad::None
@@ -8095,13 +8096,13 @@ mod pm_tests {
         // Stored unreadable DSN (0) followed by live readable DSN (7) must fail closed
         // (`IdentityUnverified`, never `None`) and release its pin cleanly on clear.
         assert!(retain_gm206_pending_wpr_for_identity(id, 0, boot0, primary));
-        assert_eq!(unsafe { fixture_module_pins() }, pins_before + 1);
+        assert_eq!(pins(), pins_before + 1);
         assert_eq!(
             load_retained_gm206_pending_wpr(id, 7, boot0),
             RetainedGm206WprLoad::IdentityUnverified
         );
         clear_retained_gm206_pending_wpr(id, 0, boot0);
-        assert_eq!(unsafe { fixture_module_pins() }, pins_before);
+        assert_eq!(pins(), pins_before);
         assert_eq!(
             load_retained_gm206_pending_wpr(id, 7, boot0),
             RetainedGm206WprLoad::None

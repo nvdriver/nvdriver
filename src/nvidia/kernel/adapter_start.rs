@@ -2880,6 +2880,18 @@ use nv_rs_core::mmu::vram::GM206_WPR_REGION_BYTES;
 
 const GM206_WPR_ATTR: u32 = 12;
 
+/// Busy-waits for `us` microseconds.
+fn busy_us(us: u32) {
+    // SAFETY: `nv_rs_os_busy_us` is a scalar delay helper with no aliasing invariants.
+    unsafe { nv_rs_os_busy_us(us) };
+}
+
+/// Logs one GM206 secure-boot note. `pci` is the token of the lease the caller works on.
+fn gm206_note(pci: *mut core::ffi::c_void, code: u32, value: u32) {
+    // SAFETY: every caller passes the live PCI token of its lease; the callee only logs the values.
+    unsafe { nv_rs_bringup_note(pci, code, value) };
+}
+
 #[derive(Clone, Copy)]
 struct Gm206WprSetup {
     wpr: nv_rs_core::gpu::gp106_acr::WprRegion,
@@ -2988,7 +3000,7 @@ fn prepare_gm206_wpr(
     match read_wpr1_bounds(guard) {
         Ok((start12, limit12)) if start12 > limit12 => {}
         _ => {
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 8) };
+            gm206_note(pci, NOTE_LEGACY_WPR_ERR, 8);
             return None;
         }
     }
@@ -3009,7 +3021,7 @@ fn prepare_gm206_wpr(
                     if ((fecs_dma | gpccs_dma | pmu_dma) & 0x6) == 0 {
                         break;
                     }
-                    unsafe { nv_rs_os_busy_us(1) };
+                    busy_us(1);
                 }
             }
         }
@@ -3018,7 +3030,7 @@ fn prepare_gm206_wpr(
     let pmu_hwcfg = match guard.read(0x0010_a108) {
         Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => v,
         _ => {
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 9) };
+            gm206_note(pci, NOTE_LEGACY_WPR_ERR, 9);
             return None;
         }
     };
@@ -3033,24 +3045,24 @@ fn prepare_gm206_wpr(
         return None;
     };
     let Some(region) = gm206_wpr_region(vram_bytes) else {
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 1) };
+        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 1);
         return None;
     };
     let Ok(ws_buf) = ClockStoreBuf::alloc(core::mem::size_of::<Workspace>()) else {
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 2) };
+        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 2);
         return None;
     };
     let Ok(mut scratch_buf) = ClockStoreBuf::alloc(scratch_len) else {
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 3) };
+        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 3);
         return None;
     };
     let Ok(mut out_buf) = ClockStoreBuf::alloc(region.bytes as usize) else {
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 4) };
+        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 4);
         return None;
     };
     let Ok(mut composed_buf) = ClockStoreBuf::alloc(core::mem::size_of::<wpr_blob::Composed>())
     else {
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 4) };
+        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 4);
         return None;
     };
     // SAFETY: `composed_buf` is zero-initialized and sized for `wpr_blob::Composed`;
@@ -3087,12 +3099,12 @@ fn prepare_gm206_wpr(
             | wpr_blob::Error::Layout(d) => d,
             _ => 0xee00_0000,
         };
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, code) };
+        gm206_note(pci, NOTE_LEGACY_WPR_ERR, code);
         return None;
     }
     let bytes = composed.total_bytes as usize;
     if bytes == 0 || bytes > region.bytes as usize {
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 5) };
+        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 5);
         return None;
     }
     let payload = out_buf.as_mut_slice();
@@ -3101,7 +3113,7 @@ fn prepare_gm206_wpr(
     let mut io = GuardIo(guard);
     for addr in [region.shadow, region.primary] {
         if window.write(&mut io, addr, payload).is_err() {
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 6) };
+            gm206_note(pci, NOTE_LEGACY_WPR_ERR, 6);
             return None;
         }
         let mut head = [0u8; 4];
@@ -3112,7 +3124,7 @@ fn prepare_gm206_wpr(
             || head != payload[..4]
             || tail != payload[payload_len - 4..]
         {
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 7) };
+            gm206_note(pci, NOTE_LEGACY_WPR_ERR, 7);
             return None;
         }
     }
@@ -3123,7 +3135,7 @@ fn prepare_gm206_wpr(
     let Some(pmu_boot_vector) =
         nv_rs_core::gpu::gp100_secure_boot::firmware::boot_vector(payload)
     else {
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 14) };
+        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 14);
         return None;
     };
     let inst = region.primary + u64::from(GM206_WPR_REGION_BYTES);
@@ -3131,7 +3143,7 @@ fn prepare_gm206_wpr(
     let pte_small = pde + 0x1000;
     let surface = pte_small + 0x4000;
     let Ok(mut tbl_buf) = ClockStoreBuf::alloc(0x6000) else {
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 10) };
+        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 10);
         return None;
     };
     let tbl = tbl_buf.as_mut_slice();
@@ -3177,27 +3189,27 @@ fn prepare_gm206_wpr(
         idx::put_u64(tbl, 0x2000 + (i as usize) * 8, pte);
     }
     if window.write(&mut io, inst, tbl).is_err() {
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 11) };
+        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 11);
         return None;
     }
     let mut pdb_rb = [0u8; 4];
     if window.read(&mut io, inst + 0x200, &mut pdb_rb).is_err()
         || pdb_rb != pdb.word_200.to_le_bytes()
     {
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 12) };
+        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 12);
         return None;
     }
     // Zero the full 4 KiB-aligned GM206 super-surface and write its physical VRAM address at
     // `SURFACE_ADDRESS_OFFSET` (`0x1_0600`, stock `_nv052584rm`).
     let Ok(mut zero_buf) = ClockStoreBuf::alloc(0x1000) else {
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 15) };
+        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 15);
         return None;
     };
     let zeros = zero_buf.as_mut_slice();
     let mut off = 0u64;
     while off < nv_rs_core::gpu::gm206_ls_boot::GM206_SURFACE_ZERO_BYTES {
         if window.write(&mut io, surface + off, zeros).is_err() {
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 16) };
+            gm206_note(pci, NOTE_LEGACY_WPR_ERR, 16);
             return None;
         }
         off += 0x1000;
@@ -3211,7 +3223,7 @@ fn prepare_gm206_wpr(
         )
         .is_err()
     {
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 17) };
+        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 17);
         return None;
     }
     if guard.write(0x0007_0000, 1).is_err() {
@@ -3225,17 +3237,15 @@ fn prepare_gm206_wpr(
                 break;
             }
         }
-        unsafe { nv_rs_os_busy_us(1) };
+        busy_us(1);
     }
     if !flushed {
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 13) };
+        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 13);
         return None;
     }
 
-    unsafe {
-        nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_BYTES, composed.total_bytes);
-        nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_PRIMARY, (region.primary >> 16) as u32);
-    }
+    gm206_note(pci, NOTE_LEGACY_WPR_BYTES, composed.total_bytes);
+    gm206_note(pci, NOTE_LEGACY_WPR_PRIMARY, (region.primary >> 16) as u32);
     Some(Gm206WprSetup {
         wpr: region,
         pmu_inst: inst,
@@ -3243,72 +3253,27 @@ fn prepare_gm206_wpr(
     })
 }
 
-/// Binds a video-memory instance block to the Maxwell Gen2 PMU Falcon (`gm200_pmu_flcn_bind_inst`).
-#[inline(never)]
-fn bind_maxwell_pmu_inst(guard: &mut LockedGpuRegisters, inst: u64) -> Result<(), i32> {
-    use nv_rs_core::gpu::pmu_ls_start::{CTXACK, DEBUG1, INSTANCE, IRQSCLR, ITFEN, TRANSFER_INDEX};
-    const DEBUG_INDEX: u32 = 0x0010_a200;
-    const DEBUG_DATA: u32 = 0x0010_a20c;
-    const INSTANCE_VALID: u32 = 1 << 30;
-
-    let wait_state = |guard: &mut LockedGpuRegisters, want: u32| -> Result<(), i32> {
-        for _ in 0..10_000 {
-            guard.write(DEBUG_INDEX, 0x30e)?;
-            let v = guard.read(DEBUG_DATA)?;
-            if v != u32::MAX && (v >> 20) != 0xbad && ((v >> 12) & 7) == want {
-                return Ok(());
-            }
-            unsafe { nv_rs_os_busy_us(1) };
-        }
-        Err(-110)
-    };
-
-    let itfen = guard.read(ITFEN)?;
-    guard.write(ITFEN, itfen | 1)?;
-    for (index, value) in [4u32, 0, 4, 5, 6].into_iter().enumerate() {
-        guard.write(TRANSFER_INDEX + 4 * index as u32, value)?;
+/// Errno of a failed `gm206_ls_boot` PMU bind or reset.
+fn maxwell_pmu_errno(err: nv_rs_core::gpu::gm206_ls_boot::BootError) -> i32 {
+    if err.is_wait_timeout() {
+        -110
+    } else {
+        -5
     }
-    let dbg1 = guard.read(DEBUG1)?;
-    guard.write(DEBUG1, dbg1 | (1 << 16))?;
-    guard.write(INSTANCE, INSTANCE_VALID | ((inst >> 12) as u32))?;
-    wait_state(guard, 5)?;
-    guard.write(IRQSCLR, 8)?;
-    let ctxack = guard.read(CTXACK)?;
-    guard.write(CTXACK, ctxack | 2)?;
-    wait_state(guard, 0)
 }
 
-/// Resets the Maxwell/GP100 PMU Falcon via `NV_PMC_ENABLE` bit 13, waits for IMEM/DMEM scrub,
-/// and programs `FALCON_RM = BOOT0`.
+/// `gm206_ls_boot::rebind_pmu_inst` with an errno.
+#[inline(never)]
+fn bind_maxwell_pmu_inst(guard: &mut LockedGpuRegisters, inst: u64) -> Result<(), i32> {
+    nv_rs_core::gpu::gm206_ls_boot::rebind_pmu_inst(&mut McRegisters(guard), inst, &mut busy_us)
+        .map_err(maxwell_pmu_errno)
+}
+
+/// `gm206_ls_boot::reset_pmu` with an errno.
 #[inline(never)]
 fn reset_maxwell_pmu_falcon(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
-    const PMC_ENABLE: u32 = 0x0000_0200;
-    const PMU_BIT: u32 = 1 << 13;
-    const PMU_BASE: u32 = 0x0010_a000;
-    let en = guard.read(PMC_ENABLE)?;
-    if en == u32::MAX || (en >> 20) == 0xbad {
-        return Err(-5);
-    }
-    guard.write(PMC_ENABLE, en & !PMU_BIT)?;
-    let _ = guard.read(PMC_ENABLE)?;
-    unsafe { nv_rs_os_busy_us(10) };
-    guard.write(PMC_ENABLE, en | PMU_BIT)?;
-    let _ = guard.read(PMC_ENABLE)?;
-    let mut scrubbed = false;
-    for _ in 0..10_000 {
-        let dma = guard.read(PMU_BASE + 0x10c)?;
-        if dma != u32::MAX && (dma >> 20) != 0xbad && (dma & 0x6) == 0 {
-            scrubbed = true;
-            break;
-        }
-        unsafe { nv_rs_os_busy_us(1) };
-    }
-    if !scrubbed {
-        return Err(-110);
-    }
-    let boot0 = guard.read(0)?;
-    guard.write(PMU_BASE + 0x084, boot0)?;
-    Ok(())
+    nv_rs_core::gpu::gm206_ls_boot::reset_pmu(&mut McRegisters(guard), &mut busy_us)
+        .map_err(maxwell_pmu_errno)
 }
 
 /// Loads and runs a Maxwell/Pascal HS Falcon binary (`(image_bundle, sig_bundle)`) from the
@@ -3560,7 +3525,7 @@ fn boot_gm206_ls_fecs(
     use nv_rs_core::gpu::gm206_ls_boot;
 
     let Ok(state_buf) = ClockStoreBuf::alloc(core::mem::size_of::<gm206_ls_boot::State>()) else {
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, 0x0f00_000c) };
+        gm206_note(pci, NOTE_LEGACY_WPR_ERR, 0x0f00_000c);
         return None;
     };
     let state_ptr = state_buf.0.cast::<gm206_ls_boot::State>();
@@ -3573,16 +3538,16 @@ fn boot_gm206_ls_fecs(
         setup.pmu_inst,
         setup.pmu_boot_vector,
         state,
-        &mut |us| unsafe { nv_rs_os_busy_us(us) },
+        &mut busy_us,
     ) {
         Ok(notes) => {
             let ls_sctls = ((notes.gpccs_sctl & 0xffff) << 16) | (notes.fecs_sctl & 0xffff);
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_LS_SCTL, ls_sctls) };
+            gm206_note(pci, NOTE_LEGACY_LS_SCTL, ls_sctls);
             Some(u64::from(notes.main_ctx))
         }
         Err(err) => {
             let packed = ((err.stage as u32) << 24) | (err.detail & 0x00ff_ffff);
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_ERR, packed) };
+            gm206_note(pci, NOTE_LEGACY_WPR_ERR, packed);
             None
         }
     }
@@ -3630,7 +3595,7 @@ fn unload_gm206_acr_locked(
     }
     guard.write(PMC_ENABLE, pmc & !PGRAPH_BIT)?;
     let _ = guard.read(PMC_ENABLE)?;
-    unsafe { nv_rs_os_busy_us(10) };
+    busy_us(10);
 
     let run_res = run_hs_falcon_bundle(
         guard,
@@ -3659,17 +3624,17 @@ fn unload_gm206_acr_locked(
             {
                 break;
             }
-            unsafe { nv_rs_os_busy_us(1) };
+            busy_us(1);
         }
         let _ = guard.write(FECS_MAILBOX0, 0);
     }
     let mb0 = run_res?;
-    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD, mb0) };
+    gm206_note(pci, NOTE_LEGACY_ACR_UNLOAD, mb0);
     reset_res?;
     restore_res?;
     let (start12, limit12) = read_wpr1_bounds(guard)?;
     let packed_bounds = ((start12 >> 4) << 16) | ((limit12 >> 4) & 0xffff);
-    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_UNLOCKED, packed_bounds) };
+    gm206_note(pci, NOTE_LEGACY_WPR_UNLOCKED, packed_bounds);
     if mb0 != 0 || start12 <= limit12 {
         return Err(-5);
     }
@@ -3717,6 +3682,7 @@ fn unload_gm206_acr(
         lease.set_gm206_pending_wpr(primary);
         return Ok(());
     }
+    // SAFETY: sleepable runtime-stop context of a live `lease`, with no register lock held.
     let res = match unsafe { lease.lock_register_io() } {
         Ok(mut guard) => unload_gm206_acr_verified(&mut guard, pci, chip_id, legacy_fw, primary),
         Err(err) => Err(err),
@@ -5047,16 +5013,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             let wpr_bounds = read_wpr1_bounds(&mut guard);
                             if let Ok((start12, limit12)) = wpr_bounds {
                                 let packed = ((start12 >> 4) << 16) | ((limit12 >> 4) & 0xffff);
-                                unsafe {
-                                    nv_rs_bringup_note(pci, NOTE_LEGACY_WPR_LOCKED, packed);
-                                }
+                                gm206_note(pci, NOTE_LEGACY_WPR_LOCKED, packed);
                             }
                             let pmu_sctl = guard.read(0x0010_a240).unwrap_or(0);
                             let pmu_cpuctl = guard.read(0x0010_a100).unwrap_or(0);
                             let packed = ((pmu_cpuctl & 0xffff) << 16) | (pmu_sctl & 0xffff);
-                            unsafe {
-                                nv_rs_bringup_note(pci, NOTE_LEGACY_LS_SCTL, packed);
-                            }
+                            gm206_note(pci, NOTE_LEGACY_LS_SCTL, packed);
                             if matches!(result, Ok(0))
                                 || !matches!(wpr_bounds, Ok((s, l)) if s > l)
                             {

@@ -46,6 +46,7 @@ struct MockGpu {
     halt_mb0: u32,
     pmu_resets: u32,
     boundary_reads: u32,
+    pmu_dmactl: u32,
     transfers: [u32; 5],
 }
 
@@ -75,6 +76,7 @@ impl MockGpu {
             halt_mb0: 0xbad1,
             pmu_resets: 0,
             boundary_reads: 0,
+            pmu_dmactl: 0,
             transfers: TRANSFERS,
         };
         // Pre-populate INIT frame at msgq_offset (0x200).
@@ -164,7 +166,8 @@ impl RegisterIo for MockGpu {
             IRQSTAT => u32::from(self.msgq_head != self.msgq_tail) * BIT_MESSAGE,
             ITFEN => 1,
             NV_PMC_ENABLE => self.pmc_enable,
-            DMACTL | FECS_DMACTL | GPCCS_DMACTL => 0,
+            DMACTL => self.pmu_dmactl,
+            FECS_DMACTL | GPCCS_DMACTL => 0,
             BOOT0 => 0x1260_00a1,
             MSGQ_HEAD => self.msgq_head,
             MSGQ_TAIL => self.msgq_tail,
@@ -313,6 +316,24 @@ fn happy_path_uses_plain_dmem_and_resets_pmu() {
     );
     assert_eq!(u32::from_le_bytes(args[0x28..0x2c].try_into().unwrap()), 4);
     let _ = waited;
+}
+
+#[test]
+fn bind_and_reset_tell_timeouts_from_register_faults() {
+    // The debug register never shows the bound state.
+    let err = rebind_pmu_inst(&mut MockGpu::new(), TEST_INST, &mut |_| {})
+        .expect_err("bind must time out");
+    assert!(err.is_wait_timeout(), "{err:?}");
+
+    let mut gpu = MockGpu::new();
+    gpu.pmu_dmactl = FALCON_DMACTL_SCRUBBING;
+    let err = reset_pmu(&mut gpu, &mut |_| {}).expect_err("must time out");
+    assert!(err.is_wait_timeout(), "{err:?}");
+
+    let mut gpu = MockGpu::new();
+    gpu.pmc_enable = u32::MAX;
+    let err = reset_pmu(&mut gpu, &mut |_| {}).expect_err("must fail");
+    assert!(!err.is_wait_timeout(), "{err:?}");
 }
 
 #[test]
