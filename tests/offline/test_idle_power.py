@@ -489,6 +489,13 @@ int main(void)
     awake_with(0);
     nv_rs_pci_power_get(&pci);
     nv_rs_pci_pm_lendable_add(&pci);
+    /* queued twice before it runs, it has one reference */
+    WRITE_ONCE(g->notify, true);
+    nv_rs_idle_resumed(&gpu, true);
+    WRITE_ONCE(g->notify, true);
+    nv_rs_idle_resumed(&gpu, true);
+    assert(g->resumed.queued && gpu.dev.usage == 2);
+    awake_with(1);
     /* the GPU does not get power for it: it is told at the next wake-up */
     look(3);
     asleep_now();
@@ -542,9 +549,13 @@ int main(void)
 
     /* the removal */
     nv_rs_pci_power_get(&pci);
+    WRITE_ONCE(g->notify, true); /* with the work still waiting, whose reference goes with it */
+    nv_rs_idle_resumed(&gpu, true);
+    assert(g->resumed.queued && gpu.dev.usage == 2);
     on_up_write = probe_other;
     nv_rs_idle_disarm(&gpu);
     assert(put == &pci && !nv_rs_idle_armed(7) && nv_rs_idle_armed(8));
+    assert(gpu.dev.usage == 1); /* the removal's own */
     nv_rs_idle_disarm(other_pci.pdev);
     assert(put == &other_pci && nv_rs_idle_get_all() == 0 && !g->look.work.queued);
     return 0;
