@@ -127,6 +127,10 @@ static bool hardware_inventory;
 module_param(hardware_inventory, bool, 0400);
 MODULE_PARM_DESC(hardware_inventory, "Log a read-only register inventory at first open");
 bool nv_rs_hardware_inventory(void) { return hardware_inventory; }
+static bool experimental_kepler;
+module_param(experimental_kepler, bool, 0400);
+MODULE_PARM_DESC(experimental_kepler, "Reserved opt-in for planned Kepler (GK10x) runtime and display paths (default: 0; not yet active, first open still returns -EOPNOTSUPP)");
+bool nv_rs_experimental_kepler(void) { return experimental_kepler; }
 static bool preserve_tu106_bar1;
 module_param(preserve_tu106_bar1, bool, 0444);
 MODULE_PARM_DESC(preserve_tu106_bar1, "Opt in to the exact verified TU106 boot-ROM BAR1 plan (default: 0)");
@@ -411,7 +415,7 @@ static const struct kernel_param_ops v100_hbm_ndiv_ops = {
     .get = param_get_uint,
 };
 module_param_cb(v100_hbm_ndiv, &v100_hbm_ndiv_ops, &v100_hbm_ndiv, 0644);
-MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 0=stock 877.5MHz safe across all silicon bins; opt-in 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 67=905MHz)");
+MODULE_PARM_DESC(v100_hbm_ndiv, "Opt-in GV100/V100 HBM2 PLL NDIV target at 13.5MHz/step (default 0=leave the clock as found, 877.5MHz on a Tesla V100; 65..82, e.g. 82=1107MHz +26%, 78=1053MHz +20%, 67=904.5MHz). Applied at module load; a later sysfs write is applied on the first 1 s tick with no GPU work and no new RM object. Raises need DRAM ECC on, an ECC error steps it down, the factory clock is restored on unload (SD-5492)");
 u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
 
 /* Opt-in compute instruction-level preemption (CILP) on GV100. 0 (default): the
@@ -480,6 +484,26 @@ static unsigned int p100_hbm_ndiv = 0;
 module_param(p100_hbm_ndiv, uint, 0644);
 MODULE_PARM_DESC(p100_hbm_ndiv, "Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 PLL NDIV target (default 0=stock 715.5MHz; range 45..66 at 13.5MHz/step; restored on teardown, #1 #170)");
 u32 nv_rs_p100_hbm_ndiv(void) { return READ_ONCE(p100_hbm_ndiv); }
+static unsigned int p4_gpc_ndiv = 0;
+module_param(p4_gpc_ndiv, uint, 0644);
+MODULE_PARM_DESC(p4_gpc_ndiv, "Opt-in Tesla P4 (GP104 10de:1bb3) core clock in open loop at the boot voltage: the GPC NAFLL NDIV under load (405/32 MHz per step, capped at 88 = 1113.75 MHz; XBAR and SYS follow at 97 and 90 percent), back to the VBIOS clocks at 80 C until 70 C, after idle_pstate_delay_s without load when idle_pstate=1, and at runtime stop; stock divergence SD-5499 (default 0 = VBIOS clocks, runtime-writable while the controller runs)");
+u32 nv_rs_p4_gpc_ndiv(void) { return READ_ONCE(p4_gpc_ndiv); }
+/* p4_gpc_ndiv, src/nvidia/kernel/adapter_start.rs (P4Clock): a clock line, or with `hex` a register and its word. */
+void nv_rs_p4_clock_log(struct nv_rs_pci *pci, const char *what, u32 first, u32 second, bool hex)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!what)
+        what = "";
+    if (dev) {
+        if (hex)
+            dev_info(dev, "%s 0x%08x 0x%08x\n", what, first, second);
+        else
+            dev_info(dev, "%s %u %d\n", what, first, (int)second);
+    } else {
+        pr_info("nvidia_rs: %s %u %u\n", what, first, second);
+    }
+}
 static char p100_hbm_ndiv_map[256] = "";
 module_param_string(p100_hbm_ndiv_map, p100_hbm_ndiv_map, sizeof(p100_hbm_ndiv_map), 0644);
 MODULE_PARM_DESC(p100_hbm_ndiv_map, "Optional per-PCI-BDF GP100 HBM2 NDIV overrides, e.g. '0000:01:00.0=58,02:00.0=0' (runtime-writable via sysfs, #1 #170)");
@@ -663,6 +687,15 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
         pr_warn("nvidia_rs: GV100 HBM2 clock: the PMU did not confirm the memory's precharge time; clock not changed, v100_hbm_ndiv=%u ignored until the next bring-up\n",
                 requested_ndiv);
         break;
+    case 11:
+        /* stock divergence SD-5492: no raise without DRAM ECC */
+        if (requested_ndiv)
+            pr_warn("nvidia_rs: GV100 HBM2 clock: DRAM ECC is off (0x9a050c bit 0); v100_hbm_ndiv=%u not applied at start, raises are refused until a bring-up with ECC on, a lower target is applied when the GPU is idle; left at %u.%u MHz\n",
+                    requested_ndiv, mhz, mhz_tenth);
+        else
+            pr_info("nvidia_rs: GV100 HBM2 clock: left at %u.%u MHz; DRAM ECC is off (0x9a050c bit 0), so v100_hbm_ndiv raises are refused until a bring-up with ECC on\n",
+                    mhz, mhz_tenth);
+        break;
     default:
         pr_warn("nvidia_rs: GV100 HBM2 clock: unexpected outcome %u (v100_hbm_ndiv=%u)\n",
                 outcome, requested_ndiv);
@@ -711,7 +744,7 @@ void nv_rs_hbm_clock_quiesce_abort_log(u32 gpu_id, u32 reason, u32 active_ndiv,
 }
 static unsigned int v100_p0_gpc_ndiv = 511;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
-MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 511=auto from VBIOS VPSTATE, capped at 172=1290MHz while NAFLL runs rigid open-loop SW_OVERRIDE_NDIV; explicit override e.g. 190=1425MHz or 204=1530MHz w/ PMU VOLT V/F scaling; 0=boot 555MHz)");
+MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 511=auto from VBIOS VPSTATE, capped at 172=1290MHz while NAFLL runs rigid open-loop SW_OVERRIDE_NDIV; explicit override e.g. 190=1425MHz or 204=1530MHz w/ PMU VOLT V/F scaling, above the VBIOS boost clock only with the V/F curve of the die or v100_p0_volt_uv; 0=boot 555MHz)");
 u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
 static char v100_p0_gpc_ndiv_map[256] = "";
 module_param_string(v100_p0_gpc_ndiv_map, v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map), 0644);
@@ -781,8 +814,13 @@ bool nv_rs_v100_power_balance(void) { return v100_power_balance; }
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 {
     if (stage == 28) {
-        pr_info("nvidia_rs: GV100 GPC voltage gpu=0x%08x: the V/F curve of this card is not used for the requested clock, because the driver has no speed fuse of this die from the PMU, or no curve that it knows; voltage and clock limits are those of every card\n",
-                gpu_id);
+        /* a: requested GPC NDIV, b: the highest NDIV it may run at, c: VBIOS boost clock in MHz (0: none), SD-5479. */
+        if (b < a)
+            pr_info("nvidia_rs: GV100 GPC voltage gpu=0x%08x: the V/F curve of this card is not used for the requested clock, because the driver has no speed fuse of this die from the PMU, or no curve that it knows; voltage limits are those of every card, and the requested %u MHz (NDIV %u) is limited to at most %u MHz (NDIV %u), the VBIOS boost clock of this card (%u MHz; 1290 MHz without one), before the power, thermal and rail limits. On a board with an INA3221, v100_pmu_power=1 lets the PMU give the fuse\n",
+                    gpu_id, a * 15 / 2, a, b * 15 / 2, b, c);
+        else
+            pr_info("nvidia_rs: GV100 GPC voltage gpu=0x%08x: the V/F curve of this card is not used for the requested clock, because the driver has no speed fuse of this die from the PMU, or no curve that it knows; voltage and clock limits are those of every card\n",
+                    gpu_id);
         return;
     }
     pr_info("nvidia_rs: GV100 PMU power gpu=0x%08x stage=%u a=0x%x b=0x%x c=0x%x\n",
@@ -1112,6 +1150,10 @@ static unsigned int gm107_gddr5_profile = 0;
 module_param(gm107_gddr5_profile, uint, 0444);
 MODULE_PARM_DESC(gm107_gddr5_profile, "Opt-in Quadro K2200 (10de:13ba/10de:1097) GDDR5 live sub-timing profile (0=stock default, 1=mild (reduces t0 toward 20 by up to 5 ticks and caps t1<=5), 2=tight, 3=aggressive; tRFC untouched, restored on teardown)");
 u32 nv_rs_gm107_gddr5_profile(void) { return gm107_gddr5_profile; }
+static unsigned int gp104_mclk_p0 = 0;
+module_param(gp104_mclk_p0, uint, 0444);
+MODULE_PARM_DESC(gp104_mclk_p0, "Opt-in Tesla P4 (10de:1bb3) GDDR5 memory-clock check (0=off default, 1=read-only snapshot and P0-switch preflight verdict at start and teardown, logged as bringup notes; writes no register)");
+u32 nv_rs_gp104_mclk_p0(void) { return gp104_mclk_p0; }
 static char gddr5x_timing_map[256] = "";
 module_param_string(gddr5x_timing_map, gddr5x_timing_map, sizeof(gddr5x_timing_map), 0644);
 MODULE_PARM_DESC(gddr5x_timing_map, "Optional per-PCI-BDF Pascal GDDR5X timing profile overrides, e.g. '0000:01:00.0=1,02:00.0=0' (runtime-writable via sysfs, #171)");

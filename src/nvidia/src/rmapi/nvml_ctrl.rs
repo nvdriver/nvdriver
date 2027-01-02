@@ -5771,6 +5771,9 @@ pub struct VbiosPowerTopology {
     pub ch_words: [[u32; 7]; 32],
     pub rel_meta: [[u8; 2]; 32],
     pub rel_param0: [u32; 32],
+    /// The rest of a regulator loss relationship (type 3): five coefficients after `rel_param0`, and
+    /// the type of the regulator.
+    pub rel_loss: [[u32; 6]; 32],
 }
 
 /// The two pairs of slope (20.12) and offset that change nothing, between no voltage and no parameters.
@@ -5785,6 +5788,7 @@ impl VbiosPowerTopology {
         ch_words: [NEUTRAL_CHANNEL_WORDS; 32],
         rel_meta: [[0xff, 0]; 32],
         rel_param0: [0; 32],
+        rel_loss: [[0; 6]; 32],
     };
 
     /// The channel whose power is that of the board.
@@ -6104,6 +6108,7 @@ pub fn reset_vbios_power_topology(out: &mut VbiosPowerTopology) {
         out.rel_meta[i][0] = 0xff;
         out.rel_meta[i][1] = 0;
         out.rel_param0[i] = 0;
+        out.rel_loss[i] = [0; 6];
     }
 }
 
@@ -6122,6 +6127,9 @@ pub fn copy_vbios_power_topology(dst: &mut VbiosPowerTopology, src: &VbiosPowerT
         }
         crate::le::idx::copy(&mut dst.rel_meta[i], &src.rel_meta[i]);
         dst.rel_param0[i] = src.rel_param0[i];
+        for (d, s) in dst.rel_loss[i].iter_mut().zip(src.rel_loss[i].iter()) {
+            *d = *s;
+        }
     }
 }
 
@@ -6240,16 +6248,24 @@ fn decode_power_topology(
     for i in 0..usize::from(recnt) {
         let r = rel_base + (i as u32) * resz;
         let [b0, target] = image.bytes(r)?;
-        let cls = if v1 { b0 & 0x0f } else { b0 };
+        let cls = b0 & 0x0f;
         if cls == 0 {
             continue;
         }
         // A target is a channel of the 32-bit mask.
-        if !(1..=3).contains(&cls) || target >= 32 {
+        if !(1..=if v1 { 3 } else { 4 }).contains(&cls) || target >= 32 {
             return Ok(None);
         }
         out.rel_meta[i] = [cls - 1, target];
         out.rel_param0[i] = image.u32(r + 2)?;
+        // The loss of a voltage regulator. Stock leaves the other values of a shorter row at 0.
+        if cls == 4 && resz >= 0x1b {
+            let (coefficients, regulator) = out.rel_loss[i].split_at_mut(5);
+            for (k, word) in coefficients.iter_mut().enumerate() {
+                *word = image.u32(r + 6 + 4 * k as u32)?;
+            }
+            regulator[0] = u32::from(image.u8(r + 0x1a)? & 7);
+        }
         out.masks[2] |= 1u32 << i;
     }
     add_board_power_channel(&mut image, out)?;
@@ -6373,6 +6389,13 @@ pub fn pmgr_pwr_monitor_info_with_topology(
                 put(params, off + 0x08, p0);
             } else if rm_type == 2 {
                 (params[off + 0x08], params[off + 0x09]) = (p0 as u8, ((p0 >> 8) & 1) as u8);
+            } else if rm_type == 3 {
+                let [coefficients @ .., regulator] = t.rel_loss[i];
+                params[off + 0x05] = regulator as u8;
+                put(params, off + 0x08, p0);
+                for (k, word) in coefficients.into_iter().enumerate() {
+                    put(params, off + 0x0c + 4 * k, word);
+                }
             }
         }
     }
@@ -14453,26 +14476,18 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
                 prom_u16(&mut rd32, eo + 7),
                 prom_u16(&mut rd32, eo + 9),
             ];
+            // A shunt above 100 mOhm (often 255 or 65535 mOhm) is that of an input that the board does not
+            // use: no channel of the Power Topology Table names it. It is one without a shunt here.
+            let limit = if use_fxp8_8 { 100 << 8 } else { 100 };
+            let shift = if use_fxp8_8 { 0 } else { 8 };
             let mut shunts_fxp8_8 = [0u16; 3];
-            let mut valid = true;
-            let mut c = 0usize;
-            while c < 3 {
-                let raw = raw_shunts[c];
-                if use_fxp8_8 {
-                    if raw > 100u16 << 8 {
-                        valid = false;
-                    }
-                    shunts_fxp8_8[c] = raw;
-                } else {
-                    if raw > 100 {
-                        valid = false;
-                    }
-                    shunts_fxp8_8[c] = raw.wrapping_shl(8);
+            for (shunt, raw) in shunts_fxp8_8.iter_mut().zip(raw_shunts) {
+                if raw <= limit {
+                    *shunt = raw << shift;
                 }
-                c += 1;
             }
             let has_nonzero = shunts_fxp8_8.iter().any(|&s| s > 0);
-            if valid && has_nonzero {
+            if has_nonzero {
                 return Some(VbiosIna3221 {
                     device: (idx - 1) as u8,
                     port,
@@ -20478,6 +20493,33 @@ pub(crate) mod tests {
             })
         );
 
+        // A GeForce GTX 980M (10de:1617) has 65535 mOhm for the input that it does not use, and a Quadro
+        // P2000 (10de:1c30) 255 mOhm. Such an input is one without a shunt.
+        for (row, shunts) in [
+            (
+                [
+                    0x01, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x05, 0x00, 0xff, 0xff, 0x07, 0x66,
+                    0x00, 0x60, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00,
+                ],
+                [0x0500, 0x0500, 0],
+            ),
+            (
+                [
+                    0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x05, 0x00, 0xff, 0x00, 0x05, 0x07, 0x54,
+                    0x00, 0x00, 0xcb, 0x00, 0x00, 0x00, 0x00, 0x00,
+                ],
+                [0x0500, 0, 0x0500],
+            ),
+        ] {
+            let mut other = prom;
+            other[0x408..0x41d].copy_from_slice(&row);
+            let found = read_prom_vbios_ina3221(prom_reader(&other)).unwrap();
+            assert_eq!(found.shunts_fxp8_8, shunts);
+            // A monitor with no usable input is not one.
+            other[0x40d..0x413].fill(0xff);
+            assert_eq!(read_prom_vbios_ina3221(prom_reader(&other)), None);
+        }
+
         // Bit 20 (`entry[2] & 0x10`) selects secondary port (`DCB_I2C_HDR[5]`).
         prom[0x245] = 0x01;
         prom[0x287] = 0x10;
@@ -23551,6 +23593,98 @@ pub(crate) mod tests {
         let mut t = std::boxed::Box::new(VbiosPowerTopology::EMPTY);
         try_read_prom_vbios_power_topology_into(false, try_prom_reader(rom), &mut t)
             .then(|| &*std::boxed::Box::leak(t))
+    }
+
+    /// The Power Topology Table 2.0 of a GeForce GTX 980M (`10de:1617`), with rows of 18 bytes: input 0
+    /// of the monitor is the whole board, input 1 the supply of the core, which is a part of it. The
+    /// board is channel 2, and channel 8 has the loss of the core regulator, with `loss` bytes in its
+    /// relationship.
+    fn gtx_980m_rom(loss: u8) -> std::vec::Vec<u8> {
+        use crate::le::idx::{copy, put_u32};
+        #[rustfmt::skip]
+        let rows: [[u8; 18]; 9] = [
+            [1, 0xfa, 0x00, 0x2d, 0x31, 1, 0x17, 0x10, 0, 0, 0xc3, 0xfe, 0xff, 0xff, 0, 0, 0, 0],
+            [1, 0xf6, 0x00, 0x2d, 0x31, 1, 0x17, 0x10, 0, 0, 0xc3, 0xfe, 0xff, 0xff, 0, 1, 0, 0],
+            [2, 0xf5, 0x00, 0x2d, 0x31, 1, 0x00, 0x10, 0, 0, 0xfa, 0, 0, 0, 0, 0, 0, 0],
+            [2, 0x01, 0x40, 0x42, 0x0f, 0, 0x1e, 0x0d, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0],
+            [0; 18], [0; 18], [0; 18],
+            [2, 0xf6, 0, 0, 0, 0, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0],
+            [2, 0x01, 0, 0, 0, 0, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 7, 7, 0, 0],
+        ];
+        let mut rom = gm107_topology_rom();
+        rom[0x400..0x800].fill(0);
+        copy(&mut rom[0x400..0x406], &[0x20, 6, 18, 9, loss, 8]);
+        copy(&mut rom[0x406..][..9 * 18], rows.as_flattened());
+        let relationships = 0x406 + 9 * 18;
+        for (i, source) in [(0, 0), (1, 1)] {
+            let at = relationships + i * usize::from(loss);
+            copy(&mut rom[at..at + 6], &[1, source, 0, 0x10, 0, 0]);
+        }
+        let at = relationships + 7 * usize::from(loss);
+        copy(&mut rom[at..at + 2], &[4, 7]);
+        for (k, word) in [-41_853_308i32, 860_597, 221, -119, 176, 11]
+            .into_iter()
+            .enumerate()
+            .take(if loss < 27 { 1 } else { 6 })
+        {
+            put_u32(&mut rom, at + 2 + 4 * k, word as u32);
+        }
+        rom
+    }
+
+    /// The expected powers are those of a separate calculator, which was compared with the PMU firmware
+    /// of stock 580.178.04.
+    #[test]
+    fn a_regulator_loss_does_not_hide_the_board_power() {
+        let t = topology_of(&gtx_980m_rom(27)).unwrap();
+        let inputs = inputs_2([
+            (60_000, 3000, 20_000),
+            (40_000, 2000, 20_000),
+            (0, 0, 20_000),
+        ]);
+        let channels = [0, 1, 2, 3, 7, 8].map(|c| t.channel_power_mw(c, &inputs));
+        let known = [54_000, 33_880, 59_000, 27_780, 33_880].map(Some);
+        assert_eq!((&channels[..5], channels[5]), (&known[..], None));
+        // Without the table the board had the sum of the inputs.
+        assert_eq!(BoardPower::from_inputs(100_000, inputs, Some(t)).mw, 59_000);
+    }
+
+    /// Stock (`_nv013045rm`, `_nv058589rm`) has the type of the regulator at `+5` of the record and six
+    /// coefficients from `+8`. A relationship row of less than 27 bytes has only the first one.
+    #[test]
+    fn a_regulator_loss_is_in_the_monitor_info_as_in_stock() {
+        for (size, regulator, last) in [
+            (27, 5, [860_597, 221, -119, 176, 11]),
+            (46, 5, [860_597, 221, -119, 176, 11]),
+            (26, 0, [0; 5]),
+        ] {
+            let mut rom = gtx_980m_rom(size);
+            let at = 0x406 + 9 * 18 + 7 * usize::from(size);
+            // The four high bits of the first byte have no meaning.
+            (rom[at], rom[at + 26]) = (0x94, 0xfd);
+            let t = topology_of(&rom).unwrap();
+            let mut params = std::vec![0xa5u8; 11_680];
+            pmgr_pwr_monitor_info_with_topology(Some(t), &mut params);
+            assert_eq!(crate::le::idx::u32(&params, 0x279c), 0x83);
+            let record = &params[0x27a0 + 7 * 0x30..][..0x30];
+            assert_eq!(record[..8], [3, 7, 0, 0, 0, regulator, 0, 0]);
+            let words = core::array::from_fn(|k| crate::le::idx::u32(record, 8 + 4 * k) as i32);
+            let [a, b, c, d, e] = last;
+            assert_eq!(words, [-41_853_308, a, b, c, d, e, 0, 0, 0, 0], "{size}");
+
+            let mut copied = VbiosPowerTopology::EMPTY;
+            copy_vbios_power_topology(&mut copied, t);
+            assert_eq!(&copied, t);
+            reset_vbios_power_topology(&mut copied);
+            assert_eq!(copied, VbiosPowerTopology::EMPTY);
+        }
+    }
+
+    #[test]
+    fn a_power_topology_1_has_no_regulator_loss() {
+        let mut rom = gm107_topology_rom();
+        rom[0x406 + 15 * 18] = 4;
+        assert!(topology_of(&rom).is_none());
     }
 
     fn nonzero_words(reply: &[u8]) -> std::vec::Vec<(usize, u32)> {
