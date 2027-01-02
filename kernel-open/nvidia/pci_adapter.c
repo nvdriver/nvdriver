@@ -952,16 +952,19 @@ static int nv_rs_pci_write_mrrs(struct pci_dev *pdev, int target_mrrs,
 /*
  * Restore PCI_EXP_DEVCTL_READRQ directly instead of calling pcie_set_readrq()
  * so a baseline above MPS (e.g. 512 with MPS=256) is never clamped down to MPS
- * on rollback or release.
+ * on rollback or release. The optional readback receives the MRRS read after the
+ * write, or a negative errno when that read failed.
  */
 static int nv_rs_pci_restore_mrrs_value(struct pci_dev *pdev, int saved_mrrs,
-                                        bool terminal)
+                                        bool terminal, int *readback)
 {
     int rc = nv_rs_pci_write_mrrs(pdev, saved_mrrs, NULL);
     int rb;
 
     (void)terminal;
     rb = nv_rs_pci_read_mrrs(pdev);
+    if (readback)
+        *readback = rb;
     if (rc != 0 || rb != saved_mrrs) {
         dev_warn(&pdev->dev,
                  "nvidia_rs: failed to restore PCIe MaxReadReqSize to %d bytes (rc=%d, readback=%d); %s\n",
@@ -1022,7 +1025,7 @@ void nv_rs_pci_mrrs_exit(void)
             } else if (head->saved_mrrs > 0 &&
                        nv_rs_pci_pending_mrrs_matches(pdev, head->left_mrrs) ==
                            NV_RS_PENDING_MATCH) {
-                int rc = nv_rs_pci_restore_mrrs_value(pdev, head->saved_mrrs, true);
+                int rc = nv_rs_pci_restore_mrrs_value(pdev, head->saved_mrrs, true, NULL);
                 if (rc == 0)
                     dev_info(&pdev->dev,
                              "nvidia_rs: restored deferred PCIe MaxReadReqSize=%d on module unload\n",
@@ -1082,6 +1085,35 @@ static struct nv_rs_mrrs_pending *nv_rs_pci_ensure_mrrs_slot(struct nv_rs_pci *p
     return p->mrrs_pending_slot;
 }
 
+/* Record the baseline that release must restore and the last verified device MRRS. */
+static void nv_rs_pci_retain_mrrs(struct nv_rs_pci *p, int saved_mrrs,
+                                  int applied_mrrs, bool reopen_unverified)
+{
+    p->saved_mrrs = saved_mrrs;
+    p->applied_mrrs = applied_mrrs;
+    p->mrrs_changed = true;
+    p->mrrs_reopen_unverified = reopen_unverified;
+}
+
+static void nv_rs_pci_clear_mrrs(struct nv_rs_pci *p)
+{
+    p->saved_mrrs = 0;
+    p->applied_mrrs = 0;
+    p->mrrs_changed = false;
+    p->mrrs_reopen_unverified = false;
+}
+
+/* Restore a deferred baseline now, or keep it on the lease when that fails. */
+static int nv_rs_pci_restore_or_retain_mrrs(struct nv_rs_pci *p, int saved_mrrs,
+                                            int left_mrrs)
+{
+    int rc = nv_rs_pci_restore_mrrs_value(p->pdev, saved_mrrs, false, NULL);
+
+    if (rc != 0)
+        nv_rs_pci_retain_mrrs(p, saved_mrrs, left_mrrs, false);
+    return rc;
+}
+
 static void nv_rs_pci_configure_mrrs(struct nv_rs_pci *p)
 {
     struct pci_dev *pdev = p->pdev;
@@ -1102,40 +1134,27 @@ static void nv_rs_pci_configure_mrrs(struct nv_rs_pci *p)
         p->mrrs_pending_slot = kzalloc(sizeof(*p->mrrs_pending_slot), GFP_KERNEL);
     }
     if (!pci_is_pcie(pdev) || pci_dev_is_disconnected(pdev)) {
-        if (has_pending) {
-            p->saved_mrrs = pending->saved_mrrs;
-            p->applied_mrrs = pending->left_mrrs;
-            p->mrrs_changed = true;
-            p->mrrs_reopen_unverified = true;
-        }
+        if (has_pending)
+            nv_rs_pci_retain_mrrs(p, pending->saved_mrrs, pending->left_mrrs, true);
         goto out;
     }
     if (has_pending) {
         enum nv_rs_pci_pending_match m =
             nv_rs_pci_pending_mrrs_matches(pdev, pending->left_mrrs);
         if (m == NV_RS_PENDING_READ_ERR) {
-            p->saved_mrrs = pending->saved_mrrs;
-            p->applied_mrrs = pending->left_mrrs;
-            p->mrrs_changed = true;
-            p->mrrs_reopen_unverified = true;
+            nv_rs_pci_retain_mrrs(p, pending->saved_mrrs, pending->left_mrrs, true);
             goto out;
         }
         if (m == NV_RS_PENDING_MISMATCH)
             has_pending = false;
     }
     if (req == 0u || !nv_rs_valid_mrrs_or_zero(req)) {
-        if (has_pending) {
-            if (nv_rs_pci_restore_mrrs_value(pdev, pending->saved_mrrs, false) != 0) {
-                p->saved_mrrs = pending->saved_mrrs;
-                p->applied_mrrs = pending->left_mrrs;
-                p->mrrs_changed = true;
-                p->mrrs_reopen_unverified = false;
-            } else {
-                dev_info(&pdev->dev,
-                         "nvidia_rs: restored deferred PCIe MaxReadReqSize=%d bytes\n",
-                         pending->saved_mrrs);
-            }
-        }
+        if (has_pending &&
+            nv_rs_pci_restore_or_retain_mrrs(p, pending->saved_mrrs,
+                                             pending->left_mrrs) == 0)
+            dev_info(&pdev->dev,
+                     "nvidia_rs: restored deferred PCIe MaxReadReqSize=%d bytes\n",
+                     pending->saved_mrrs);
         goto out;
     }
     if (!has_pending && !nv_rs_pci_ensure_mrrs_slot(p)) {
@@ -1154,12 +1173,8 @@ static void nv_rs_pci_configure_mrrs(struct nv_rs_pci *p)
     if (cur <= 0)
         goto out;
     if ((u32)cur == req) {
-        if (has_pending && nv_rs_pci_restore_mrrs_value(pdev, cur, false) != 0) {
-            p->saved_mrrs = cur;
-            p->applied_mrrs = pending->left_mrrs;
-            p->mrrs_changed = true;
-            p->mrrs_reopen_unverified = false;
-        }
+        if (has_pending)
+            (void)nv_rs_pci_restore_or_retain_mrrs(p, cur, pending->left_mrrs);
         goto out;
     }
 #if defined(NV_RS_HAVE_PCI_HOST_BRIDGE_NO_INC_MRRS) || \
@@ -1180,12 +1195,8 @@ static void nv_rs_pci_configure_mrrs(struct nv_rs_pci *p)
                 dev_warn(&pdev->dev,
                          "nvidia_rs: skipping PCIe MaxReadReqSize increase %d -> %u bytes (host bridge forbids increasing MRRS)\n",
                          cur, req);
-            if (has_pending && nv_rs_pci_restore_mrrs_value(pdev, cur, false) != 0) {
-                p->saved_mrrs = cur;
-                p->applied_mrrs = pending->left_mrrs;
-                p->mrrs_changed = true;
-                p->mrrs_reopen_unverified = false;
-            }
+            if (has_pending)
+                (void)nv_rs_pci_restore_or_retain_mrrs(p, cur, pending->left_mrrs);
             goto out;
         }
     }
@@ -1197,10 +1208,7 @@ static void nv_rs_pci_configure_mrrs(struct nv_rs_pci *p)
             rc = nv_rs_pci_read_devctl(pdev, &devctl);
             if (rc != 0) {
                 if (has_pending) {
-                    p->saved_mrrs = cur;
-                    p->applied_mrrs = pending->left_mrrs;
-                    p->mrrs_changed = true;
-                    p->mrrs_reopen_unverified = false;
+                    nv_rs_pci_retain_mrrs(p, cur, pending->left_mrrs, false);
                     dev_warn(&pdev->dev,
                              "nvidia_rs: skipping PCIe MaxReadReqSize %d -> %u (DevCtl read failed for MPS check, rc=%d); retaining baseline\n",
                              cur, req, rc);
@@ -1218,12 +1226,8 @@ static void nv_rs_pci_configure_mrrs(struct nv_rs_pci *p)
             dev_warn(&pdev->dev,
                      "nvidia_rs: skipping PCIe MaxReadReqSize %d -> %u bytes (exceeds MPS=%d in PCIE_BUS_PERFORMANCE mode)\n",
                      cur, req, mps);
-            if (has_pending && nv_rs_pci_restore_mrrs_value(pdev, cur, false) != 0) {
-                p->saved_mrrs = cur;
-                p->applied_mrrs = pending->left_mrrs;
-                p->mrrs_changed = true;
-                p->mrrs_reopen_unverified = false;
-            }
+            if (has_pending)
+                (void)nv_rs_pci_restore_or_retain_mrrs(p, cur, pending->left_mrrs);
             goto out;
         }
     }
@@ -1233,10 +1237,7 @@ static void nv_rs_pci_configure_mrrs(struct nv_rs_pci *p)
         rc = nv_rs_pci_write_mrrs(pdev, (int)req, &wrote);
         if (!wrote) {
             if (has_pending) {
-                p->saved_mrrs = cur;
-                p->applied_mrrs = pending->left_mrrs;
-                p->mrrs_changed = true;
-                p->mrrs_reopen_unverified = false;
+                nv_rs_pci_retain_mrrs(p, cur, pending->left_mrrs, false);
                 dev_warn(&pdev->dev,
                          "nvidia_rs: skipping PCIe MaxReadReqSize %d -> %u (DevCtl read failed, rc=%d); retaining baseline\n",
                          cur, req, rc);
@@ -1251,25 +1252,25 @@ static void nv_rs_pci_configure_mrrs(struct nv_rs_pci *p)
     if (rc == 0)
         verified = nv_rs_pci_read_mrrs(pdev);
     if (verified == (int)req) {
-        p->saved_mrrs = cur;
-        p->applied_mrrs = (int)req;
-        p->mrrs_changed = true;
-        p->mrrs_reopen_unverified = false;
+        nv_rs_pci_retain_mrrs(p, cur, (int)req, false);
         dev_info(&pdev->dev, "nvidia_rs: set PCIe MaxReadReqSize %d -> %u bytes\n",
                  cur, req);
     } else {
-        int rb_rc = nv_rs_pci_restore_mrrs_value(pdev, cur, false);
+        int restore_rb = 0;
+        int rb_rc = nv_rs_pci_restore_mrrs_value(pdev, cur, false, &restore_rb);
 
         /* rb_rc == 0 means the rollback was already verified by readback. */
         if (rb_rc != 0) {
             int rb_val = nv_rs_pci_read_mrrs(pdev);
 
-            p->saved_mrrs = cur;
             /* Keep only a value read back from the device: the latest readback, else the
-             * one taken after the write. 0 marks it as unknown, never the requested size. */
-            p->applied_mrrs = rb_val > 0 ? rb_val : (verified > 0 ? verified : 0);
-            p->mrrs_changed = true;
-            p->mrrs_reopen_unverified = false;
+             * rollback's own, else the one taken after the write. 0 marks it as unknown,
+             * never the requested size. */
+            if (rb_val <= 0)
+                rb_val = restore_rb;
+            nv_rs_pci_retain_mrrs(p, cur,
+                                  rb_val > 0 ? rb_val : (verified > 0 ? verified : 0),
+                                  false);
             dev_warn(&pdev->dev,
                      "nvidia_rs: failed to set PCIe MaxReadReqSize %d -> %u (rc=%d) and rollback failed (rb_rc=%d, cur=%d); retaining baseline for restore\n",
                      cur, req, rc, rb_rc, rb_val);
@@ -1299,10 +1300,7 @@ static int nv_rs_pci_restore_mrrs(struct nv_rs_pci *p)
     if (READ_ONCE(p->pcie_mrrs_removed) || pci_dev_is_disconnected(p->pdev))
         return 0;
     if (p->saved_mrrs <= 0) {
-        p->mrrs_changed = false;
-        p->mrrs_reopen_unverified = false;
-        p->saved_mrrs = 0;
-        p->applied_mrrs = 0;
+        nv_rs_pci_clear_mrrs(p);
         return 0;
     }
     if (p->mrrs_reopen_unverified) {
@@ -1311,20 +1309,14 @@ static int nv_rs_pci_restore_mrrs(struct nv_rs_pci *p)
         if (m == NV_RS_PENDING_READ_ERR)
             return -EIO;
         if (m == NV_RS_PENDING_MISMATCH) {
-            p->saved_mrrs = 0;
-            p->applied_mrrs = 0;
-            p->mrrs_changed = false;
-            p->mrrs_reopen_unverified = false;
+            nv_rs_pci_clear_mrrs(p);
             return 0;
         }
     }
-    rc = nv_rs_pci_restore_mrrs_value(p->pdev, p->saved_mrrs, false);
+    rc = nv_rs_pci_restore_mrrs_value(p->pdev, p->saved_mrrs, false, NULL);
     if (rc != 0)
         return rc;
-    p->saved_mrrs = 0;
-    p->applied_mrrs = 0;
-    p->mrrs_changed = false;
-    p->mrrs_reopen_unverified = false;
+    nv_rs_pci_clear_mrrs(p);
     return 0;
 }
 
@@ -1376,10 +1368,7 @@ static void nv_rs_pci_teardown_mrrs(struct nv_rs_pci *p)
         nv_rs_pci_mrrs_pending_drop(nv_rs_pci_mrrs_pending_take(p->pdev));
     }
     kfree(slot);
-    p->saved_mrrs = 0;
-    p->applied_mrrs = 0;
-    p->mrrs_changed = false;
-    p->mrrs_reopen_unverified = false;
+    nv_rs_pci_clear_mrrs(p);
 }
 
 /* Track the old lease until its BAR0 claim is released. */

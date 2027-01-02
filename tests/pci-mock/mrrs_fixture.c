@@ -272,6 +272,24 @@ int main(void)
     nv_rs_pci_mrrs_exit();
     CHECK(p.mrrs_bytes == 512 && mrrs_pending_head == NULL);
 
+    /* 14b. Only the rollback's internal readback succeeds: its value (4096) is kept when the
+     * caller's re-read fails, so the deferred restore is not lost. */
+    pcie_mrrs = 4096;
+    p = base_pcie_gpu();
+    p.mrrs_read_fail_at = 3;   /* verification read fails */
+    p.mrrs_all_ones_at = 4;    /* rollback pre-write read rejected, so no rollback write */
+    p.mrrs_read_fail_from = 6; /* #5 rollback readback succeeds, the re-read fails */
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(p.mrrs_sets == 1 && p.mrrs_bytes == 4096);
+    CHECK(lease->mrrs_changed && lease->saved_mrrs == 512 && lease->applied_mrrs == 4096);
+    nv_rs_pci_put(lease);
+    CHECK(mrrs_pending_head != NULL && mrrs_pending_head->saved_mrrs == 512 &&
+          mrrs_pending_head->left_mrrs == 4096);
+    p.mrrs_read_fail_from = 0;
+    p.driver = NULL;
+    nv_rs_pci_mrrs_exit();
+    CHECK(p.mrrs_bytes == 512 && mrrs_pending_head == NULL);
+
     /* 15. Deferred entry with left_mrrs == 0 never overwrites current MRRS. */
     pcie_mrrs = 0;
     p = base_pcie_gpu();
@@ -315,10 +333,11 @@ int main(void)
     pcie_mrrs = 4096;
     p = base_pcie_gpu();
     p.mrrs_set_error = -5;
-    p.mrrs_read_fail_at = 5; /* both writes error; the readback after the failed rollback fails */
+    p.mrrs_read_fail_from = 4; /* both writes error; both readbacks after the rollback fail */
     CHECK(!nv_rs_pci_open(&p, &lease));
     CHECK(lease->mrrs_changed && lease->saved_mrrs == 512 && lease->applied_mrrs == 0);
     p.mrrs_set_error = 0;
+    p.mrrs_read_fail_from = 0;
     p.driver = &other;
     p.mrrs_bytes = 1024;
     {
