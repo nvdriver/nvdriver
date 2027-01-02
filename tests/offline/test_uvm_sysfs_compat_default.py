@@ -6,7 +6,8 @@ the user to pass uvm_sysfs_compat=1; the parameter stays as an opt-out (=0).
 
 Under the same condition /dev/nvidia-rs-uvm is minor 0 of a two-minor region "nvidia-uvm", as stock's
 uvm_chardev_create makes it: NVML and libcuda compare /dev/nvidia-uvm with that major in /proc/devices and start the
-setuid nvidia-modprobe when it does not match. In every other case, and when a step fails, it is a misc device.
+setuid nvidia-modprobe when it does not match. In every other case, and when a minor-0 step fails, it is a misc device.
+A failed minor-1 step leaves minor 0 as the character device.
 
 The fixture compiles the nv_rs_uvm_node_init() and character device code as written from
 kernel-open/nvidia/uvm_node.c, and nv_rs_devnode_class() from rmapi_node.c, against mock
@@ -214,9 +215,11 @@ int main(int argc, char **argv)
     printf("rc=%%d linked=%%d calls=%%d param=%%d mode=0o%%o\n", rc,
            (int)nv_rs_sysfs_nvidia_uvm_linked, fixture_link_calls, (int)uvm_sysfs_compat,
            (unsigned int)nv_rs_uvm_device.mode);
-    /* Both minors or the misc fallback, and a failed step leaves nothing behind. */
-    assert(live == (nv_rs_uvm_chardev ? (REGION | CDEV | DEVICE | TOOLS_CDEV | TOOLS_DEVICE) : 0));
-    assert((nv_rs_uvm_chardev != NULL) == (nv_rs_uvm_tools_chardev != NULL));
+    /* Minor 0 or the misc fallback; minor 1 only on top of minor 0. A failed step leaves nothing behind. */
+    const unsigned int tools = TOOLS_CDEV | TOOLS_DEVICE;
+    assert((live & ~tools) == (nv_rs_uvm_chardev ? (REGION | CDEV | DEVICE) : 0));
+    assert((live & tools) == (nv_rs_uvm_tools_chardev ? tools : 0));
+    assert(nv_rs_uvm_chardev || !nv_rs_uvm_tools_chardev);
     printf("chardev=%%d misc=%%d\n", nv_rs_uvm_chardev != NULL, fixture_misc_calls);
     if (nv_rs_uvm_chardev) {
         nv_rs_uvm_chardev_destroy();
@@ -302,7 +305,7 @@ class UvmSysfsCompatDefault(unittest.TestCase):
         self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 1, "param": 1, "mode": 0o600, "chardev": 1, "misc": 0})
 
     def test_failed_character_device_falls_back_to_the_misc_device(self):
-        for fail_step, step in enumerate(("class", "region", "cdev", "device", "tools_cdev", "tools_device"), 1):
+        for fail_step, step in enumerate(("class", "region", "cdev", "device"), 1):
             with self.subTest(step=step):
                 state = self.run_init(owns=1, fail_step=fail_step)
                 self.assertEqual(state, {"rc": 0, "linked": 1, "calls": 1, "param": 1, "mode": 0o600,
@@ -310,6 +313,16 @@ class UvmSysfsCompatDefault(unittest.TestCase):
                 state = self.run_init(owns=1, fail_step=fail_step, misc_result=-16)
                 self.assertEqual(state, {"rc": -16, "linked": 0, "calls": 0, "param": 1, "mode": 0o600,
                                          "chardev": 0, "misc": 1})
+
+    def test_failed_tools_node_keeps_minor_zero_served(self):
+        for fail_step, step in enumerate(("tools_cdev", "tools_device"), 5):
+            with self.subTest(step=step):
+                state = self.run_init(owns=1, fail_step=fail_step)
+                self.assertEqual(state, {"rc": 0, "linked": 1, "calls": 1, "param": 1, "mode": 0o600,
+                                         "chardev": 1, "misc": 0})
+                state = self.run_init(owns=1, fail_step=fail_step, misc_result=-16)
+                self.assertEqual(state, {"rc": 0, "linked": 1, "calls": 1, "param": 1, "mode": 0o600,
+                                         "chardev": 1, "misc": 0})
 
     def test_scripts_know_the_node_in_both_subsystems(self):
         for name in ("tools/install_desktop_boot.sh", "packaging/arch/62-nvdriver-dev.rules"):
