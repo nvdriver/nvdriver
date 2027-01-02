@@ -2138,8 +2138,8 @@ impl ReplayableFaultRing {
 
         loop {
             let mut unconfirmed = false;
-            // Packets the GPU wrote past `cached_get` that no fetch has read yet (an error counts as unread). A global cancel
-            // would end their accesses too, and their identities would not be queued.
+            // Packets the GPU wrote past `cached_get` that no fetch has read yet (an error counts as unread).
+            // A global cancel would end their accesses too, and their identities would not be queued.
             let unread = confirmed && self.unread_put(io).map_or(true, |put| put.is_some());
             for fault in &scratch[..fetched.coalesced_count] {
                 // An entry scrubbed by `invalidate_unread_ring_inst`: its channel is gone, so the GPU
@@ -4168,9 +4168,9 @@ mod tests {
 
     /// A drain whose only failure is the GET sync after its refetch finishes on the success path (the companion of
     /// [`a_drain_a_fetch_interrupts_still_owes_its_cancel_on_the_next_pass`], whose cursor read fails too). The fetch
-    /// defers the failed GET write (`pending_get_sync`); the drain compares PUT with `cached_get`, so it reads nothing
-    /// more, the cancel goes out with the carried identities and the fatal one queued, and the owed GET write is
-    /// retried before the pass returns.
+    /// defers the failed GET write (`pending_get_sync`); the cancel goes out with the carried identities and the fatal
+    /// one queued, and the owed GET write is retried before the pass returns. It pins that path, not the `cached_get`
+    /// comparison: the hardware GET comparison would also pass here, its extra fetch reading and writing nothing.
     #[test]
     fn a_drain_whose_get_sync_fails_once_still_cancels_and_syncs_get() {
         let bad = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
@@ -4233,10 +4233,28 @@ mod tests {
     /// cancellation once and hands every held identity to recovery.
     #[test]
     fn a_drain_a_fetch_interrupts_still_owes_its_cancel_on_the_next_pass() {
-        /// [`RefaultGpu`] whose GET sync to slot `fail_get_at` fails over BAR0, after which GET reads fail too.
+        interrupted_drain_owes_its_cancel(false);
+    }
+
+    /// [`a_drain_a_fetch_interrupts_still_owes_its_cancel_on_the_next_pass`] with the drain interrupted by its own fetch
+    /// instead of a failed cursor read: the failed GET sync leaves PUT one slot past `cached_get`, on a packet the GPU
+    /// has not finished writing, with the overflow flag set. The drain reads on, its fetch reads nothing, and the GET
+    /// write that clears the overflow fails.
+    #[test]
+    fn a_drain_whose_own_fetch_fails_its_get_write_still_owes_its_cancel() {
+        interrupted_drain_owes_its_cancel(true);
+    }
+
+    /// The body of the two interrupted-drain tests. `put_moves`: the failed GET sync moves PUT one slot on (the drain's
+    /// fetch then fails its own GET write) rather than failing the GET reads that follow.
+    fn interrupted_drain_owes_its_cancel(put_moves: bool) {
+        /// [`RefaultGpu`] whose GET sync to slot `fail_get_at` fails over BAR0, after which GET reads fail too, or, with
+        /// `put_moves`, PUT moves one slot on.
         struct InterruptedDrainGpu {
             inner: RefaultGpu,
             fail_get_at: u32,
+            put_moves: bool,
+            put_at_failure: Option<u32>,
         }
 
         impl RegisterIo for InterruptedDrainGpu {
@@ -4246,8 +4264,16 @@ mod tests {
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
                 if offset == FAULT_BUFFER_GET && (value & PTR_MASK) == self.fail_get_at {
                     // The MMU reports the ring overflowed while the driver could not sync GET.
-                    self.inner.inner.put |= PUT_OVERFLOW;
-                    self.inner.inner.fail_get_read = true;
+                    let put = self.inner.inner.put & PTR_MASK;
+                    if self.put_moves {
+                        if self.put_at_failure.is_none() {
+                            self.inner.inner.put = ((put + 1) % 8) | PUT_OVERFLOW;
+                        }
+                    } else {
+                        self.inner.inner.put |= PUT_OVERFLOW;
+                        self.inner.inner.fail_get_read = true;
+                    }
+                    self.put_at_failure.get_or_insert(put);
                     return Err(NvStatus(0x65));
                 }
                 self.inner.write32(offset, value)
@@ -4278,6 +4304,8 @@ mod tests {
             },
             // The GET sync after the drain's refetch fails.
             fail_get_at: 5,
+            put_moves,
+            put_at_failure: None,
         };
         let mut ring_state = ReplayableFaultRing::new();
         ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
@@ -4298,10 +4326,15 @@ mod tests {
         let mut mapper = OneLivePage;
 
         // The drain's refetch consumes the fatal packet, then the interrupted GET sync and the failed
-        // cursor read leave the drain with the fatal identity queued and nothing to cancel it with.
+        // cursor read (or the failed GET write of the fetch that follows) leave the drain with the
+        // fatal identity queued and nothing to cancel it with.
         assert_eq!(
             ring_state.service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper),
-            Err(INVALID_STATE)
+            Err(if put_moves {
+                NvStatus(0x65)
+            } else {
+                INVALID_STATE
+            })
         );
         assert!(
             ring_state.pending_cancel_global,
@@ -4334,6 +4367,8 @@ mod tests {
         // obligation, not recomputed by a later retry that finds the carry empty.
         gpu.fail_get_at = u32::MAX;
         gpu.inner.inner.fail_get_read = false;
+        // Both variants retry from the same ring: PUT back on the slot after the fatal packet.
+        gpu.inner.inner.put = gpu.put_at_failure.expect("the GET sync never failed") | PUT_OVERFLOW;
         gpu.inner.inner.inv_status = 0x0000_8000; // FIFO stalled: the replay times out
         assert!(ring_state
             .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
