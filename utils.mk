@@ -18,7 +18,7 @@ nv_rs_shell_quote = '$(subst ','"'"',$(1))'
 # "$$@" command, where the tool actually runs. It lives here, not in the top
 # Makefile, because src/nvidia/Makefile includes utils.mk and dispatches its
 # LD/OBJCOPY overrides through it too.
-nv_rs_tool_dispatch = nv_rs_tool=$(call nv_rs_shell_quote,$($(1))) && { if [ -x "$$nv_rs_tool" ]; then set -- "$$nv_rs_tool"; else eval "set -- $$nv_rs_tool"; fi; }
+nv_rs_tool_dispatch = nv_rs_tool=$(call nv_rs_shell_quote,$($(1))) && { if [ -x "$$nv_rs_tool" ]; then set -- "$$nv_rs_tool"; else eval "set -- $$nv_rs_tool"; fi; } && { nv_rs_key=$${1%%=*}; if [ "$$nv_rs_key" != "$$1" ] && [ ! -x "$$nv_rs_tool" ] && printf "%s\n" "$$nv_rs_key" | grep -qE '^[a-zA-Z_][a-zA-Z0-9_]*$$'; then set -- env "$$@"; fi; }
 # Backslash-escape spaces so a path stays one word where GNU make splits on
 # whitespace (include directives, rule targets, prerequisites). Repeated on
 # purpose: the top-level Makefile and src/nvidia/Makefile must define it before

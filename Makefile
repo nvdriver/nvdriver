@@ -1,4 +1,9 @@
-ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+# Like guest_rust.mk, resolve the final makefile as a single path before
+# utils.mk is available. Drop any MAKEFILES preloads first.
+nv_rs_boot_quote = '$(subst ','"'"',$(1))'
+ROOT := $(shell v=$(call nv_rs_boot_quote,$(MAKEFILE_LIST)); \
+	until [ -f "$$v" ]; do t="$${v#* }"; [ "$$t" != "$$v" ] || break; v="$$t"; done; \
+	CDPATH= cd -- "$$(dirname -- "$$v")" && pwd -P)
 # GNU make splits include directives, rule targets and prerequisites on plain
 # whitespace and does not strip quotes there, so those contexts need a path
 # whose spaces are backslash-escaped: a repository under a directory such as
@@ -144,7 +149,8 @@ clean:
 	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)/uvm_bridge" clean
 	$(MAKE) -C "$(KERNEL_OUTPUT)" $(if $(LLVM),LLVM=$(LLVM)) M="$(NV_RS_KBUILD_M)" clean
 	$(MAKE) -C "$(ROOT)/src/nvidia" clean
-	$(nv_rs_without_kbuild_m) || sh "$(ROOT)/tools/kbuild_m.sh" unsync "$(NV_RS_KBUILD_M)" "$(ROOT)/kernel-open"
+	# Refresh after kbuild has unlinked the old output links.
+	$(nv_rs_without_kbuild_m) || { m=$$(sh "$(ROOT)/tools/kbuild_m.sh" mirror "$(ROOT)/kernel-open" uvm_bridge modeset_bridge) && sh "$(ROOT)/tools/kbuild_m.sh" unsync "$$m" "$(ROOT)/kernel-open"; }
 help:
 	@echo "make modules: build the nvidia_rs kernel module"
 	@echo "make uvm-bridge: build nvidia_rs and the nvidia_rs_uvm_bridge module"

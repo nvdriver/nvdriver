@@ -217,6 +217,19 @@ mirror)
 		fi
 	fi
 
+	# Snapshot legacy outputs before linking them. Only a file actually
+	# linked by this mirror can qualify for first publication after a move.
+	remember_output() {
+		case ${2##*/} in
+		Module.symvers|modules.order|*.ko|*.o|*.mod|*.mod.c|*.mod.S|.*.cmd|.*.d|*.symtypes|*.ko.*|*.o.thinlto.bc) ;;
+		*) return ;;
+		esac
+		[ -f "$1" ] && [ ! -L "$1" ] || return 0
+		[ ! -L "$dst/$manifest" ] || exit 1
+		sum=$(cksum <"$1")
+		printf '%s\t%s\n' "${sum%% *}" "$2" >>"$dst/$manifest"
+	}
+
 	# Both loops leave out paths the manifest records: those are copies an
 	# earlier sync published, not sources. A recreated mirror that linked
 	# them would let kbuild write through the link into the real file, whose
@@ -251,6 +264,7 @@ mirror)
 				if [ -e "$dst/$name/$sname" ] || is_recorded "$src" "$name/$sname"; then
 					continue
 				fi
+				remember_output "$sub" "$name/$sname"
 				link_entry "$sub" "$dst/$name/$sname"
 			done
 			continue
@@ -261,6 +275,8 @@ mirror)
 		if [ -e "$dst/$name" ] || is_recorded "$src" "$name"; then
 			continue
 		fi
+		[ "$name" != "$manifest" ] && [ "$name" != .kbuild-unsync-keep ] || continue
+		remember_output "$entry" "$name"
 		link_entry "$entry" "$dst/$name"
 	done
 
@@ -346,7 +362,7 @@ sync)
 	collisions=$(cd "$dst" && find "$scan_root" -type f ! -name "$manifest" "$@" | sed 's|^\./||' | while IFS= read -r rel; do
 		if [ -L "$real/$rel" ] \
 			|| { [ -e "$real/$rel" ] \
-				&& ! is_recorded "$real" "$rel"; }; then
+				&& ! is_recorded "$real" "$rel" && ! is_recorded . "$rel"; }; then
 			printf '%s\n' "$rel"
 		fi
 	done)
@@ -483,12 +499,15 @@ sync)
 				# idiom unsync uses -- no quotes needed inside the
 				# single-quoted batch program.
 				rec=
-				while IFS= read -r line; do
-					[ -n "$line" ] || continue
-					if [ "${line#*	}" = "$rel" ]; then
-						rec=${line%%	*}
-					fi
-				done <"$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST" 2>/dev/null
+				for ledger in "$NV_RS_SYNC_MANIFEST" "$NV_RS_SYNC_REAL/$NV_RS_SYNC_MANIFEST"; do
+					[ -f "$ledger" ] || continue
+					while IFS= read -r line; do
+						[ -n "$line" ] || continue
+						if [ "${line#*	}" = "$rel" ]; then
+							rec=${line%%	*}
+						fi
+					done <"$ledger"
+				done
 				cur=$(cksum <"$dest" 2>/dev/null) || cur=
 				if [ "${cur%%[!0-9]*}" != "$rec" ]; then
 					echo "kbuild_m.sh: $dest no longer matches its recorded artifact; not overwriting it (remove or restore it, then re-run sync)" >&2

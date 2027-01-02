@@ -1803,6 +1803,40 @@ class KbuildMTests(unittest.TestCase):
         for name in artifacts:
             self.assertFalse((real / name).exists(), f"{name} survived unsync")
 
+    def test_moved_checkout_build_and_clean(self):
+        repo = self.make_repo(self.tmp, "repo  moved")
+        real = repo / "kernel-open"
+        for path in ("Makefile", "version.mk", "utils.mk", "tools/kbuild_m.sh",
+                     "tools/timer-timeout-build-product.py"):
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / path, repo / path)
+        (repo / "src/nvidia/Makefile").write_text("clean:\n\t@true\n")
+        kernel = self.tmp / "kernel"
+        kernel.mkdir()
+        (kernel / "Makefile").write_text('clean:\n\trm -f "$(M)/Module.symvers"\n')
+        output = real / "Module.symvers"
+        output.write_text("old\n")
+        result = self.run_script("mirror", str(real), "uvm_bridge", "modeset_bridge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mirror = Path(result.stdout.strip())
+        link = mirror / output.name
+        link.unlink()
+        link.write_text("new\n")
+        done = self.run_script("sync", str(mirror), str(real))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(output.read_text(), "new\n")
+        # Simulate another unrecorded output that kbuild unlinks.
+        bridge = real / "uvm_bridge/Module.symvers"
+        bridge.write_text("old\n")
+        done = subprocess.run(
+            ["make", "-f", str(repo / "Makefile"), "clean", f"KERNEL_OUTPUT={kernel}"],
+            cwd=self.tmp, env=dict(os.environ, TMPDIR=str(self.tmpdir), RUSTC="true"),
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(output.exists())
+        self.assertFalse(bridge.exists())
+
     def test_makefile_builds_in_place_without_the_helper(self) -> None:
         # The DKMS source packages do not install tools/kbuild_m.sh: M= must
         # then be the real kernel-open path and the sync/unsync recipe lines

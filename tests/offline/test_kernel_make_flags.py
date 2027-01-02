@@ -615,6 +615,7 @@ Path(sys.argv[-1]).touch()
         assignments the recipe placed on it, one line each."""
         path.write_text(
             '#!/bin/sh\nprintf "%s\\n" "$@" > "$RECORDED_ARGS"\n'
+            'printf "offline=%s\\n" "$CARGO_NET_OFFLINE" >> "$RECORDED_ARGS"\n'
             'printf "oracle=%s\\n" "$NV_RS_PMU_SERVICE_ORACLE" >> "$RECORDED_ARGS"\n'
         )
         path.chmod(0o755)
@@ -664,8 +665,9 @@ Path(sys.argv[-1]).touch()
         # to ROOT first) so an absolute word would carry any space in the
         # fixture's temporary directory into the ambiguous form. The
         # override's arguments run ahead of the recipe's own.
-        done = run("./recorder -m64")
+        done = run("CARGO_NET_OFFLINE=true ./recorder -m64")
         self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("offline=true", recorded.read_text().splitlines())
         self.assertEqual(
             recorded.read_text().splitlines()[:3],
             ["-m64", "test", "--workspace"],

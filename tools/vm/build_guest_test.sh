@@ -305,6 +305,8 @@ if [ "$vm_spaced" = 1 ]; then
     *[[:space:]]*|*:*|*%*) vm_base=/tmp ;;
     *) vm_base=$vm_resolved ;;
     esac
+    # Keep this walk local because the guest builder also runs standalone
+    # in guest fixtures without tools/kbuild_m.sh.
     # The same ancestor walk kbuild_m.sh's safe_tmp_base applies: in a
     # group/other-writable directory without the sticky bit another local
     # account can rename the staging directory after the check below passes
