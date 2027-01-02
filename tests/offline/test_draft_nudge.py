@@ -1,7 +1,10 @@
 import importlib.util
+import json
+import subprocess
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("draft_nudge", ROOT / "tools/draft_nudge.py")
@@ -53,6 +56,23 @@ class Fake:
 
 
 class Nudge(unittest.TestCase):
+    def test_overlapping_pages_do_not_nudge_a_draft_twice(self):
+        f = Fake([pr(1), pr(2)])
+        pages = "\n".join(json.dumps(row) for row in (pr(1), pr(1), pr(2)))
+        with patch.object(dn, "_gh", return_value=pages):
+            dn.run("o/r", 21, 2, False, now=NOW, fetch=dn.open_prs,
+                   fetch_comments=f.comments, do_post=f.post)
+        self.assertEqual(f.posted, [1, 2])
+
+    def test_non_array_list_response_is_rejected_not_empty(self):
+        # gh fails on the array guard, so a malformed page is never read as an empty list
+        failed = subprocess.CalledProcessError(1, "gh")
+        for fetch in (lambda: dn.open_prs("o/r"), lambda: dn.comments("o/r", 1)):
+            with patch.object(dn, "_gh", side_effect=failed) as gh:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    fetch()
+            self.assertTrue(gh.call_args.args[0][-1].startswith('if type == "array" then '))
+
     def test_fresh_draft_skipped(self):
         f = Fake([pr(1, "2027-01-25T00:00:00Z")])
         f.run()

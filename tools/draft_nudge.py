@@ -76,7 +76,8 @@ def _gh(args: list[str], stdin: str | None = None) -> str:
 
 
 def _api_list(path: str, jq: str) -> list[dict]:
-    out = _gh(["api", "--paginate", path, "--jq", jq])
+    array_filter = f'if type == "array" then {jq} else error("expected an array") end'
+    out = _gh(["api", "--paginate", path, "--jq", array_filter])
     return [json.loads(x) for x in out.splitlines() if x.strip()]
 
 
@@ -85,7 +86,8 @@ def open_prs(repo: str) -> list[dict]:
         f"repos/{repo}/pulls?state=open&per_page=100",
         ".[] | {number, author: .user.login, isDraft: .draft, updatedAt: .updated_at, labels: [.labels[].name]}",
     )
-    return rows
+    # A changing pull list can return the same PR on consecutive pages.
+    return list({row["number"]: row for row in rows}.values())
 
 
 def comments(repo: str, pr: int) -> list[dict]:
