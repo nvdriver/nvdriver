@@ -143,9 +143,9 @@ impl ColdPostMode {
         }
     }
 
-    /// Force always resets. Auto requires a successful POST on this device in this module load.
-    pub const fn resets_pmu_before_acr(self, posted_this_load: bool) -> bool {
-        matches!(self, Self::Force) || (matches!(self, Self::Auto) && posted_this_load)
+    /// A warm board can still run PRE_OS after a module reload.
+    pub const fn resets_pmu_before_acr(self, pci_device: u16) -> bool {
+        self.admits(pci_device)
     }
 }
 
