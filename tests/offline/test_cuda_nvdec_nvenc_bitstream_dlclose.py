@@ -77,16 +77,19 @@ static void register_reporter(void) {
 void *__wrap_dlopen(const char *filename, int flags) {
     if (filename && strstr(filename, "libcuda")) {
         register_reporter();
+        if (strcmp(scenario(), "missing_cuda") == 0) return NULL;
         g_open_cuda++;
         return &g_tok_cuda;
     }
     if (filename && strstr(filename, "libnvidia-encode")) {
         register_reporter();
+        if (strcmp(scenario(), "missing_nvenc") == 0) return NULL;
         g_open_nvenc++;
         return &g_tok_nvenc;
     }
     if (filename && strstr(filename, "libnvcuvid")) {
         register_reporter();
+        if (strcmp(scenario(), "missing_cuvid") == 0) return NULL;
         g_open_cuvid++;
         return &g_tok_cuvid;
     }
@@ -198,6 +201,17 @@ class CudaNvdecNvencBitstreamDlcloseTests(unittest.TestCase):
         counts = json.loads(counts_path.read_text(encoding="utf-8"))
         return proc, payload, counts
 
+    def test_missing_libcuda_does_not_open_or_close_any_library(self) -> None:
+        proc, payload, counts = self._run_case("missing_cuda")
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(payload, {"passed": False, "error": "dlopen_libcuda"})
+        self.assertEqual(counts, {
+            "open_cuda": 0, "close_cuda": 0,
+            "open_nvenc": 0, "close_nvenc": 0,
+            "open_cuvid": 0, "close_cuvid": 0,
+            "unknown_close": 0,
+        })
+
     def test_early_cuda_error_paths_close_libcuda_once(self) -> None:
         proc, payload, counts = self._run_case("missing_sym")
         self.assertEqual(proc.returncode, 1)
@@ -219,6 +233,20 @@ class CudaNvdecNvencBitstreamDlcloseTests(unittest.TestCase):
             "open_cuvid": 0, "close_cuvid": 0,
             "unknown_close": 0,
         })
+
+    def test_missing_optional_library_closes_only_open_handles(self) -> None:
+        for missing in ("nvenc", "cuvid"):
+            with self.subTest(missing=missing):
+                proc, _, counts = self._run_case(f"missing_{missing}")
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(counts, {
+                    "open_cuda": 1, "close_cuda": 1,
+                    "open_nvenc": int(missing != "nvenc"),
+                    "close_nvenc": int(missing != "nvenc"),
+                    "open_cuvid": int(missing != "cuvid"),
+                    "close_cuvid": int(missing != "cuvid"),
+                    "unknown_close": 0,
+                })
 
     def test_device_name_error_and_unterminated_buffer_close_each_library_once(self) -> None:
         expected_all = {
