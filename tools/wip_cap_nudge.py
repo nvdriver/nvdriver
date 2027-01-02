@@ -41,7 +41,7 @@ def select_targets(prs: list[dict], cap: int) -> list[tuple[str, int, int]]:
         author = pr.get("author")
         if not author:
             continue
-        by_author[author.lower()].append(pr)
+        by_author[author].append(pr)
 
     over: list[tuple[str, int, int]] = []
     for author, items in by_author.items():
@@ -97,14 +97,15 @@ def author_already_nudged(
 
     Uses a single GitHub Search query per author and verifies candidate PR comments
     against `BOT_LOGIN` + `MARKER`. Fails closed (returns True) if Search reports
-    `incomplete_results` so we never double-post on a truncated scan.
+    `incomplete_results` or more matches than one page holds, so we never double-post
+    on a truncated scan.
     """
     q = f'repo:{repo} is:pr is:open draft:false author:{author} commenter:{BOT_LOGIN} "wip-cap-nudge" in:comments'
     encoded = urllib.parse.quote(q, safe="")
-    payload = json.loads(gh_fn(["api", f"search/issues?q={encoded}&per_page=5"]))
-    if payload.get("incomplete_results"):
-        return True
+    payload = json.loads(gh_fn(["api", f"search/issues?q={encoded}&per_page=100"]))
     items = payload.get("items") or []
+    if payload.get("incomplete_results") or payload.get("total_count", 0) > len(items):
+        return True
     if not items:
         return False
     for item in items:

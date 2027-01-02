@@ -20,6 +20,11 @@ def _source_helpers_snippet() -> str:
     )[0]
 
 
+def _dispatcher_helpers_snippet() -> str:
+    preamble = SCRIPT.read_text().split('echo "=== 0.', 1)[0]
+    return 'set -euo pipefail\nPASS=0\n' + preamble.split("PASS=0\n", 1)[1]
+
+
 class VerifyDesktopAcceptanceTests(unittest.TestCase):
     def test_bash_syntax_is_valid(self) -> None:
         subprocess.run(["bash", "-n", str(SCRIPT)], check=True)
@@ -36,7 +41,7 @@ class VerifyDesktopAcceptanceTests(unittest.TestCase):
     def test_hyprland_uses_active_layout_and_successful_ipc(self) -> None:
         desktop = SCRIPT.read_text().split('echo "=== 3.', 1)[1].split('echo "=== 4.', 1)[0].split("\n", 1)[1]
         # Run only the session section, with the real dispatcher and a fake compositor.
-        helpers = 'set -euo pipefail\nPASS=0\n' + SCRIPT.read_text().split('echo "=== 0.', 1)[0].split('PASS=0\n', 1)[1]
+        helpers = _dispatcher_helpers_snippet()
         with tempfile.TemporaryDirectory() as tmp:
             layout = Path(tmp) / "baseline.json"
             screen = dict(name="DP-1", width=1280, height=720, refreshRate=119.98,
@@ -233,13 +238,13 @@ ps() { return 0; }
                 device.symlink_to(root / f"0000:{slot}:00.1")
                 (root / "asound" / f"card{n}").mkdir(parents=True)
 
-            def probe(card, before=""):
+            def probe(card, before="", monitor=""):
                 return subprocess.run(
                     ["bash", "-c", helpers + before + "\nNV_DRM_CARD=$(find_nvidia_drm_card)\nrun_hda_eld_probe"],
                     env={"PATH": "/usr/bin:/bin", "DRM_SYSFS_ROOT": str(root / "drm"),
                          "SOUND_SYSFS_ROOT": str(root / "sound"), "ASOUND_PROC_ROOT": str(root / "asound"),
-                         "EXPECTED_DRM_CARD": card},
-                    capture_output=True, text=True, check=False,
+                         "EXPECTED_DRM_CARD": card, "EXPECTED_AUDIO_MONITOR": monitor},
+                    capture_output=True, text=True, timeout=10,
                 )
 
             valid = "monitor_present\t1\neld_valid\t1\n"
@@ -249,11 +254,46 @@ ps() { return 0; }
             (target / "eld#0.1").write_text("monitor_present\t1\neld_valid\t0\n")
             self.assertEqual(probe("card0").returncode, 0)
             self.assertNotEqual(probe("card1").returncode, 0)  # Only the other GPU has a valid pin.
-            (target / "eld#0.2").write_text(valid + "monitor_name\tSelected\n")
+            first_valid = target / "eld#0.2"
+            first_valid.write_text(valid + "monitor_name\tSelected\n")
             ok = probe("card1")
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("Selected", ok.stderr)
             self.assertNotIn("Other", ok.stderr)
+
+            # The requested name, presence and validity must belong to one pin.
+            sink = target / "eld#0.3"
+            name = "Desk [TV]"
+            sink.write_text(valid)
+            missing = probe("card1", monitor=name)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn(f"no valid ELD for monitor {name} on card1", missing.stderr)
+            for flags in ("monitor_present\t0\neld_valid\t1\n", "monitor_present\t1\neld_valid\t0\n"):
+                with self.subTest(flags=flags):
+                    sink.write_text(flags + f"monitor_name\t\t{name}\n")
+                    self.assertNotEqual(probe("card1", monitor=name).returncode, 0)
+            sink.write_text(valid + f"monitor_name\t\t{name}\n")
+            for wrong in ("Other", "Desk", "Desk *", "Desk [TV].*", "desk [tv]"):
+                with self.subTest(monitor=wrong):
+                    self.assertNotEqual(probe("card1", monitor=wrong).returncode, 0)
+            match = probe("card1", monitor=name)
+            self.assertEqual(match.returncode, 0, match.stderr)
+            self.assertIn(name, match.stderr)
+            self.assertNotIn("Selected", match.stderr)
+            sink.write_text(valid + "monitor_name\t007\n")
+            self.assertNotEqual(probe("card1", monitor="7").returncode, 0)
+            self.assertEqual(probe("card1", monitor="007").returncode, 0)
+
+            # A valid pin without a name must not hide a later match.
+            first_valid.write_text(valid)
+            sink.write_text(valid + "monitor_name\t\t Desk TV \t\n")
+            later = probe("card1", monitor="Desk TV")
+            self.assertEqual(later.returncode, 0, later.stderr)
+            self.assertIn("Desk TV", later.stderr)
+            wrong = probe("card1", monitor=" Desk TV")
+            self.assertEqual(wrong.returncode, 1, wrong.stderr)
+            self.assertIn("no valid ELD for monitor", wrong.stderr)
+            sink.unlink()
 
             # Reassign card7 as its last pin is read. Drop the stale observation.
             moved = r"""
@@ -268,6 +308,27 @@ cat() {
             self.assertTrue((root / "sound/card7/device").samefile(root / "0000:01:00.1"))
             self.assertNotEqual(probe("card1").returncode, 0)
             self.assertNotEqual(probe("card9").returncode, 0)
+
+    def test_named_audio_monitor_enables_the_eld_check(self) -> None:
+        text = SCRIPT.read_text()
+        section = text.split('echo "=== 5c.', 1)[1].split('echo "=== 6.', 1)[0].split("\n", 1)[1]
+        helpers = _dispatcher_helpers_snippet()
+        # Exercise only the audio dispatcher with a failing mock probe.
+        require = {"REQUIRE_AUDIO_ELD": "1"}
+        named = {"EXPECTED_AUDIO_MONITOR": "Desk TV"}
+        for options in ({}, require, named, {**require, **named}):
+            with self.subTest(options=options):
+                result = subprocess.run(
+                    ["bash", "-c", helpers + "run_hda_eld_probe() { return 1; }\n" + section + '\nexit "$FAIL"'],
+                    env={"PATH": "/usr/bin:/bin", **options},
+                    capture_output=True, text=True, timeout=10,
+                )
+                if options:
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("FAIL: hda_hdmi_dp_eld_valid", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("SKIP:", result.stdout)
 
     def test_find_nvidia_render_node_continues_past_card_without_render_node(self) -> None:
         helpers = _source_helpers_snippet()
@@ -350,8 +411,17 @@ expected=$3
 function [ {
     if [[ "$1" == -e && "$2" == /dev/dri/renderD129 ]]; then
         builtin test -e "$DRM_SYSFS_ROOT/card0/device/drm/renderD129"
+    elif [[ "$1" == -c && "$2" == "$DRM_SYSFS_ROOT/override-renderD128" ]]; then
+        builtin test -e "$2"
     else
         builtin test "${@:1:$#-1}"
+    fi
+}
+stat() {
+    if [[ "$*" == *"$DRM_SYSFS_ROOT/override-renderD128"* ]]; then
+        echo "e2:80"
+    else
+        command stat "$@"
     fi
 }
 run_vaapi_probe() { [[ "$1" == "$expected" ]]; }
@@ -360,8 +430,12 @@ run_vaapi_probe() { [[ "$1" == "$expected" ]]; }
             automatic = Path(tmp) / "card0/device/drm/renderD129"
             automatic.parent.mkdir(parents=True)
             automatic.touch()
-            override = Path(tmp) / "card1/device/drm/renderD128"
-            override.parent.mkdir(parents=True)
+            (Path(tmp) / "card0/device/vendor").write_text("0x10de\n", encoding="utf-8")
+            override_sysfs = Path(tmp) / "card1/device/drm/renderD128"
+            override_sysfs.mkdir(parents=True)
+            (override_sysfs / "dev").write_text("226:128\n", encoding="utf-8")
+            (Path(tmp) / "card1/device/vendor").write_text("0x10de\n", encoding="utf-8")
+            override = Path(tmp) / "override-renderD128"
             override.touch()
             for requested, expected in (("", "/dev/dri/renderD129"), (str(override), str(override))):
                 with self.subTest(override=requested):
