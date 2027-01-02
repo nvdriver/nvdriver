@@ -2056,8 +2056,8 @@ fn nth_active_phys_fbpa(active_subp_mask: u32, logical_p: usize) -> usize {
 /// floorswept holes never drop higher active partitions.
 /// Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) when hardware FB geometry is unavailable, when
 /// `dram_ecc_enabled` is true without a valid live FBPA sample, or when `ltc_ecc_enabled` is
-/// true without a valid live GP100 LTC sample (SD-148). When GP100 LTC is valid the header reports
-/// `geo.ltc_slice_count.min(2)` (stock 2) slices rather than the caller's requested slice count.
+/// true without a valid live GP100 LTC sample (SD-148). The slice count is limited by the
+/// caller's request, hardware geometry and the two available slots per partition.
 #[inline(never)]
 pub fn fb_c0e1_get_ecc_counts(
     geo: C0e1EccGeometry,
@@ -2085,8 +2085,6 @@ pub fn fb_c0e1_get_ecc_counts(
     let subp = in_subp.min(geo.subpartition_count.min(2));
     let slices = if parts == 0 {
         0
-    } else if geo.ltc_ecc_enabled {
-        geo.ltc_slice_count.min(2)
     } else {
         in_slices.min(geo.ltc_slice_count.min(2))
     };
@@ -22573,45 +22571,45 @@ pub(crate) mod tests {
         dram_sbe[2][1] = 12;
         dram_dbe[3][0] = 9;
 
-        let mut params = [0xa5u8; 0x410];
-        put(&mut params, 0x00, 2);
-        put(&mut params, 0x04, 2);
-        put(&mut params, 0x08, 3);
-        assert_eq!(
-            fb_c0e1_get_ecc_counts(
-                geo,
-                active_subp_mask,
-                true,
-                &dram_sbe,
-                &dram_dbe,
-                &ltc_sbe,
-                &ltc_dbe,
-                &mut params,
-            ),
-            status::OK
-        );
-        assert_eq!(
-            [get(&params, 0x00), get(&params, 0x04), get(&params, 0x08)],
-            [2, 2, 3]
-        );
-        let logical0 = 0x10;
-        assert_eq!(crate::le::idx::u64(&params, logical0), 1);
-        assert_eq!(crate::le::idx::u64(&params, logical0 + 0x08), 2);
-        assert_eq!(crate::le::idx::u64(&params, logical0 + 0x10), 3);
-        assert_eq!(crate::le::idx::u64(&params, logical0 + 0x18), 4);
-        assert_eq!(crate::le::idx::u64(&params, logical0 + 0x20), 10);
-        assert_eq!(crate::le::idx::u64(&params, logical0 + 0x38), 11);
-        let logical1 = 0x10 + 0x40;
-        assert_eq!(crate::le::idx::u64(&params, logical1), 5);
-        assert_eq!(crate::le::idx::u64(&params, logical1 + 0x10), 6);
-        assert_eq!(crate::le::idx::u64(&params, logical1 + 0x08), 7);
-        assert_eq!(crate::le::idx::u64(&params, logical1 + 0x18), 8);
-        assert_eq!(crate::le::idx::u64(&params, logical1 + 0x30), 12);
-        let logical2 = 0x10 + 2 * 0x40;
-        assert_eq!(crate::le::idx::u64(&params, logical2 + 0x10), 42);
-        assert_eq!(crate::le::idx::u64(&params, logical2 + 0x28), 9);
-        assert_eq!(crate::le::idx::u64(&params, logical2 + 0x20), 0);
-        assert!(params[0x10 + 3 * 0x40..0x410].iter().all(|&b| b == 0));
+        for requested in 0..=2 {
+            let mut params = [0xa5u8; 0x410];
+            put(&mut params, 0x00, requested);
+            put(&mut params, 0x04, 2);
+            put(&mut params, 0x08, 3);
+            assert_eq!(
+                fb_c0e1_get_ecc_counts(
+                    geo,
+                    active_subp_mask,
+                    true,
+                    &dram_sbe,
+                    &dram_dbe,
+                    &ltc_sbe,
+                    &ltc_dbe,
+                    &mut params,
+                ),
+                status::OK
+            );
+            assert_eq!(
+                [get(&params, 0x00), get(&params, 0x04), get(&params, 0x08)],
+                [requested, 2, 3]
+            );
+            for (p, expected) in [[1, 2, 3, 4], [5, 7, 6, 8], [0, 0, 42, 0]].into_iter().enumerate() {
+                let base = 0x10 + p * 0x40;
+                for (slot, count) in expected.into_iter().enumerate() {
+                    let want = if slot / 2 < requested as usize { count } else { 0 };
+                    assert_eq!(crate::le::idx::u64(&params, base + slot * 8), want);
+                }
+            }
+            let logical0 = 0x10;
+            assert_eq!(crate::le::idx::u64(&params, logical0 + 0x20), 10);
+            assert_eq!(crate::le::idx::u64(&params, logical0 + 0x38), 11);
+            let logical1 = 0x10 + 0x40;
+            assert_eq!(crate::le::idx::u64(&params, logical1 + 0x30), 12);
+            let logical2 = 0x10 + 2 * 0x40;
+            assert_eq!(crate::le::idx::u64(&params, logical2 + 0x28), 9);
+            assert_eq!(crate::le::idx::u64(&params, logical2 + 0x20), 0);
+            assert!(params[0x10 + 3 * 0x40..0x410].iter().all(|&b| b == 0));
+        }
 
         let mut untouched = [0xa5u8; 0x410];
         assert_eq!(
