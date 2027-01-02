@@ -33,7 +33,7 @@ ifeq ($(shell grep -Eqs '[[:space:]]__vma_start_write[[:space:]].*EXPORT_SYMBOL_
 ccflags-y += -DNV_RS_VMA_START_WRITE_GPL
 endif
 # usleep_range_state() (5.16, and the 5.15 stable releases that backport it) takes the task state to sleep in.
-ifeq ($(shell grep -qsw 'usleep_range_state' $(srctree)/include/linux/delay.h && grep -qsw 'usleep_range_state' $(objtree)/Module.symvers && echo y),y)
+ifeq ($(shell grep -qsw 'usleep_range_state' $(srctree)/include/linux/delay.h && grep -Eqs '[[:space:]]usleep_range_state[[:space:]].*[[:space:]]EXPORT_SYMBOL([[:space:]]|$$)' $(objtree)/Module.symvers && echo y),y)
 ccflags-y += -DNV_RS_HAVE_USLEEP_RANGE_STATE
 endif
 # dev_pagemap_ops.page_free -> folio_free (6.19, stock conftest NV_PAGEMAP_OPS_HAS_FOLIO_FREE)

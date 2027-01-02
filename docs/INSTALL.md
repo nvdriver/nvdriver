@@ -611,6 +611,21 @@ remove that line first so `nvidia_uvm` can load. On Linux 6.15 and later this is
 `nvidia_uvm` imports `nv_vma_start_write`, which the bridge cannot export there (SD-5483d in
 [STOCK_DIVERGENCES.md](STOCK_DIVERGENCES.md)).
 
+**Switching to stock UVM.** Before loading stock UVM, run
+`sudo bash tools/bind_dev_nodes.sh --unbind --only nvidia-uvm`. The boot service
+`nvdriver-devnodes.service` runs `--bind` for all aliases on startup. If installed,
+use `sudo systemctl edit nvdriver-devnodes.service` to replace its startup command
+with a selective bind. List the aliases you need, excluding `nvidia-uvm`, for example
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/sbin/nvdriver-bind-dev-nodes --bind --only nvidiactl nvidia0 nvidia-modeset
+```
+
+Load the bridge and stock UVM as above. Compare `ls -L -l /dev/nvidia-uvm` with
+`grep -w nvidia-uvm /proc/devices` and confirm the registered major and minor 0.
+
 **Built-in UVM only.** The `/dev/nvidia-uvm` node must also reach nvdriver's UVM device
 (`/dev/nvidia-rs-uvm`, `tools/bind_dev_nodes.sh` / `tools/vm/run_vfio_guest.py` bind it). A stale
 stock `240:0` node left from a previous stock module load makes `cuInit` fail with 999 again even
@@ -665,6 +680,8 @@ not serve that node). With `uvm_sysfs_compat=0`, or when stock `nvidia` owns maj
   `tools/install_desktop_boot.sh` or `tools/dev_mode.sh on` again if you use them, and let your own rules for it
   match both: `SUBSYSTEM=="misc|nvidia-rs-compat"`. The same holds for the per-GPU nodes
   `/dev/nvidia-rs-rmapi-gpu<N>`; with older rules a set `NVreg_DeviceFileUID`, `GID` or `Mode` is not applied to them.
+  A module built without `-DNV_RS_GPL_CLASS_DEVICE=1` (the default `make modules`) cannot make class devices, and its
+  per-GPU nodes stay misc devices (`/sys/class/misc/nvidia-rs-rmapi-gpu<N>`).
 - The number can change when the module is loaded again. Recreate containers that were started with
   `--device /dev/nvidia-uvm` before the update or the reload.
 
