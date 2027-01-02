@@ -1063,6 +1063,20 @@ Existing entries keep their original numbers.
 - **Code:** `src/tools/nvdriver-tune/src/calibrate.rs` (`calibrate_gpus_skipping`, `stock divergence SD-5491`).
 - **Status:** open. The installer enables it by default; making it opt-in is an `install.sh` change.
 
+### SD-5686: a setting of the Maxwell GPC PLL that does not fit its registers is refused
+- **Stock:** the search functions of 580.178.04 (`_nv019860rm` for GM107 and GM108, `_nv020107rm` for GM200, GM204 and
+  GM206) return the values that they found. Run offline with unusual calibrations, `_nv020107rm` gives an N below 0 in 2 of
+  390 cases.
+- **nvdriver:** `GpcPll::setting` gives no setting if N is not 1 to 255, if P is above 63, if the DFS scale is above 127, or
+  if the rail is above 2 V. `GpcPll::from_image` refuses limits with an empty range or a P that ends at 0.
+- **Why:** the fields in `0x137004` and `0x137010` have no room for such a value, so the PLL would run at another clock than
+  the one in the result.
+- **Stock's likely reason:** guess: the tables and the calibration of a real board do not lead to such a value. The 364
+  different Maxwell VBIOS images with this table all pass the checks of the limits.
+- **Suspect it when:** a Maxwell board gets no setting for a clock that its VBIOS lists.
+- **Code:** `src/nvidia/src/gpu/maxwell_gpc_pll.rs` (comment `Stock divergence SD-5686`).
+- **Status:** intentional hardening. Not called by the driver yet, and not run on a card.
+
 ## Memory and BAR1
 
 ### SD-5204 — Device physicality on EGM requests and duplicated Devices

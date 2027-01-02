@@ -11,6 +11,7 @@
 //! `_nv021066rm`).
 
 use super::hbm_clock::is_bus_error;
+use super::maxwell_gpc_pll::Detector;
 use super::pmu_level::{
     CLOCK_MUX_TABLE, CLOCK_PLL_COEFFICIENT as SPPLL0_COEFF, CLOCK_PLL_CONFIG as SPPLL0_CFG,
 };
@@ -306,23 +307,11 @@ fn gm107_dfs_term(
     volt: VbiosVoltPwmV50,
 ) -> Option<i64> {
     let coefficient = i64::from(rd(GPCPLL_DVFS0)? & 0x7f);
-    // `_nv019849rm`: slope and offset of the detector, in uV.
-    let fuse = rd(GPCPLL_CAL_FUSE)?;
-    let slope = i64::from(((fuse >> 14) & 0x3ff) + ((fuse >> 24) & 0x3f) * 1000);
-    if slope == 0 {
-        return None;
-    }
-    let mut offset = i64::from(((fuse >> 4) & 0x3ff) * 1000 + (fuse & 0xf) * 100)
-        + slope * i64::from((dvfs1 >> 8) & 0x7f);
-    if fuse >> 30 == 1 {
-        offset += 11_000; // the default of the registry value `RmNapllCalVoltOffset`
-    }
+    let detector = Detector::gm107(rd(GPCPLL_CAL_FUSE)?, dvfs1)?;
     let uv = volt
         .live_volt_uv(|at| rd(at as u32).unwrap_or(u32::MAX))
         .filter(|&uv| uv != 0)?;
-    let above = i64::from(uv) - offset;
-    let steps = (above + if above < 0 { -(slope / 2) } else { slope / 2 }) / slope;
-    Some(coefficient * steps * 128)
+    Some(coefficient * detector.steps(uv) * 128)
 }
 
 /// Reads the dedicated 2x PLL (`GPCPLL`, `XBARPLL`, `SYSPLL`) output in kHz.

@@ -256,6 +256,7 @@ pub mod lsfm_mask;
 pub mod maxwell_clock;
 pub mod maxwell_cstep_boost;
 pub mod maxwell_elcg;
+pub mod maxwell_gpc_pll;
 pub mod maxwell_rail;
 pub mod mc_init;
 pub mod mc_load;
