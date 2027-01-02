@@ -56,7 +56,8 @@ there are no comparable payload bytes. Missing and extra steps still count
 as divergences.
 
 Without a baseline, exit status 0 means the normalized comparison found no
-differences; differences return 1. Add
+differences; differences return 1. If neither side has any ioctl records,
+`diff` and `score` print an error and return 2 instead of reporting a match. Add
 `--baseline captures/baseline/cuda-basic.json` to compare against an existing
 set of accepted differences. In that mode, 0 means no new differences under
 the comparator's matching rules, and resolved differences are counted without

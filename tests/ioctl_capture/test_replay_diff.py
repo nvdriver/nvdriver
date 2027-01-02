@@ -2,6 +2,8 @@
 """Unit tests for tools/ioctl_capture/replay_diff.py and nv_ioctl_capture.c."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import struct
 import subprocess
@@ -199,6 +201,42 @@ class ReplayDiffTests(unittest.TestCase):
             rd.load_field_masks("/nonexistent/field_masks.json")
         with self.assertRaises(FileNotFoundError):
             rd.load_field_masks("")
+
+    def test_two_empty_transcripts_are_not_a_match(self) -> None:
+        def run(*args) -> tuple[int, str]:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                return rd.main([str(arg) for arg in args]), out.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty, blank, step = root / "empty.jsonl", root / "blank.jsonl", root / "step.jsonl"
+            empty.touch()
+            blank.write_text("\n\n")
+            step.write_text(json.dumps(_rm_control_rec(0x2080014A, 16, 0, b"\x00" * 16)) + "\n")
+            golden, baseline, report = root / "golden.json", root / "baseline.json", root / "report.json"
+            golden.write_text(json.dumps({"driver": "stock", "workloads": {"w": []}}))
+            baseline.write_text("keep")
+            for args in (
+                ["diff", empty, "w", empty, "--gold-raw"],
+                ["diff", blank, "w", blank, "--gold-raw"],
+                ["diff", golden, "w", empty],
+                ["diff", golden, "w", empty, "--baseline", baseline, "--update-baseline"],
+                ["score", golden, f"w:{empty}"],
+            ):
+                with self.subTest(args=args):
+                    status, output = run(*args, "--json-report", report)
+                    self.assertEqual(status, 2, output)
+                    self.assertIn("nothing to compare", output)
+                    self.assertFalse(report.exists())
+                    self.assertEqual(baseline.read_text(), "keep")
+
+            # One empty side is still a comparison: every step is missing or extra.
+            for stock, candidate, label in ((step, empty, "missing in ours"), (empty, step, "extra in ours")):
+                with self.subTest(label=label):
+                    status, output = run("diff", stock, "w", candidate, "--gold-raw")
+                    self.assertEqual(status, 1, output)
+                    self.assertIn(label, output)
 
     def test_nv_ioctl_capture_c_compiles_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as td:

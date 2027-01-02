@@ -315,6 +315,8 @@ def _percentile(sorted_vals, pct):
 
 def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
     """Diff two workloads and return `(issues, metrics)`."""
+    if not gold and not cand:
+        raise CaptureRecordError(f"{name}: neither transcript has ioctl records; nothing to compare")
     masks = masks or {"controls": {}, "allocs": {}}
     # Preserve legacy alignment and divergence labels if either trace lacks
     # complete selectors for any of its InfoROM object queries.
