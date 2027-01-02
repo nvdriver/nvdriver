@@ -58,6 +58,14 @@ pub const fn resized_control(cmd: u32) -> Option<u32> {
     }
 }
 
+/// Returns `true` when `len` is the R470 size of `cmd` and GSP-RM cannot answer that block, so it must
+/// be refused before forwarding: its R580 table expects more bytes. `0x0000_0214` is answered locally at
+/// its R470 size, and `0x2080_1303` is translated on the GSP route.
+pub const fn is_untranslated_r470_control(cmd: u32, len: usize) -> bool {
+    !matches!(cmd, 0x0000_0214 | 0x2080_1303)
+        && matches!(resized_control(cmd), Some(size) if size as usize == len)
+}
+
 /// Returns `true` when `provided` matches R470's 304-byte channel allocation struct for a
 /// 580 channel class (`SIZE_580_CHANNEL_ALLOC`).
 pub const fn is_channel_alloc_size(expected: usize, provided: usize) -> bool {
@@ -223,6 +231,17 @@ mod tests {
             assert_eq!(method.param_size, size, "catalogue size for {cmd:#x}");
         }
         assert_eq!(resized_control(0xdead_beef), None);
+    }
+
+    #[test]
+    fn untranslated_r470_sizes_are_refused_before_gsp() {
+        assert!(is_untranslated_r470_control(0x0080_0289, 4));
+        assert!(!is_untranslated_r470_control(0x0080_0289, 8));
+        assert!(is_untranslated_r470_control(0x2080_012f, 904));
+        assert!(is_untranslated_r470_control(0xa06c_0101, 2));
+        assert!(!is_untranslated_r470_control(0x0000_0214, 256));
+        assert!(!is_untranslated_r470_control(0x2080_1303, 412));
+        assert!(!is_untranslated_r470_control(0x2080_012f, 1464));
     }
 
     #[test]

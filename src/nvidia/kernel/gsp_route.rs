@@ -6047,9 +6047,11 @@ pub(crate) fn pre_for_file(
         wr(top, 28, virtualization_mode_gsp(g, client, object, grid_supported, params)?);
         return Some(0);
     }
-    // the R620 translations target 580 GSP-RM; 615 GSP-RM takes the 615 interface's own sizes
+    // the R620 translations target 580 GSP-RM; 615 GSP-RM takes the 615 interface's own sizes. R470 sizes with no
+    // translation are refused here too, before GSP-RM reads a shorter block than its table.
     if !g.gmc() {
         if nv_rs_core::rmapi::r620_translate::is_unsupported_r620_control_on_580(cmd, params.len())
+            || nv_rs_core::rmapi::r470_compat::is_untranslated_r470_control(cmd, params.len())
         {
             wr(top, 28, ST_NOT_SUPPORTED);
             return Some(0);
