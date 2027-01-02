@@ -666,6 +666,10 @@ pub struct ReplayableFaultRing {
     /// waiting access, or the carry is full — so confirmed work is never deferred for ever while
     /// the ring keeps refaulting (the livelock of CodeRabbit comment 5098211254).
     carried: [CancelledFault; MAX_QUEUED_CANCELLED_FAULTS],
+    /// Per carried identity: its page mapped at the last re-check but the full [`Self::released`] could not take it.
+    /// The MMU's acknowledgement of the next `REPLAY_START` drops it from the carry like a released identity; a
+    /// re-check that finds no range, or a refault without one, clears the mark (CodeRabbit comment 5119399070).
+    carried_mapped: [bool; MAX_QUEUED_CANCELLED_FAULTS],
     carried_len: u8,
     /// Identities of waiting accesses whose page maps, kept until the MMU acknowledged the `REPLAY_START` that
     /// resolves them ([`Self::issue_pending_replay`]): a carried identity the re-check or the batch released, and a
@@ -716,6 +720,7 @@ impl ReplayableFaultRing {
             cancelled_len: 0,
             cancelled_ready_len: 0,
             carried: [CancelledFault::empty(); MAX_QUEUED_CANCELLED_FAULTS],
+            carried_mapped: [false; MAX_QUEUED_CANCELLED_FAULTS],
             carried_len: 0,
             released: [CancelledFault::empty(); MAX_QUEUED_CANCELLED_FAULTS],
             released_len: 0,
@@ -869,8 +874,10 @@ impl ReplayableFaultRing {
         // It faulted again without a range: it no longer waits on a replay.
         self.unrelease(fault);
         let len = usize::from(self.carried_len);
-        for slot in self.carried.iter().take(len) {
+        for offset in 0..len {
+            let slot = self.carried[offset];
             if slot.inst_ptr == fault.inst_ptr && slot.page_va == fault.page_va {
+                self.carried_mapped[offset] = false;
                 return false;
             }
         }
@@ -881,6 +888,7 @@ impl ReplayableFaultRing {
             inst_ptr: fault.inst_ptr,
             page_va: fault.page_va,
         };
+        self.carried_mapped[len] = false;
         self.carried_len = (len + 1) as u8;
         true
     }
@@ -908,6 +916,24 @@ impl ReplayableFaultRing {
         true
     }
 
+    /// Drops the carried identities marked mapped ([`Self::carried_mapped`]): the acknowledged replay resolved them.
+    fn drop_mapped_carried(&mut self) {
+        let len = usize::from(self.carried_len);
+        let mut kept = 0;
+        for offset in 0..len {
+            if self.carried_mapped[offset] {
+                continue;
+            }
+            self.carried[kept] = self.carried[offset];
+            self.carried_mapped[kept] = false;
+            kept += 1;
+        }
+        self.carried_len = kept as u8;
+        if kept == 0 {
+            self.drain_stalled = false;
+        }
+    }
+
     fn unrelease(&mut self, fault: &CoalescedFault) {
         let len = usize::from(self.released_len);
         let mut kept = 0;
@@ -930,13 +956,15 @@ impl ReplayableFaultRing {
         let mut kept = 0;
         for offset in 0..len {
             let slot = self.carried[offset];
-            if slot.inst_ptr == fault.inst_ptr
-                && slot.page_va == fault.page_va
-                && self.hold_released(fault)
-            {
-                continue;
+            let mut mark = self.carried_mapped[offset];
+            if slot.inst_ptr == fault.inst_ptr && slot.page_va == fault.page_va {
+                if self.hold_released(fault) {
+                    continue;
+                }
+                mark = true;
             }
             self.carried[kept] = slot;
+            self.carried_mapped[kept] = mark;
             kept += 1;
         }
         self.carried_len = kept as u8;
@@ -974,8 +1002,13 @@ impl ReplayableFaultRing {
                 if self.hold_released(&fault) {
                     continue;
                 }
+                self.carried[kept] = slot;
+                self.carried_mapped[kept] = true;
+                kept += 1;
+                continue;
             }
             self.carried[kept] = slot;
+            self.carried_mapped[kept] = false;
             kept += 1;
         }
         self.carried_len = kept as u8;
@@ -1056,6 +1089,7 @@ impl ReplayableFaultRing {
                 released += 1;
                 if !self.hold_released(&fault) {
                     self.carried[carry_kept] = slot;
+                    self.carried_mapped[carry_kept] = true;
                     carry_kept += 1;
                 }
                 continue;
@@ -1101,12 +1135,22 @@ impl ReplayableFaultRing {
         // A packet whose page maps takes no carry slot, so the loop can go on past a full batch of them; it reads at
         // most one ring's worth of packets.
         // Each packet read takes a carry slot or a released slot, so the read is bounded by the free slots of both:
-        // a refault read with neither free would lose its identity (CodeRabbit comment 5118333709).
+        // a refault read with neither free would lose its identity (CodeRabbit comment 5118333709). A full released
+        // set is emptied by issuing the replay its identities owe, and the read goes on, so the cancel does not go out
+        // while a range-less refault is still unread (CodeRabbit comment 5119399074). A replay that fails returns the
+        // error with the released identities kept for the retry.
         while usize::from(self.carried_len) < MAX_QUEUED_CANCELLED_FAULTS
-            && usize::from(self.released_len) < MAX_QUEUED_CANCELLED_FAULTS
             && !scratch.is_empty()
             && raw < self.max_entries
         {
+            if usize::from(self.released_len) >= MAX_QUEUED_CANCELLED_FAULTS {
+                if !self.read_cursors(io).is_ok_and(|(get, put)| get != put) {
+                    break;
+                }
+                self.pending_replay_start = true;
+                self.record_pending_replay_pdb(None, true);
+                self.issue_pending_replay(io)?;
+            }
             // The ring holds a packet no fetch has read only while GET != PUT.
             if !self.read_cursors(io).is_ok_and(|(get, put)| get != put) {
                 break;
@@ -1345,6 +1389,8 @@ impl ReplayableFaultRing {
         if drop_carry {
             self.carried_len = 0;
             self.drain_stalled = false;
+        } else {
+            self.drop_mapped_carried();
         }
         fb_flush(io)?;
         self.clear_pending_replay_start();
@@ -3520,14 +3566,13 @@ mod tests {
         assert!(!ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_4000));
     }
 
-    /// The released set is bounded (CodeRabbit comment 5118333709). With its 16 slots full, the
-    /// unread drain reads no more: a mapped refault it consumed could be kept nowhere, and if its
-    /// replay then timed out and its range closed, the retained cancel would end the access without
-    /// its identity. The packet stays in the ring for a later pass. A mapped identity the full set
-    /// cannot take stays in the carry, and a later drain re-checks it: once its range closed, it is
-    /// queued before the cancel.
+    /// The released set is bounded (CodeRabbit comments 5118333709, 5119399074). With its 16 slots
+    /// full, the unread drain issues the replay those identities owe, which empties the set, and
+    /// reads on: it neither drops the 17th mapped refault nor leaves it unread for the cancel.
     #[test]
-    fn a_full_released_set_keeps_the_seventeenth_identity() {
+    fn a_full_released_set_replays_and_reads_the_seventeenth_refault() {
+        const A_INST: u64 = 0x3_fbfd_4000;
+        const A_VA: u64 = 0x7000_0000;
         let mut gpu = MockGpu::new();
         let mut ring_state = ReplayableFaultRing::new();
         ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
@@ -3537,29 +3582,15 @@ mod tests {
             held.page_va = 0x7f30_0000_0000 + i * 0x1000;
             assert!(ring_state.hold_released(&held));
         }
-        // The 17th mapped access: its refault is unread in the ring.
-        const A_INST: u64 = 0x3_fbfd_4000;
-        const A_VA: u64 = 0x7000_0000;
         let mut buf = [[0u32; 8]; 8];
         buf[0] = make_pkt(A_INST, A_VA, 2, 0, true);
         gpu.put = 1;
+        gpu.writes.clear();
         let mut scratch = [CoalescedFault::empty(); 8];
-        /// The 16 held pages stay mapped; A's maps while `mapped` is set.
-        struct HeldAndA {
-            mapped: bool,
-        }
-        impl FaultPageMapper for HeldAndA {
-            fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
-                if fault.page_va >= 0x7f30_0000_0000 || (self.mapped && fault.page_va == A_VA) {
-                    FaultMapResult::Mapped {
-                        pdb_phys: 0x1_0000_0000,
-                    }
-                } else {
-                    FaultMapResult::NoRange
-                }
-            }
-        }
-        let mut mapper = HeldAndA { mapped: true };
+        let mut mapper = TogglePage {
+            va: A_VA,
+            mapped: true,
+        };
         let mut cancelled = 0;
         let mut first = None;
         let (raw, _) = ring_state
@@ -3572,27 +3603,67 @@ mod tests {
                 &mut first,
             )
             .unwrap();
-        assert_eq!(raw, 0, "the drain consumed a refault it could not keep");
-        assert_eq!(gpu.get, 0);
+        assert!(
+            gpu.writes.contains(&REPLAY_START_ALL),
+            "the full set's replay did not go out"
+        );
+        assert_eq!(raw, 1, "the 17th refault was left unread");
+        assert_eq!(gpu.get, 1);
+        assert_eq!(ring_state.released_len, 1);
+        assert_eq!(
+            (
+                ring_state.released[0].inst_ptr,
+                ring_state.released[0].page_va
+            ),
+            (A_INST, A_VA)
+        );
+    }
 
-        // A carried 17th identity whose page maps stays carried when the set is full ...
+    /// A carried identity found mapped while the released set is full stays carried, marked; the
+    /// MMU's acknowledgement of the next replay drops it (CodeRabbit comment 5119399070), so a
+    /// later drain does not queue its completed access after its range closes. An identity that
+    /// refaults without a range loses the mark.
+    #[test]
+    fn an_acknowledged_replay_drops_a_carried_identity_found_mapped() {
+        const A_INST: u64 = 0x3_fbfd_4000;
+        const A_VA: u64 = 0x7000_0000;
+        let mut gpu = MockGpu::new();
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        for i in 0..MAX_QUEUED_CANCELLED_FAULTS as u64 {
+            let mut held = CoalescedFault::empty();
+            held.inst_ptr = 0x1_0000 + i * 0x1000;
+            held.page_va = 0x7f30_0000_0000 + i * 0x1000;
+            assert!(ring_state.hold_released(&held));
+        }
         let mut a = CoalescedFault::empty();
         a.inst_ptr = A_INST;
         a.page_va = A_VA;
         assert!(ring_state.carry_cancelled(&a));
-        ring_state.uncarry(&a);
+        let mut mapper = TogglePage {
+            va: A_VA,
+            mapped: true,
+        };
         ring_state.release_mapped_carried(&mut mapper);
         assert_eq!(ring_state.carried_len, 1);
-        let (released, _) = ring_state.drain_carried_to_queue(&mut mapper);
-        assert_eq!(released, 17);
-        assert_eq!(ring_state.carried_len, 1);
-        assert!(!ring_state.contains_cancelled(&a, usize::from(ring_state.cancelled_len)));
-        // ... and once its range closed, the next drain queues it.
-        mapper.mapped = false;
-        let (released, queued) = ring_state.drain_carried_to_queue(&mut mapper);
-        assert_eq!((released, queued), (16, 1));
-        assert!(ring_state.contains_cancelled(&a, usize::from(ring_state.cancelled_len)));
+        assert!(ring_state.carried_mapped[0]);
+        // A refault without a range clears the mark; a re-check that maps sets it again.
+        assert!(!ring_state.carry_cancelled(&a));
+        assert!(!ring_state.carried_mapped[0]);
+        ring_state.release_mapped_carried(&mut mapper);
+        assert!(ring_state.carried_mapped[0]);
+
+        assert_eq!(
+            ring_state.issue_pending_replay(&mut gpu),
+            Ok(ReplayType::Start)
+        );
         assert_eq!(ring_state.carried_len, 0);
+        assert_eq!(ring_state.released_len, 0);
+
+        // The range closes; a retained cancel's drain finds nothing of A to queue.
+        mapper.mapped = false;
+        ring_state.drain_carried_to_queue(&mut mapper);
+        assert!(!ring_state.contains_cancelled(&a, usize::from(ring_state.cancelled_len)));
     }
 
     /// A drain whose bounded refetch is interrupted still owes its cancel (CodeRabbit comment
