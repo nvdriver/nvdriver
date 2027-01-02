@@ -58,8 +58,9 @@ struct nv_rs_hwmon_sample {
     u32 volt_mv;
     u32 gpc_mhz;
     u32 mem_mhz;
-    u32 gpu_util_pct;
-    u32 mem_util_pct;
+    /* Percentages, 16 bits each so the full pin_time_ns fits in 128 bytes. */
+    u16 gpu_util_pct;
+    u16 mem_util_pct;
     u32 pstate;
     s32 temp_hotspot_mc;
     s32 temp_mem_mc;
@@ -69,11 +70,12 @@ struct nv_rs_hwmon_sample {
     u8 pin_time_valid;
     u32 curr_pin_ma[NV_RS_HWMON_PIN_COUNT];
     u32 in_pin_mv[NV_RS_HWMON_PIN_COUNT];
-    /* PMGR sets pin_time_valid and supplies the low 32 bits of the
-     * CLOCK_MONOTONIC request time in ns. Other providers give an age
-     * relative to adapter receipt (zero for a fresh measurement). */
+    /* PMGR sets pin_time_valid and supplies the full CLOCK_MONOTONIC
+     * request time in ns, so no handoff delay can wrap its age. Other
+     * providers give an age relative to adapter receipt (zero for a
+     * fresh measurement). */
     union {
-        u32 pin_time_ns;
+        u64 pin_time_ns;
         u32 pin_acq_age_ms;
     };
     /* With NV_RS_HWMON_VALID_SOURCE_AGE, on CLOCK_MONOTONIC (ktime_get_ns) in
@@ -116,6 +118,9 @@ void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id);
 /* The same for the core voltage, when the telemetry tick finds no valid reading. */
 void nv_rs_hwmon_invalidate_volt(u32 gpu_id);
 
+/* The same for the live GPU die temperature, when a telemetry sample is rejected. */
+void nv_rs_hwmon_invalidate_temp(u32 gpu_id);
+
 /* Prepare/retire the PCIe GV100 worker's cache-only channels. Samples are visible
  * after worker_ready. For each channel the worker reserves a one-shot acquisition
  * ID (0 if retired) and records CLOCK_MONOTONIC time before reading. A new
@@ -156,6 +161,9 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
                             u32 power_cap_mw,
                             u32 temp_max_c,
                             u32 temp_crit_c);
+
+/* Clear static thermal slowdown/shutdown limits without touching power_cap or live telemetry. */
+void nv_rs_hwmon_invalidate_temp_limits(u32 gpu_id);
 
 /* Record completion of a full telemetry poll so on-demand sysfs reads observe the cooldown. */
 void nv_rs_hwmon_mark_polled(u32 gpu_id);

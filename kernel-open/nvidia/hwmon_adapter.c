@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /*
  * Native Linux /sys/class/hwmon interface for nvidia_rs.ko.
  *
@@ -107,7 +107,15 @@ static_assert(sizeof(struct nv_rs_hwmon_sample) == 128,
  * convenience view over RM data that already exists -- compile it out and let the
  * Rust side mirror telemetry into nothing rather than refusing to build.
  */
-#if IS_ENABLED(CONFIG_HWMON)
+/* stock divergence SD-5221: Linux hwmon registration and sysfs_emit are EXPORT_SYMBOL_GPL;
+ * default non-GPL module builds use the disabled stub unless -DNV_RS_GPL_HWMON=1 is set. */
+#if IS_ENABLED(CONFIG_HWMON) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_HWMON))
+
+#ifdef KBUILD_MODNAME
+#define nv_rs_hwmon_emit(buf, fmt, ...) scnprintf((buf), PAGE_SIZE, fmt, ##__VA_ARGS__)
+#else
+#define nv_rs_hwmon_emit(buf, fmt, ...) sysfs_emit((buf), fmt, ##__VA_ARGS__)
+#endif
 
 static unsigned int hwmon_poll_ms = 500;
 module_param(hwmon_poll_ms, uint, 0644);
@@ -242,7 +250,7 @@ struct nv_rs_hwmon_slot {
     u8 pin_source;
     u8 pin_guard_flags;
     u8 pin_time_mask;
-    u32 pin_times_ns[NV_RS_HWMON_PIN_COUNT];
+    u64 pin_times_ns[NV_RS_HWMON_PIN_COUNT];
     unsigned long pin_stamps[NV_RS_HWMON_PIN_COUNT];
     u32 curr_pin_ma[NV_RS_HWMON_PIN_COUNT];
     u32 in_pin_mv[NV_RS_HWMON_PIN_COUNT];
@@ -398,7 +406,7 @@ static bool nv_rs_hwmon_worker_gv100(struct device *dev)
  * literal: no allocation, no lifetime. No kernel-version guard is needed:
  * struct hwmon_ops.read_string and HWMON_T_LABEL predate the supported
  * kernel floor (present in v5.4, support starts at 5.15). */
-#if IS_ENABLED(CONFIG_HWMON)
+#if IS_ENABLED(CONFIG_HWMON) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_HWMON))
 static const char *nv_rs_hwmon_label_for(u16 vendor, u16 device)
 {
     if (vendor == PCI_VENDOR_ID_NVIDIA && device == 0x15f8)
@@ -704,13 +712,15 @@ static bool nv_rs_hwmon_pin_stamp_for_sample(const struct nv_rs_hwmon_sample *sa
 
     if (sample->pin_time_valid) {
         /* Sample both clocks here. Backdating the earlier receipt stamp
-         * would count the wait for sample_lock twice. Subtract before
-         * rounding, including across a low-word wrap. */
-        u32 elapsed_ns;
+         * would count the wait for sample_lock twice. Check the full
+         * elapsed time before narrowing it to a rounded-up age. */
+        u64 elapsed_ns;
 
         received = jiffies;
-        elapsed_ns = (u32)ktime_get_ns() - sample->pin_time_ns;
-        age_ms = div_u64((u64)elapsed_ns + NSEC_PER_MSEC - 1, NSEC_PER_MSEC);
+        elapsed_ns = ktime_get_ns() - sample->pin_time_ns;
+        if (elapsed_ns >= NV_RS_HWMON_PIN_MAX_AGE_MS * (u64)NSEC_PER_MSEC)
+            return false;
+        age_ms = (u32)div_u64(elapsed_ns + NSEC_PER_MSEC - 1, NSEC_PER_MSEC);
     } else {
         age_ms = sample->pin_acq_age_ms;
     }
@@ -721,14 +731,14 @@ static bool nv_rs_hwmon_pin_stamp_for_sample(const struct nv_rs_hwmon_sample *sa
 }
 
 /* Rounding each age up to ticks can tie or even reverse two request
- * times. Both readings are fresh, so their nanosecond difference fits
- * in s32 across a low-word wrap. Keep tick ordering for relative ages. */
+ * times, so compare the request times themselves. Keep tick ordering for
+ * relative ages. */
 static bool nv_rs_hwmon_pin_older(const struct nv_rs_hwmon_slot *slot,
                                   const struct nv_rs_hwmon_sample *sample,
                                   unsigned int p, unsigned long stamp)
 {
     if (sample->pin_time_valid && (slot->pin_time_mask & (1u << p)))
-        return (s32)(sample->pin_time_ns - slot->pin_times_ns[p]) < 0;
+        return sample->pin_time_ns < slot->pin_times_ns[p];
     return time_after(slot->pin_stamps[p], stamp);
 }
 
@@ -1501,7 +1511,7 @@ static ssize_t gpc_clock_mhz_show(struct device *dev,
     rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_GPC_CLK, &v);
     if (rc)
         return rc;
-    return sysfs_emit(buf, "%d\n", (int)v);
+    return nv_rs_hwmon_emit(buf, "%d\n", (int)v);
 }
 static DEVICE_ATTR_RO(gpc_clock_mhz);
 
@@ -1519,7 +1529,7 @@ static ssize_t mem_clock_mhz_show(struct device *dev,
     rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_MEM_CLK, &v);
     if (rc)
         return rc;
-    return sysfs_emit(buf, "%d\n", (int)v);
+    return nv_rs_hwmon_emit(buf, "%d\n", (int)v);
 }
 static DEVICE_ATTR_RO(mem_clock_mhz);
 
@@ -1537,7 +1547,7 @@ static ssize_t gpu_util_pct_show(struct device *dev,
     rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_GPU_UTIL, &v);
     if (rc)
         return rc;
-    return sysfs_emit(buf, "%d\n", (int)v);
+    return nv_rs_hwmon_emit(buf, "%d\n", (int)v);
 }
 static DEVICE_ATTR_RO(gpu_util_pct);
 
@@ -1555,7 +1565,7 @@ static ssize_t mem_util_pct_show(struct device *dev,
     rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_MEM_UTIL, &v);
     if (rc)
         return rc;
-    return sysfs_emit(buf, "%d\n", (int)v);
+    return nv_rs_hwmon_emit(buf, "%d\n", (int)v);
 }
 static DEVICE_ATTR_RO(mem_util_pct);
 
@@ -1573,7 +1583,7 @@ static ssize_t pstate_show(struct device *dev,
     rc = nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_PSTATE, &v);
     if (rc)
         return rc;
-    return sysfs_emit(buf, "P%d\n", (int)v);
+    return nv_rs_hwmon_emit(buf, "P%d\n", (int)v);
 }
 static DEVICE_ATTR_RO(pstate);
 
@@ -1824,6 +1834,11 @@ void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
 void nv_rs_hwmon_invalidate_volt(u32 gpu_id)
 {
     nv_rs_hwmon_invalidate_live(gpu_id, NV_RS_HWMON_LIVE_VOLT);
+}
+
+void nv_rs_hwmon_invalidate_temp(u32 gpu_id)
+{
+    nv_rs_hwmon_invalidate_live(gpu_id, NV_RS_HWMON_LIVE_TEMP);
 }
 
 static struct nv_rs_hwmon_slot *nv_rs_hwmon_lock_worker(struct device *dev,
@@ -2125,6 +2140,22 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
     nv_rs_hwmon_update_sample(gpu_id, &s);
 }
 
+void nv_rs_hwmon_invalidate_temp_limits(u32 gpu_id)
+{
+    const u32 mask = NV_RS_HWMON_VALID_TEMP_MAX | NV_RS_HWMON_VALID_TEMP_CRIT;
+    unsigned long flags;
+    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_lock_slot(gpu_id, &flags);
+
+    if (!slot)
+        return;
+    atomic_andnot(mask, &slot->valid_mask);
+    slot->limits_live_bits &= ~mask;
+    atomic_set(&slot->temp_max_mc, 0);
+    atomic_set(&slot->temp_crit_mc, 0);
+    slot->mirror_seq++;
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 /*
@@ -2175,6 +2206,11 @@ void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
 }
 
 void nv_rs_hwmon_invalidate_volt(u32 gpu_id)
+{
+    (void)gpu_id;
+}
+
+void nv_rs_hwmon_invalidate_temp(u32 gpu_id)
 {
     (void)gpu_id;
 }
@@ -2230,6 +2266,11 @@ void nv_rs_hwmon_mark_polled(u32 gpu_id)
 void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
 {
     (void)gpu_id; (void)power_cap_mw; (void)temp_max_c; (void)temp_crit_c;
+}
+
+void nv_rs_hwmon_invalidate_temp_limits(u32 gpu_id)
+{
+    (void)gpu_id;
 }
 
 u32 nv_rs_hwmon_12vhpwr_pins(void)

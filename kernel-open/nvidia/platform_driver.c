@@ -1,5 +1,11 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Opt-in Tegra194 internal GV11B (0x15b, nvidia,gv11b) platform driver shim. */
+/* stock divergence SD-5223: Tegra platform driver gated behind -DNV_RS_GPL_PLATFORM=1. */
+#if !defined(NV_RS_PLATFORM_HOST_FIXTURE) && !defined(NV_RS_GPL_PLATFORM)
+#include "platform_driver.h"
+int nv_rs_platform_driver_register(void) { return 0; }
+void nv_rs_platform_driver_unregister(void) {}
+#else
 #ifdef NV_RS_PLATFORM_HOST_FIXTURE
 #include <limits.h>
 #include <stdarg.h>
@@ -1035,8 +1041,8 @@ struct nv_rs_hwmon_sample {
     u32 volt_mv;
     u32 gpc_mhz;
     u32 mem_mhz;
-    u32 gpu_util_pct;
-    u32 mem_util_pct;
+    u16 gpu_util_pct;
+    u16 mem_util_pct;
     u32 pstate;
     s32 temp_hotspot_mc;
     s32 temp_mem_mc;
@@ -1046,7 +1052,7 @@ struct nv_rs_hwmon_sample {
     u8 pin_time_valid;
     u32 curr_pin_ma[6];
     u32 in_pin_mv[6];
-    u32 pin_time_ns;
+    u64 pin_time_ns;
     u32 source_time_ms;
     u32 source_deadline_ms;
 };
@@ -3201,3 +3207,5 @@ void nv_rs_platform_driver_unregister(void)
     }
     mutex_unlock(&nv_rs_retained_lock);
 }
+
+#endif /* NV_RS_PLATFORM_HOST_FIXTURE || NV_RS_GPL_PLATFORM */
