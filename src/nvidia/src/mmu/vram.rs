@@ -2411,7 +2411,10 @@ mod tests {
         assert_eq!(extra, Some(0));
 
         // 43 MiB fixed, 85 MiB of PTEs, 448 KiB of runlists and a 512 KiB access map.
-        assert_eq!(fb_heap_gmc::reserved_heap(usable, 0x8_0000, extra.unwrap()), 0x80f_0000);
+        assert_eq!(
+            fb_heap_gmc::reserved_heap(usable, 0x8_0000, extra.unwrap()),
+            0x80f_0000
+        );
     }
 
     #[test]
