@@ -35,8 +35,6 @@ mod dma;
 #[cfg(not(nv_rs_edu_guest))]
 mod gp100_devinit;
 #[cfg(not(nv_rs_edu_guest))]
-mod gp100_events;
-#[cfg(not(nv_rs_edu_guest))]
 mod gp100_pmu_reset;
 #[allow(dead_code)]
 mod fault_bar2;
@@ -88,7 +86,7 @@ mod gpu;
 #[allow(dead_code)]
 mod gpu_registry;
 #[cfg(not(nv_rs_edu_guest))]
-mod gp102_events;
+mod host_events;
 mod gr_bringup;
 mod gsp_bringup;
 mod gsp_quarantine;

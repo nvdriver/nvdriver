@@ -7210,12 +7210,12 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   and the count. On success it schedules delivery of saved events even if all non-stall sources are masked. That mask
   is for the whole GPU: one channel that sends the method again before each read-back can stop these events for all
   programs. On the other GPUs that interrupt
-  is not serviced. A GP102 wakes these listeners from its GR and copy engine interrupts only; on the rest only `0x20800308`
-  wakes them. Other notifiers, and GV11B for each notifier, keep `INVALID_STATE`, also with an event.
+  is not serviced. A GP100 and a GP102 wake these listeners from their GR and copy engine interrupts only; on the rest
+  only `0x20800308` wakes them. Other notifiers, and GV11B for each notifier, keep `INVALID_STATE`, also with an event.
 - **Why:** the Vulkan and OpenGL libraries stop device creation when this control fails.
 - **Stock's likely reason:** the action says if the next interrupt wakes the listener once, each time or not at all.
 - **Suspect it when:** a Vulkan or OpenGL program sleeps in `poll` on a semaphore or fence that the GPU has passed.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_SUBDEV_0301` arm), `src/nvidia/kernel/ga10x_events.rs` (`Gv100::top`).
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_SUBDEV_0301` arm), `src/nvidia/kernel/host_events.rs` (`HostEvents::top`).
 - **Status:** open.
 
 ## Thermal instruction list
@@ -7355,8 +7355,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
     and no MPC error register (`TPC+0x430`, `0x419c30`) is written, as each chip has others or another start-up value.
     Their errors are not reported then, because each pass would report them again. They keep the exception up, and the
     same interrupt sweeps again, up to 64 times, with a new read of the chip id. If the id does not answer in that time (a few milliseconds), the storm breaker turns the PGRAPH interrupt off
-    until the next recovery of a channel or start of the GPU. The MSI thread of a GP102 (`gp102_events.rs`) serves the
-    error eight times and then leaves PGRAPH off until a check, every 200 ms, finds the error gone. The forced sweep of
+    until the next recovery of a channel or start of the GPU. The forced sweep of
     a recovery writes none of them either. That recovery does not reset the graphics
     engine of a shared GPU while bit 21 of `PGRAPH_INTR` is up, but the reset for a channel that is alone on it takes
     the error with it, and only the note below names the chip id.
@@ -7378,8 +7377,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
     Its last attempt clears everything if the context that it reads is of the channel or group that it recovers, or
     if it reads that no context is loaded (a channel with an SM error does not switch out, so what is left is of a
     channel that is torn down; else the next channel is stopped for it), or without a bound interrupt
-    (Maxwell, `live_pci_irq=0`, or a registration that failed). It does not count on the MSI thread of a GP102, which
-    can be off. A context that can't be read leaves the error. Each attempt reports its errors with its own context. The
+    (Maxwell, `live_pci_irq=0`, or a registration that failed). A context that can't be read leaves the error. Each attempt reports its errors with its own context. The
     last attempt's context decides only for what is still unread, so an error of another channel that stayed unread
     until then is cleared without an Xid. The one attempt at the end of the recovery also leaves an unread register to
     the interrupt, which is turned on for it.

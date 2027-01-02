@@ -11,7 +11,7 @@
 //!   (16 GiB) and `10de:15f9` "Tesla P100-SXM2-16GB" (16 GiB).
 //! - [`Board::has_recorded_tables`] follows the existing 15f8-only gates in
 //!   master: `rmapi::gpu::is_gp100_recorded_board` (recorded clock, P-state
-//!   and power answers), `gpu::gp100_nonstall::pci_present_mask`,
+//!   and power answers), `gpu::intr_routing::pci_present_mask`,
 //!   `rmapi::nvml_ctrl::pwr_limits_for_board` and
 //!   `gpu::gp100_cold_post::P100_PCI_ID`. The 15f7 and 15f9 boards keep the
 //!   merge-base/generic answers.

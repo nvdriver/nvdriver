@@ -1409,6 +1409,10 @@ pub const PFIFO_INTR_PBDMA_ID: u32 = 0x0000_25a0;
 pub const PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
 /// `NV_PFIFO_INTR_0_RUNLIST_EVENT` (bit 30, level-triggered from `NV_PFIFO_INTR_RUNLIST`).
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
+/// `NV_PFIFO_INTR_0` bit 28 on Maxwell and Pascal: an MMU fault. It follows the fault units (`0x259c`).
+pub const PFIFO_INTR_0_MMU_FAULT: u32 = 0x1000_0000;
+/// `NV_PFIFO_INTR_EN_0`.
+pub const PFIFO_INTR_EN_0: u32 = 0x0000_2140;
 /// `NV_PFIFO_INTR_0_CHANNEL_INTR`: a channel ran its non-stall interrupt method (`0x20`).
 pub const PFIFO_INTR_0_CHANNEL_INTR: u32 = 0x8000_0000;
 /// `NV_PPBDMA_INTR_0(0)` (`0x040108`, stride `0x2000`, `_nv027911rm` / `_nv028348rm`).
@@ -1709,6 +1713,9 @@ pub struct ServiceOutcome {
     pub fatal_inst_ptr: u64,
     pub stuck_mask: u32,
     pub rearmed_mask: u32,
+    /// An MMU fault that the service leaves ([`StormGuardedServicer::pfifo_left`]) was pending. Its enable in
+    /// [`PFIFO_INTR_EN_0`] is now off: the caller starts the poll, which reports the fault and turns it on again.
+    pub mmu_fault_left: bool,
 }
 
 impl ServiceOutcome {
@@ -2918,6 +2925,30 @@ impl StormGuardedServicer {
                 break;
             };
             let fresh_fifo = raw_fresh & !self.pfifo_left;
+            if raw_fresh & self.pfifo_left & PFIFO_INTR_0_MMU_FAULT != 0 {
+                // Before the accesses below, because an error of one ends the service.
+                outcome.mmu_fault_left = true;
+                let source = read_non_pri_fault(io, PFIFO_INTR_EN_0);
+                let Some(en) = Self::tag_err(source, outcome, PMC_BIT_PFIFO)? else {
+                    break;
+                };
+                if en & PFIFO_INTR_0_MMU_FAULT != 0 {
+                    // Each pass of this branch spends budget, so a write the hardware ignores ends the loop.
+                    if *pfifo_budget == 0 {
+                        break;
+                    }
+                    *pfifo_budget -= 1;
+                    let masked = io.write32(PFIFO_INTR_EN_0, en & !PFIFO_INTR_0_MMU_FAULT);
+                    Self::tag_err(masked, outcome, PMC_BIT_PFIFO)?;
+                    *remaining = Self::tag_err(
+                        Self::read_remaining_pmc(io, self.active_mask),
+                        outcome,
+                        self.active_mask,
+                    )?;
+                    continue;
+                }
+                // Already masked: the rest of the FIFO status is drained below.
+            }
             if fresh_fifo == 0 || *pfifo_budget == 0 {
                 break;
             }
@@ -3315,6 +3346,10 @@ impl StormGuardedServicer {
         if remaining != 0 {
             self.active_mask &= !remaining;
             self.stuck_mask |= remaining;
+            if remaining & PMC_BIT_PFIFO != 0 && self.pfifo_left & PFIFO_INTR_0_MMU_FAULT != 0 {
+                // With PFIFO off, no interrupt reports the MMU faults that the poll takes.
+                outcome.mmu_fault_left = true;
+            }
             if (remaining & PMC_BIT_HUB) != 0 {
                 self.hub_paused_for_capacity = false;
                 if let Some(stuck_fault) = hub_last_fault {
@@ -3486,6 +3521,134 @@ mod tests {
         assert!(out.should_note_irq_serviced(false));
         assert_eq!(gpu.get(PGRAPH_SW_0238_0250_REG), 0x1000_0000);
         assert_eq!(gpu.get(PMC_INTR_EN_0), PMC_BIT_PGRAPH);
+    }
+
+    /// A GP100 whose PFIFO reports an MMU fault, which the service leaves to the poll.
+    struct LeftFault {
+        pending: u32,
+        /// What `PFIFO_INTR_EN_0` answers, before the value written last.
+        words: std::collections::VecDeque<u32>,
+        enable: u32,
+        /// Writes of the enable have no effect.
+        stays_on: bool,
+        /// Accesses of the enable fail: 1 the read, 2 the write.
+        fails: u32,
+        enable_writes: u32,
+        pmc_enable: u32,
+    }
+
+    impl LeftFault {
+        fn new(other: u32) -> Self {
+            Self {
+                pending: PFIFO_INTR_0_MMU_FAULT | other,
+                words: std::collections::VecDeque::new(),
+                enable: 0x7fff_ffff,
+                stays_on: false,
+                fails: 0,
+                enable_writes: 0,
+                pmc_enable: PMC_BIT_PFIFO,
+            }
+        }
+        /// The outcome, and whether PFIFO is still served.
+        fn serve(&mut self) -> (ServiceOutcome, bool) {
+            let mut service =
+                StormGuardedServicer::new(PMC_BIT_PFIFO).leaving_pfifo(PFIFO_INTR_0_MMU_FAULT);
+            let out = service.thread_service(self).unwrap();
+            (out, self.pmc_enable & PMC_BIT_PFIFO != 0)
+        }
+    }
+
+    impl RegisterIo for LeftFault {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match offset {
+                PMC_INTR_0 if self.pending & self.enable != 0 => PMC_BIT_PFIFO,
+                PMC_INTR_EN_0 => self.pmc_enable,
+                PFIFO_INTR_0 => self.pending,
+                PFIFO_INTR_EN_0 if self.fails == 1 => return Err(NvStatus(0x40)),
+                PFIFO_INTR_EN_0 => self.words.pop_front().unwrap_or(self.enable),
+                // The runlist interrupt of this GPU cannot be read.
+                PFIFO_INTR_RUNLIST => 0xbad0_0000,
+                _ => 0,
+            })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                PFIFO_INTR_EN_0 if self.fails == 2 => return Err(NvStatus(0x40)),
+                PFIFO_INTR_EN_0 => {
+                    self.enable_writes += 1;
+                    assert!(self.enable_writes < 999, "the service does not end");
+                    if !self.stays_on {
+                        self.enable = value;
+                    }
+                }
+                PFIFO_INTR_0 => self.pending &= !value,
+                PMC_INTR_EN_SET_0 => self.pmc_enable |= value,
+                PMC_INTR_EN_CLEAR_0 => self.pmc_enable &= !value,
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_left_mmu_fault_always_reaches_the_poll() {
+        // Its source goes off, and PFIFO stays on.
+        let mut gpu = LeftFault::new(0);
+        let (out, served) = gpu.serve();
+        assert_eq!(
+            (out.mmu_fault_left, served, gpu.enable),
+            (true, true, 0x6fff_ffff)
+        );
+        // One fault word is read again.
+        let mut gpu = LeftFault::new(0);
+        gpu.words.push_back(0xbad0_0000);
+        let (out, served) = gpu.serve();
+        assert_eq!(
+            (out.mmu_fault_left, served, gpu.enable),
+            (true, true, 0x6fff_ffff)
+        );
+        // The enable cannot be read, or the write has no effect: PFIFO goes off, and the poll is still asked for.
+        let mut gpu = LeftFault::new(0);
+        gpu.words.extend([0xbad0_0000; 8]);
+        let (out, served) = gpu.serve();
+        assert_eq!(
+            (out.mmu_fault_left, served, gpu.enable_writes),
+            (true, false, 0)
+        );
+        let mut gpu = LeftFault::new(0);
+        gpu.stays_on = true;
+        let (out, served) = gpu.serve();
+        assert_eq!((out.mmu_fault_left, served), (true, false));
+        // Another source cannot be served, and the MMU fault interrupt is on or already off.
+        for enable in [0x7fff_ffff, 0x6fff_ffff] {
+            let mut gpu = LeftFault::new(PFIFO_INTR_0_RUNLIST_EVENT);
+            gpu.enable = enable;
+            let (out, served) = gpu.serve();
+            assert_eq!(
+                (out.mmu_fault_left, out.stuck_mask, served),
+                (true, PMC_BIT_PFIFO, false)
+            );
+        }
+        // An access of the enable fails: the service ends with the error, and still asks for the poll.
+        for fails in [1, 2] {
+            let mut gpu = LeftFault::new(0x0001_0000);
+            gpu.fails = fails;
+            let mut out = ServiceOutcome::default();
+            let mut service =
+                StormGuardedServicer::new(PMC_BIT_PFIFO).leaving_pfifo(PFIFO_INTR_0_MMU_FAULT);
+            assert!(service.thread_service_into(&mut gpu, &mut out).is_err());
+            assert!(out.mmu_fault_left, "{fails}");
+        }
+        // A source that can be served is served, also when the MMU fault interrupt is already off.
+        for enable in [0x7fff_ffff, 0x6fff_ffff] {
+            let mut gpu = LeftFault::new(0x0001_0000);
+            gpu.enable = enable;
+            let (_, served) = gpu.serve();
+            assert_eq!(
+                (gpu.pending, gpu.enable, served),
+                (PFIFO_INTR_0_MMU_FAULT, 0x6fff_ffff, true)
+            );
+        }
     }
 
     #[test]
