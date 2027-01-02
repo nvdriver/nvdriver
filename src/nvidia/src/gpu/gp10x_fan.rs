@@ -517,6 +517,375 @@ pub fn build_load_rpc(load: bool) -> [u8; LOAD_RPC_BYTES] {
     rpc
 }
 
+pub const MIN_CURVE_POINTS: usize = 2;
+pub const MAX_CURVE_POINTS: usize = 8;
+/// Highest accepted custom fan-curve knot temperature in degrees Celsius.
+pub const MAX_CURVE_TEMP_C: u8 = 105;
+
+/// One `(temp_c, pwm_pct)` knot of a user-supplied fan curve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FanCurvePoint {
+    pub temp_c: u8,
+    pub pwm_pct: u8,
+}
+
+/// Validated user-supplied fan curve (`2..=8` strictly increasing temperature knots,
+/// monotonically non-decreasing PWM percentages in `0..=100`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FanCurve {
+    points: [FanCurvePoint; MAX_CURVE_POINTS],
+    len: usize,
+}
+
+/// Rejection reason for an invalid custom fan-curve specification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum FanCurveError {
+    Empty = 1,
+    TooFewPoints = 2,
+    TooManyPoints = 3,
+    MalformedPoint = 4,
+    TempOutOfRange = 5,
+    NonMonotonicTemp = 6,
+    PctOutOfRange = 7,
+    DecreasingPct = 8,
+}
+
+/// Result of resolving a global custom fan curve and per-BDF override map for a PCI BDF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FanCurveResolution<'a> {
+    /// No custom curve configured (or explicitly disabled via `off`/`vbios`/empty BDF override).
+    Vbios,
+    /// Valid custom curve to apply over the VBIOS curve (`max(vbios, custom)`).
+    Custom(FanCurve),
+    /// Invalid custom curve specification; caller logs a warning and falls back to VBIOS.
+    Invalid {
+        err: FanCurveError,
+        from_map: bool,
+        raw: &'a [u8],
+    },
+}
+
+fn pct_to_ufxp16_16(pct: u8) -> u32 {
+    ((u32::from(pct) << 16) + 50) / 100
+}
+
+fn trim_ascii(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if first.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if last.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn find_byte(s: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0usize;
+    while i < s.len() {
+        if s[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_byte(s: &[u8], needle: u8) -> Option<usize> {
+    let mut i = s.len();
+    while i > 0 {
+        i -= 1;
+        if s[i] == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn parse_dec_u32(s: &[u8]) -> Option<u32> {
+    if s.is_empty() || s.len() > 9 {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+fn parse_hex_u16(s: &[u8]) -> Option<u16> {
+    if s.is_empty() || s.len() > 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in s {
+        let d = match b {
+            b'0'..=b'9' => u16::from(b - b'0'),
+            b'a'..=b'f' => u16::from(b - b'a' + 10),
+            b'A'..=b'F' => u16::from(b - b'A' + 10),
+            _ => return None,
+        };
+        val = (val << 4) | d;
+    }
+    Some(val)
+}
+
+fn eq_ignore_ascii_case(a: &[u8], lower_lit: &[u8]) -> bool {
+    if a.len() != lower_lit.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i].to_ascii_lowercase() != lower_lit[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_vbios_keyword(trimmed: &[u8]) -> bool {
+    trimmed.is_empty()
+        || eq_ignore_ascii_case(trimmed, b"off")
+        || eq_ignore_ascii_case(trimmed, b"vbios")
+}
+
+fn parse_bdf_prefix(bdf: &[u8]) -> Option<(Option<u16>, u8, u8, u8)> {
+    let dot_pos = rfind_byte(bdf, b'.')?;
+    let func = parse_hex_u16(&bdf[dot_pos + 1..]).and_then(|v| u8::try_from(v).ok())?;
+    if func > 7 {
+        return None;
+    }
+    let dev_part = &bdf[..dot_pos];
+    let c1 = find_byte(dev_part, b':')?;
+    let after_c1 = &dev_part[c1 + 1..];
+    let (dom_opt, b_bytes, d_bytes) = match find_byte(after_c1, b':') {
+        Some(c2) => {
+            let d_tail = &after_c1[c2 + 1..];
+            if find_byte(d_tail, b':').is_some() {
+                return None;
+            }
+            let dom = parse_hex_u16(&dev_part[..c1])?;
+            (Some(dom), &after_c1[..c2], d_tail)
+        }
+        None => (None, &dev_part[..c1], after_c1),
+    };
+    let bus = parse_hex_u16(b_bytes).and_then(|v| u8::try_from(v).ok())?;
+    let dev = parse_hex_u16(d_bytes).and_then(|v| u8::try_from(v).ok())?;
+    if dev > 31 {
+        return None;
+    }
+    Some((dom_opt, bus, dev, func))
+}
+
+impl FanCurve {
+    /// Returns the validated curve knots.
+    pub fn points(&self) -> &[FanCurvePoint] {
+        &self.points[..self.len]
+    }
+
+    /// Parses a comma-separated `temp_c:pwm_pct` fan curve string (strict validation).
+    pub fn parse(spec: &str) -> Result<Self, FanCurveError> {
+        Self::parse_bytes(spec.as_bytes())
+    }
+
+    /// Pure byte-slice parser for `temp_c:pwm_pct` curves (avoids pulling `from_utf8`/`memchr`
+    /// into `#![no_std]` kernel objects).
+    #[inline(never)]
+    pub fn parse_bytes(spec: &[u8]) -> Result<Self, FanCurveError> {
+        let trimmed = trim_ascii(spec);
+        if trimmed.is_empty() {
+            return Err(FanCurveError::Empty);
+        }
+        let mut points = [FanCurvePoint {
+            temp_c: 0,
+            pwm_pct: 0,
+        }; MAX_CURVE_POINTS];
+        let mut len = 0usize;
+        let mut rest = trimmed;
+        loop {
+            let (seg, next) = match find_byte(rest, b',') {
+                Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
+                None => (rest, None),
+            };
+            let seg = trim_ascii(seg);
+            if seg.is_empty() {
+                return Err(FanCurveError::MalformedPoint);
+            }
+            let colon = find_byte(seg, b':').ok_or(FanCurveError::MalformedPoint)?;
+            let lhs = &seg[..colon];
+            let rhs = &seg[colon + 1..];
+            if find_byte(rhs, b':').is_some() {
+                return Err(FanCurveError::MalformedPoint);
+            }
+            let temp_u32 = parse_dec_u32(lhs).ok_or(FanCurveError::MalformedPoint)?;
+            let pct_u32 = parse_dec_u32(rhs).ok_or(FanCurveError::MalformedPoint)?;
+            if temp_u32 > u32::from(MAX_CURVE_TEMP_C) {
+                return Err(FanCurveError::TempOutOfRange);
+            }
+            if pct_u32 > 100 {
+                return Err(FanCurveError::PctOutOfRange);
+            }
+            let pt = FanCurvePoint {
+                temp_c: temp_u32 as u8,
+                pwm_pct: pct_u32 as u8,
+            };
+            if len > 0 {
+                let prev = points[len - 1];
+                if pt.temp_c <= prev.temp_c {
+                    return Err(FanCurveError::NonMonotonicTemp);
+                }
+                if pt.pwm_pct < prev.pwm_pct {
+                    return Err(FanCurveError::DecreasingPct);
+                }
+            }
+            if len >= MAX_CURVE_POINTS {
+                return Err(FanCurveError::TooManyPoints);
+            }
+            points[len] = pt;
+            len += 1;
+            match next {
+                Some(tail) => rest = tail,
+                None => break,
+            }
+        }
+        if len < MIN_CURVE_POINTS {
+            return Err(FanCurveError::TooFewPoints);
+        }
+        Ok(Self { points, len })
+    }
+
+    /// Evaluates the piecewise-linear user curve at `temp_24_8` (SFXP24.8 °C), clamped to
+    /// `[pwm_min_pct, pwm_max_pct]`, returning UFXP16.16 PWM fraction.
+    ///
+    /// The segment is interpolated between the knots as written and the result is clamped.
+    /// Clamping the knots first would flatten a segment whose end lies outside the bounds
+    /// and return less than the requested duty inside them.
+    pub fn eval_pwm_16_16(&self, temp_24_8: i32, pwm_min_pct: u8, pwm_max_pct: u8) -> u32 {
+        let pts = self.points();
+        let clamp_16_16 =
+            |v: u32| v.clamp(pct_to_ufxp16_16(pwm_min_pct), pct_to_ufxp16_16(pwm_max_pct));
+        let clamp_pct = |p: u8| clamp_16_16(pct_to_ufxp16_16(p));
+        let first_t = i32::from(pts[0].temp_c) << 8;
+        if temp_24_8 <= first_t {
+            return clamp_pct(pts[0].pwm_pct);
+        }
+        let last = pts[pts.len() - 1];
+        let last_t = i32::from(last.temp_c) << 8;
+        if temp_24_8 >= last_t {
+            return clamp_pct(last.pwm_pct);
+        }
+        let mut i = 0usize;
+        while i + 1 < pts.len() {
+            let t0 = i32::from(pts[i].temp_c) << 8;
+            let t1 = i32::from(pts[i + 1].temp_c) << 8;
+            if temp_24_8 <= t1 {
+                let p0 = pct_to_ufxp16_16(pts[i].pwm_pct);
+                let p1 = pct_to_ufxp16_16(pts[i + 1].pwm_pct);
+                let dt = (t1 - t0) as u64;
+                let dx = (temp_24_8 - t0) as u64;
+                let num = dx * u64::from(p1 - p0);
+                // Ceil keeps the target at or above the exact linear segment.
+                return clamp_16_16(p0 + num.div_ceil(dt) as u32);
+            }
+            i += 1;
+        }
+        clamp_pct(last.pwm_pct)
+    }
+}
+
+/// Resolves a global custom fan curve and semicolon-separated per-BDF override map
+/// (e.g. `b"0000:01:00.0=50:30,65:50,75:70,82:100;02:00.0=off"`) for `(domain, bus, dev, func)`.
+///
+/// Returns `(resolution, malformed_map_entry)` where `malformed_map_entry` points to the first
+/// non-empty map entry whose `BDF=...` prefix could not be parsed (if any).
+#[inline(never)]
+pub fn resolve_fan_curve_for_bdf<'a>(
+    global_spec: &'a [u8],
+    map_spec: &'a [u8],
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> (FanCurveResolution<'a>, Option<&'a [u8]>) {
+    let mut matched_rhs: Option<&'a [u8]> = None;
+    let mut first_bad_entry: Option<&'a [u8]> = None;
+
+    let mut rest = map_spec;
+    while !rest.is_empty() {
+        let (entry_raw, next) = match find_byte(rest, b';') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[][..]),
+        };
+        rest = next;
+        let entry = trim_ascii(entry_raw);
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(eq_pos) = find_byte(entry, b'=') else {
+            if first_bad_entry.is_none() {
+                first_bad_entry = Some(entry);
+            }
+            continue;
+        };
+        let bdf = trim_ascii(&entry[..eq_pos]);
+        let rhs = trim_ascii(&entry[eq_pos + 1..]);
+        let Some((dom_opt, b, d, f)) = parse_bdf_prefix(bdf) else {
+            if first_bad_entry.is_none() {
+                first_bad_entry = Some(entry);
+            }
+            continue;
+        };
+        if dom_opt.is_none_or(|dom| dom == domain) && b == bus && d == dev && f == func {
+            matched_rhs = Some(rhs);
+        }
+    }
+
+    if let Some(rhs) = matched_rhs {
+        if is_vbios_keyword(rhs) {
+            return (FanCurveResolution::Vbios, first_bad_entry);
+        }
+        return match FanCurve::parse_bytes(rhs) {
+            Ok(curve) => (FanCurveResolution::Custom(curve), first_bad_entry),
+            Err(err) => (
+                FanCurveResolution::Invalid {
+                    err,
+                    from_map: true,
+                    raw: rhs,
+                },
+                first_bad_entry,
+            ),
+        };
+    }
+
+    let global = trim_ascii(global_spec);
+    if is_vbios_keyword(global) {
+        return (FanCurveResolution::Vbios, first_bad_entry);
+    }
+    match FanCurve::parse_bytes(global) {
+        Ok(curve) => (FanCurveResolution::Custom(curve), first_bad_entry),
+        Err(err) => (
+            FanCurveResolution::Invalid {
+                err,
+                from_map: false,
+                raw: global,
+            },
+            first_bad_entry,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -1206,5 +1575,155 @@ mod tests {
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(short_buf, [0xa5u8; 8]);
+    }
+
+    #[test]
+    fn fan_curve_parser_accepts_valid_and_rejects_invalid_specs() {
+        let c = FanCurve::parse("50:30,65:50,75:70,82:100").unwrap();
+        assert_eq!(
+            c.points(),
+            &[
+                FanCurvePoint {
+                    temp_c: 50,
+                    pwm_pct: 30
+                },
+                FanCurvePoint {
+                    temp_c: 65,
+                    pwm_pct: 50
+                },
+                FanCurvePoint {
+                    temp_c: 75,
+                    pwm_pct: 70
+                },
+                FanCurvePoint {
+                    temp_c: 82,
+                    pwm_pct: 100
+                },
+            ]
+        );
+        // Whitespace around commas, flat curve, boundary values, and max 8 points all pass.
+        let flat = FanCurve::parse(" 0:60 , 105:60 ").unwrap();
+        assert_eq!(flat.points().len(), 2);
+        let max8 = FanCurve::parse("30:20,40:30,50:40,60:50,70:60,75:70,80:85,85:100").unwrap();
+        assert_eq!(max8.points().len(), MAX_CURVE_POINTS);
+
+        assert_eq!(FanCurve::parse(""), Err(FanCurveError::Empty));
+        assert_eq!(FanCurve::parse("   "), Err(FanCurveError::Empty));
+        assert_eq!(FanCurve::parse("50:30"), Err(FanCurveError::TooFewPoints));
+        assert_eq!(
+            FanCurve::parse("20:10,30:20,40:30,50:40,60:50,70:60,75:70,80:85,85:100"),
+            Err(FanCurveError::TooManyPoints)
+        );
+        for bad in [
+            "50:30,",
+            ",50:30,70:80",
+            "50:30,,70:80",
+            "50-30,70:80",
+            "50:30:1,70:80",
+            "50:abc,70:80",
+            "-5:30,70:80",
+            "50: 30,70:80",
+            "50 :30,70:80",
+        ] {
+            assert_eq!(
+                FanCurve::parse(bad),
+                Err(FanCurveError::MalformedPoint),
+                "expected MalformedPoint for {bad:?}"
+            );
+        }
+        assert_eq!(
+            FanCurve::parse("50:30,106:100"),
+            Err(FanCurveError::TempOutOfRange)
+        );
+        assert_eq!(
+            FanCurve::parse("50:30,50:60"),
+            Err(FanCurveError::NonMonotonicTemp)
+        );
+        assert_eq!(
+            FanCurve::parse("70:50,60:80"),
+            Err(FanCurveError::NonMonotonicTemp)
+        );
+        assert_eq!(
+            FanCurve::parse("50:30,80:101"),
+            Err(FanCurveError::PctOutOfRange)
+        );
+        assert_eq!(
+            FanCurve::parse("50:60,70:40"),
+            Err(FanCurveError::DecreasingPct)
+        );
+    }
+
+    #[test]
+    fn fan_curve_bdf_map_resolution_matches_and_falls_back_cleanly() {
+        let global = b"50:30,80:100";
+        let map = b"0000:01:00.0=50:40,75:80,82:100;02:00.0=off;0000:03:00.0=bad;0000:01:00.0=45:35,80:100";
+
+        // Last matching entry wins for 0000:01:00.0.
+        let (res, bad) = resolve_fan_curve_for_bdf(global, map, 0, 1, 0, 0);
+        assert_eq!(bad, None);
+        assert_eq!(
+            res,
+            FanCurveResolution::Custom(FanCurve::parse("45:35,80:100").unwrap())
+        );
+
+        // Short BDF '02:00.0=off' explicitly selects VBIOS over global.
+        let (res, bad) = resolve_fan_curve_for_bdf(global, map, 1, 2, 0, 0);
+        assert_eq!(bad, None);
+        assert_eq!(res, FanCurveResolution::Vbios);
+
+        // Matched invalid BDF entry reports Invalid (does not silently fall back to global).
+        let (res, _) = resolve_fan_curve_for_bdf(global, map, 0, 3, 0, 0);
+        assert_eq!(
+            res,
+            FanCurveResolution::Invalid {
+                err: FanCurveError::MalformedPoint,
+                from_map: true,
+                raw: b"bad",
+            }
+        );
+
+        // Absent BDF uses global curve.
+        let (res, _) = resolve_fan_curve_for_bdf(global, map, 0, 4, 0, 0);
+        assert_eq!(
+            res,
+            FanCurveResolution::Custom(FanCurve::parse("50:30,80:100").unwrap())
+        );
+
+        // Empty global and absent map selects VBIOS.
+        let (res, _) = resolve_fan_curve_for_bdf(b"", b"", 0, 4, 0, 0);
+        assert_eq!(res, FanCurveResolution::Vbios);
+
+        // Malformed BDF entry in map is flagged while valid entries still resolve.
+        let (res, bad) =
+            resolve_fan_curve_for_bdf(b"", b"notabdf;0000:05:00.0=50:30,80:100", 0, 5, 0, 0);
+        assert_eq!(bad, Some(&b"notabdf"[..]));
+        assert_eq!(
+            res,
+            FanCurveResolution::Custom(FanCurve::parse("50:30,80:100").unwrap())
+        );
+    }
+
+    #[test]
+    fn fan_curve_eval_interpolates_between_knots_and_clamps_to_bounds() {
+        // A segment whose end lies above the cooler maximum keeps its requested slope
+        // inside the bounds: 40:25 to 80:100 is 62.5 % at 60 C, not the 55 % that
+        // interpolating between the clamped knots (25 and 85) gives.
+        let steep = FanCurve::parse("40:25,80:100").unwrap();
+        assert_eq!(
+            steep.eval_pwm_16_16(60 << 8, 25, 85),
+            (pct_to_ufxp16_16(25) + pct_to_ufxp16_16(100)).div_ceil(2)
+        );
+        assert_eq!(steep.eval_pwm_16_16(76 << 8, 25, 85), pct_to_ufxp16_16(85));
+        assert_eq!(steep.eval_pwm_16_16(30 << 8, 25, 85), pct_to_ufxp16_16(25));
+        assert_eq!(steep.eval_pwm_16_16(90 << 8, 25, 85), pct_to_ufxp16_16(85));
+
+        let flat = FanCurve::parse("0:60,105:60").unwrap();
+        for temp_c in [0u8, 40, 60, 105] {
+            assert_eq!(
+                flat.eval_pwm_16_16(i32::from(temp_c) << 8, 20, 80),
+                pct_to_ufxp16_16(60),
+                "flat curve at {temp_c} C"
+            );
+        }
     }
 }
