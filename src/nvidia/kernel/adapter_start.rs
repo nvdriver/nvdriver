@@ -1406,6 +1406,7 @@ struct StageOwner<'a> {
     system_encryption: bool,
     /// Raw `gv100_cg` module parameter (#1803), validated at the start of
     /// the open; `run_load` maps it through `Gv100CgMode::from_param`.
+    #[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
     gv100_cg: u32,
     /// Baselines the opt-in OBJBUS provider saved during StateLoad; the
     /// teardown restores them in reverse order.
@@ -1978,7 +1979,8 @@ impl<'a> StageOwner<'a> {
         // record is present. The restore is noted under `NOTE_RESTORE` and
         // never fails the open: the provider is opt-in and diagnostic, so a
         // baseline that cannot be restored is carried by the note, not by the
-        // open's result.
+        // open's result (stock divergence SD-5201d: whether stock's teardown
+        // restores the OBJBUS clock-gating tables is unverified).
         #[cfg(not(nv_rs_edu_guest))]
         {
             if let Some(saved) = self.gv100_objbus_saved.take() {

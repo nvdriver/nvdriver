@@ -56,8 +56,9 @@
 //! Declared differences from the traced run:
 //! - The provider reads each register's original value once before writing
 //!   it, so teardown can restore it (the save mechanism of `gm107_cg`
-//!   (#2999)); the stock sequence itself reads nothing. The write sequence
-//!   stays the exact oracle.
+//!   (#2999)); the stock sequence reads none of the registers it writes
+//!   (its six reads, `0x1100` and the rest, are of other registers and come
+//!   after the eleven writes). The write sequence stays the exact oracle.
 //! - The feature words the table loads consult are zero (the state of a new
 //!   GPU object before any registry read). With zero words the default
 //!   feature state is 0, so both tables load as enabled, which reproduces
@@ -66,10 +67,12 @@
 //!   (stock divergence SD-5211).
 //! - Only region 0x1000 is provided. Any other region fails closed with
 //!   NOT_SUPPORTED rather than guessing a table.
-//! - `_nv036619rm` (`os_is_vgx_hyper`) returns false: it is an OS-level
-//!   vGPU-host check with no BAR0 access (reports/
-//!   nvidia-580-artificial-restrictions-rea.md), and the traced board is
-//!   bare metal, so the traced run never writes register 0x1538 from it.
+//! - `_nv036619rm` (`os_is_vgx_hyper`) returns false. In stock it is the
+//!   compile-time `NV_VGX_HYPER` flag, false on the bare-metal build the
+//!   trace came from; the provider does not consult nvdriver's own
+//!   `BuildProduct` answer, and with OBJBUS+461 zero on GV100 the flag
+//!   changes no write, so the traced run never writes register 0x1538 from
+//!   it (stock divergence SD-5201c).
 use core::ffi::c_void;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
@@ -184,7 +187,15 @@ impl SavedRegs {
 /// Records each register's original value before the provider's first write
 /// to it, the way `apply_gm107_cg` (#2999) does, so teardown can restore the
 /// bus unit to the state it found. A register whose baseline cannot be
-/// recorded is left untouched and counted as skipped, never written.
+/// recorded is left untouched and counted as skipped, never written (stock
+/// divergence SD-5201b).
+///
+/// This is not a second copy of `apply_entry` in `gm107_clock_gating` (#2999):
+/// that walks gm107 table rows with its own counters, while this wraps the
+/// `RegisterIo` the load path drives, so each write the loader makes is saved
+/// without the loader knowing. The baseline read before each write is a
+/// divergence from stock: the traced segment 56 issues six reads, but none of
+/// a register it writes, so stock keeps no baseline (stock divergence SD-5201).
 struct SavingIo<'a, R> {
     inner: &'a mut R,
     saved: &'a mut SavedRegs,
@@ -199,6 +210,7 @@ impl<R: RegisterIo> RegisterIo for SavingIo<'_, R> {
             self.saved.skipped = self.saved.skipped.saturating_add(1);
             return Ok(());
         }
+        // Baseline read before the write (stock divergence SD-5201).
         let orig = match self.inner.read32(offset) {
             Ok(orig) => orig,
             Err(_) => {
@@ -513,8 +525,11 @@ impl<R: RegisterIo> bus_stage::LoadServices for ObjbusLoad<'_, R> {
     fn nv039553(&mut self) -> Result<ExecutedStatus, NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
     }
-    /// _nv036619rm, `os_is_vgx_hyper`: an OS-level vGPU-host check with no
-    /// BAR0 access. False on the bare-metal board the trace came from.
+    /// _nv036619rm, `os_is_vgx_hyper`: in stock the compile-time
+    /// `NV_VGX_HYPER` flag, not a GPU or host query. This provider always
+    /// answers false, the value of the bare-metal build the trace came from,
+    /// without consulting `BuildProduct::current()`; with OBJBUS+461 zero on
+    /// GV100 the answer changes no write (stock divergence SD-5201c).
     fn nv036619(&mut self) -> Result<bool, NvStatus> {
         Ok(false)
     }
