@@ -7686,7 +7686,14 @@ mod pm_verify_tests {
     #[test]
     fn a_missing_file_of_the_signed_start_ends_it_before_the_card_is_set_up() {
         use crate::gp100_signed_gr::tests::Files;
+        unsafe extern "C" {
+            fn fixture_gp100_cold_post_set(mode: u32);
+        }
         const SXM2: u16 = 0x15f9;
+        // This test covers the start of the parameter's value 0, where the fixture's
+        // default auto mode would cold-POST-classify the fixture's 15f8 board first.
+        // SAFETY: the setter changes only this thread's fixture parameter.
+        unsafe { fixture_gp100_cold_post_set(0) };
         let without = start_gp100(PCIE_16GB);
         assert_ne!(without.1, 0);
 
