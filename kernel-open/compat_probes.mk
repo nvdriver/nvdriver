@@ -7,6 +7,11 @@ ifeq ($(shell grep -A2 -E 'pci_resize_resource' $(NV_RS_PCI_H) 2>/dev/null | gre
 ccflags-y += -DNV_RS_PCI_RESIZE_EXCLUDE_BARS
 endif
 
+# struct pci_host_bridge::no_inc_mrrs was added after Linux 5.15.
+ifeq ($(shell grep -qs 'no_inc_mrrs' $(NV_RS_PCI_H) && echo y),y)
+ccflags-y += -DNV_RS_HAVE_PCI_HOST_BRIDGE_NO_INC_MRRS
+endif
+
 NV_RS_TIMER_H := $(srctree)/include/linux/timer.h
 ifeq ($(shell grep -q 'timer_delete_sync' $(NV_RS_TIMER_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_TIMER_DELETE_SYNC

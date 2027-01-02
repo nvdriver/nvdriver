@@ -31,6 +31,10 @@ bool nv_rs_pci_atomic_ops_enabled(struct nv_rs_pci *pci);
 bool nv_rs_pci_atomic_ops_root_route(struct nv_rs_pci *pci);
 /* Drain deferred Relaxed Ordering restore entries and drop their pci_dev references on module exit. */
 void nv_rs_pci_ro_exit(void);
+/* Opt-in PCIe MaxReadReqSize override (0=untouched default). */
+u32 nv_rs_pcie_mrrs(void);
+/* Drain deferred MRRS restore entries and drop their pci_dev references on module exit. */
+void nv_rs_pci_mrrs_exit(void);
 bool nv_rs_pci_get(struct nv_rs_pci *pci);
 void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);

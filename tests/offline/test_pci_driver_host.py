@@ -436,10 +436,14 @@ int pci_register_driver(struct pci_driver *drv)
     drv->driver.dev_groups = drv->dev_groups;
     return 0;
 }
+static int mock_teardown_seq = 0;
+static int mock_pci_unregister_seq = 0;
+static int mock_mrrs_exit_seq = 0;
 void pci_unregister_driver(struct pci_driver *drv)
 {
     assert(drv == mock_registered_driver);
     mock_pci_unregister_calls++;
+    mock_pci_unregister_seq = ++mock_teardown_seq;
     mock_registered_driver = NULL;
 }
 
@@ -591,7 +595,13 @@ int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value)
     return 0;
 }
 static int mock_ro_exit_calls = 0;
+static int mock_mrrs_exit_calls = 0;
 void nv_rs_pci_ro_exit(void) { mock_ro_exit_calls++; }
+void nv_rs_pci_mrrs_exit(void)
+{
+    mock_mrrs_exit_calls++;
+    mock_mrrs_exit_seq = ++mock_teardown_seq;
+}
 static int mock_revoke_bm_calls = 0;
 void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *pci)
 {
@@ -964,8 +974,13 @@ static void test_register_and_rollback(void)
     mock_pci_unregister_calls = 0;
     mock_rmapi_stop_reclaim_calls = 0;
     mock_ro_exit_calls = 0;
+    mock_mrrs_exit_calls = 0;
+    mock_teardown_seq = 0;
+    mock_pci_unregister_seq = 0;
+    mock_mrrs_exit_seq = 0;
     assert(nv_rs_pci_driver_register() == -ENODEV);
     assert(mock_pci_unregister_calls == 1 && mock_rmapi_stop_reclaim_calls == 1 && mock_ro_exit_calls == 1);
+    assert(mock_mrrs_exit_calls == 1 && mock_mrrs_exit_seq > mock_pci_unregister_seq);
     assert(mock_registered_driver == NULL && mock_wq_storage.active == 0);
     mock_plat_reg_ret = 0;
 
@@ -1578,8 +1593,13 @@ int main(void)
     mock_plat_unreg_calls = 0;
     mock_pci_unregister_calls = 0;
     mock_wq_destroy_calls = 0;
+    mock_mrrs_exit_calls = 0;
+    mock_teardown_seq = 0;
+    mock_pci_unregister_seq = 0;
+    mock_mrrs_exit_seq = 0;
     nv_rs_pci_driver_unregister();
     assert(mock_plat_unreg_calls == 1 && mock_pci_unregister_calls == 1 && mock_wq_destroy_calls == 1);
+    assert(mock_mrrs_exit_calls == 1 && mock_mrrs_exit_seq > mock_pci_unregister_seq);
     assert(mock_wq_storage.active == 0 && mock_live_allocs == 0 && mock_mutex_depth == 0);
     puts("OK");
     return 0;

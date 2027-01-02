@@ -950,6 +950,7 @@ void nv_rs_pci_pm_runtime_err_stop(struct nv_rs_pci *pci) { (void)pci; M.pci_pm_
 void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *pci) { (void)pci; }
 int nv_rs_pci_flr_unbound(struct pci_dev *pdev) { (void)pdev; return 0; }
 void nv_rs_pci_ro_exit(void) {}
+void nv_rs_pci_mrrs_exit(void) {}
 void nv_rs_sriov_maybe_unhide_msix(struct pci_dev *pdev) { (void)pdev; }
 bool nv_rs_sriov_is_armed(void) { return false; }
 bool nv_rs_sriov_is_target_dev(const struct pci_dev *pdev) { (void)pdev; return false; }

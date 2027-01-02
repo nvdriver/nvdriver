@@ -28,6 +28,8 @@ typedef uint64_t resource_size_t;
 #define PCI_COMMAND_MASTER 0x04
 #define PCI_EXP_DEVCTL 0x08
 #define PCI_EXP_DEVCTL_RELAX_EN 0x0010
+#define PCI_EXP_DEVCTL_READRQ 0x7000
+#define PCI_EXP_DEVCTL_PAYLOAD 0x00e0
 #define PCI_EXP_DEVSTA 0x0a
 #define PCI_EXP_DEVSTA_TRPND 0x20
 #define PCI_DEV_FLAGS_NO_RELAXED_ORDERING (1u << 11)
@@ -107,10 +109,14 @@ static inline bool device_trylock(struct device *d)
 static inline void device_unlock(struct device *d)
 { assert(d->locked); d->locked = false; }
 struct pci_driver {const char *name;};
+struct pci_host_bridge {bool preserve_config; bool no_inc_mrrs;};
+#ifndef NV_RS_KBUILD_PROBED
+#define NV_RS_HAVE_PCI_HOST_BRIDGE_NO_INC_MRRS 1
+#endif
+static struct pci_host_bridge rebar_host_bridge;
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource {struct resource *child,*parent; resource_size_t start,end; unsigned long flags;};
 static inline resource_size_t resource_size(const struct resource *r){return r->end-r->start+1;}
-struct pci_host_bridge {bool preserve_config;};
 #endif
 #if defined(NV_RS_PCI_TEST_RELAXED_ORDERING) || defined(NV_RS_PCI_TEST_SRIOV)
 struct pci_dev;
@@ -152,6 +158,21 @@ bool scratch30_survives;
 int power_error, reset_error;
 unsigned int resets;
 u16 device_status;
+#ifdef NV_RS_PCI_TEST_MRRS
+int mrrs_bytes;
+int mrrs_mps;
+bool mrrs_mps_clamp;
+int mrrs_write_mismatch_once;
+int mrrs_set_error;
+bool mrrs_ignore_set;
+bool mrrs_fail_readback;
+bool mrrs_devctl_all_ones;
+unsigned int mrrs_reads;
+unsigned int mrrs_read_fail_at;
+unsigned int mrrs_read_fail_from;
+unsigned int mrrs_all_ones_at;
+unsigned int mrrs_sets;
+#endif
 #ifdef NV_RS_PCI_TEST_REBAR
 #ifdef NV_RS_PCI_TEST_SRIOV
 struct resource resource[13]; /* 6 PF BARs, the ROM, 6 VF BARs */
@@ -216,7 +237,6 @@ static resource_size_t pci_resource_start(struct pci_dev*p,int bar){return bar==
 /* As in Linux: a resource whose end is 0 has no length. */
 static resource_size_t pci_resource_len(struct pci_dev*p,int bar){return bar==0?p->length:(p->resource[bar].end?resource_size(&p->resource[bar]):0);}
 static unsigned long rebar_possible_sizes;
-static struct pci_host_bridge rebar_host_bridge;
 static struct pci_dev *rebar_vga_default;
 static bool rebar_video_primary;
 static u16 rebar_pci_cmd;
@@ -291,7 +311,6 @@ static int pci_rebar_bytes_to_size(u64 bytes)
     }
     return size;
 }
-static struct pci_host_bridge *pci_find_host_bridge(mock_pci_bus_t bus){(void)bus;return &rebar_host_bridge;}
 static struct pci_dev *vga_default_device(void){return rebar_vga_default;}
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 static inline bool video_is_primary_device(struct device *dev){(void)dev;return rebar_video_primary;}
@@ -435,8 +454,62 @@ static int pci_wait_for_pending_transaction(struct pci_dev *p)
     return !p->pending_timeout;
 }
 static void udelay(unsigned long us) { (void)us; }
+static inline struct pci_host_bridge *pci_find_host_bridge(mock_pci_bus_t bus){(void)bus;return &rebar_host_bridge;}
+#ifdef NV_RS_PCI_TEST_MRRS
+static inline unsigned int mock_encode_mrrs(int bytes)
+{
+    switch (bytes) {
+    case 128: return 0u;
+    case 256: return 1u;
+    case 512: return 2u;
+    case 1024: return 3u;
+    case 2048: return 4u;
+    case 4096: return 5u;
+    default: return 7u;
+    }
+}
+static inline int pcie_get_readrq(struct pci_dev *p)
+{
+    p->mrrs_reads++;
+    if (p->mrrs_fail_readback ||
+        (p->mrrs_read_fail_at && p->mrrs_reads == p->mrrs_read_fail_at))
+        return -5;
+    return p->mrrs_bytes;
+}
+static inline int pcie_set_readrq(struct pci_dev *p, int rq)
+{
+    p->mrrs_sets++;
+    if (p->mrrs_set_error)
+        return p->mrrs_set_error;
+    if (!p->mrrs_ignore_set)
+        p->mrrs_bytes = (p->mrrs_mps_clamp && rq > p->mrrs_mps) ? p->mrrs_mps : rq;
+    return 0;
+}
+#else
+static inline int pcie_get_readrq(struct pci_dev *p) { (void)p; return 4096; }
+static inline int pcie_set_readrq(struct pci_dev *p, int rq) { (void)p; (void)rq; return 0; }
+#endif
 static int pcie_capability_read_word(struct pci_dev *p, int where, u16 *value)
 {
+#ifdef NV_RS_PCI_TEST_MRRS
+    if (where == PCI_EXP_DEVCTL) {
+        p->mrrs_reads++;
+        if (p->mrrs_fail_readback ||
+            (p->mrrs_read_fail_at && p->mrrs_reads == p->mrrs_read_fail_at) ||
+            (p->mrrs_read_fail_from && p->mrrs_reads >= p->mrrs_read_fail_from)) {
+            *value = 0;
+            return -EIO;
+        }
+        if (p->mrrs_devctl_all_ones ||
+            (p->mrrs_all_ones_at && p->mrrs_reads == p->mrrs_all_ones_at)) {
+            *value = 0xffffu;
+            return 0;
+        }
+        *value = (u16)((mock_encode_mrrs(p->mrrs_bytes) << 12) |
+                       (mock_encode_mrrs(p->mrrs_mps) << 5));
+        return 0;
+    }
+#endif
 #ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
     if (where == PCI_EXP_DEVCTL) {
         p->devctl_reads++;
@@ -450,9 +523,10 @@ static int pcie_capability_read_word(struct pci_dev *p, int where, u16 *value)
     *value = p->device_status;
     return p->device_status_read_error;
 }
-#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
-static int pcie_capability_set_word(struct pci_dev *p, int where, u16 set)
+#if defined(NV_RS_PCI_TEST_RELAXED_ORDERING) || defined(NV_RS_PCI_TEST_MRRS)
+static inline int pcie_capability_set_word(struct pci_dev *p, int where, u16 set)
 {
+#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
     assert(where == PCI_EXP_DEVCTL);
     p->devctl_sets++;
     if (p->devctl_write_error)
@@ -460,16 +534,75 @@ static int pcie_capability_set_word(struct pci_dev *p, int where, u16 set)
     if (!p->devctl_ignore_set)
         p->device_control |= set;
     return 0;
+#else
+    (void)p; (void)where; (void)set;
+    return 0;
+#endif
 }
-static int pcie_capability_clear_word(struct pci_dev *p, int where, u16 clear)
+static inline int pcie_capability_clear_word(struct pci_dev *p, int where, u16 clear)
 {
+#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
     assert(where == PCI_EXP_DEVCTL);
     p->devctl_clears++;
     if (p->devctl_write_error)
         return p->devctl_write_error;
     p->device_control &= (u16)~clear;
     return 0;
+#else
+    (void)p; (void)where; (void)clear;
+    return 0;
+#endif
 }
+static inline int pcie_capability_write_word(struct pci_dev *p, int where, u16 val)
+{
+#ifdef NV_RS_PCI_TEST_MRRS
+    if (where == PCI_EXP_DEVCTL) {
+        unsigned int enc = (val & PCI_EXP_DEVCTL_READRQ) >> 12;
+
+        p->mrrs_sets++;
+        if (p->mrrs_set_error)
+            return p->mrrs_set_error;
+        if (!p->mrrs_ignore_set && enc <= 5u) {
+            int rq = 128 << enc;
+
+            if (p->mrrs_write_mismatch_once > 0) {
+                rq = p->mrrs_write_mismatch_once;
+                p->mrrs_write_mismatch_once = 0;
+            }
+            p->mrrs_bytes = rq;
+        }
+        return 0;
+    }
+#endif
+    (void)p; (void)where; (void)val;
+    return 0;
+}
+static inline int pcie_capability_clear_and_set_word(struct pci_dev *p, int where, u16 clear, u16 set)
+{
+#ifdef NV_RS_PCI_TEST_MRRS
+    if (where == PCI_EXP_DEVCTL && (clear & PCI_EXP_DEVCTL_READRQ) == PCI_EXP_DEVCTL_READRQ) {
+        unsigned int enc = (set & PCI_EXP_DEVCTL_READRQ) >> 12;
+
+        p->mrrs_sets++;
+        if (p->mrrs_set_error)
+            return p->mrrs_set_error;
+        if (!p->mrrs_ignore_set && enc <= 5u)
+            p->mrrs_bytes = 128 << enc;
+        return 0;
+    }
+#endif
+    (void)p; (void)where; (void)clear; (void)set;
+    return 0;
+}
+#else
+static inline int pcie_capability_set_word(struct pci_dev *p, int where, u16 set)
+{ (void)p; (void)where; (void)set; return 0; }
+static inline int pcie_capability_clear_word(struct pci_dev *p, int where, u16 clear)
+{ (void)p; (void)where; (void)clear; return 0; }
+static inline int pcie_capability_write_word(struct pci_dev *p, int where, u16 val)
+{ (void)p; (void)where; (void)val; return 0; }
+static inline int pcie_capability_clear_and_set_word(struct pci_dev *p, int where, u16 clear, u16 set)
+{ (void)p; (void)where; (void)clear; (void)set; return 0; }
 #endif
 #ifdef NV_RS_PCI_MOCK_FALCON
 static u32 nv_rs_fixture_mmio_read(const u32 *address);

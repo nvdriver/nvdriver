@@ -419,6 +419,8 @@ MOCK_PCI_H = """\
 #define PCI_COMMAND_MASTER 0x0004
 #define PCI_EXP_DEVCTL 0x08
 #define PCI_EXP_DEVCTL_RELAX_EN 0x0010
+#define PCI_EXP_DEVCTL_READRQ 0x7000
+#define PCI_EXP_DEVCTL_PAYLOAD 0x00e0
 #define PCI_EXP_DEVSTA 0x0a
 #define PCI_EXP_DEVSTA_TRPND 0x0020
 #define PCI_EXP_DEVCAP2 0x24
@@ -466,7 +468,7 @@ struct device {
     struct { atomic_t usage_count; } power;
 };
 struct pci_driver { const char *name; };
-struct pci_host_bridge { bool preserve_config; };
+struct pci_host_bridge { bool preserve_config; bool no_inc_mrrs; };
 struct pci_dev;
 struct pci_bus {
     struct pci_dev *self;
@@ -490,6 +492,7 @@ struct pci_dev {
     u16 pci_command;
     u16 pcie_devctl;
     u16 pcie_devsta;
+    int pcie_readrq;
     u16 pmcsr;
     u32 saved_config_space[16];
     struct resource resource[12];
@@ -536,6 +539,10 @@ int pcie_capability_read_word(struct pci_dev *p, int pos, u16 *val);
 int pcie_capability_read_dword(struct pci_dev *p, int pos, u32 *val);
 int pcie_capability_set_word(struct pci_dev *p, int pos, u16 set);
 int pcie_capability_clear_word(struct pci_dev *p, int pos, u16 clear);
+int pcie_capability_write_word(struct pci_dev *p, int pos, u16 val);
+int pcie_capability_clear_and_set_word(struct pci_dev *p, int pos, u16 clear, u16 set);
+int pcie_get_readrq(struct pci_dev *p);
+int pcie_set_readrq(struct pci_dev *p, int rq);
 int pci_save_state(struct pci_dev *p);
 void pci_restore_state(struct pci_dev *p);
 int pci_set_power_state(struct pci_dev *p, int state);
@@ -559,9 +566,9 @@ MOCK_EMPTY_H = """\
 #endif
 """
 
-MOCK_BUS_H = "#define BUS_NOTIFY_DEL_DEVICE 2\n#define BUS_NOTIFY_UNBOUND_DRIVER 6\n#define NOTIFY_DONE 0\nstruct bus_type { int unused; };\nstruct notifier_block { int (*notifier_call)(struct notifier_block *, unsigned long, void *); };\nextern struct bus_type pci_bus_type;\nint bus_register_notifier(struct bus_type *, struct notifier_block *);\nint bus_unregister_notifier(struct bus_type *, struct notifier_block *);\n"
-MOCK_IOMMU_H = "struct device; struct iommu_domain;\nstatic inline struct iommu_domain *iommu_get_domain_for_dev(struct device *d) { (void)d; return NULL; }\nstatic inline bool device_iommu_mapped(struct device *d) { (void)d; return false; }\n"
-MOCK_DMA_MAP_OPS_H = "struct device; struct dma_map_ops;\nstatic inline const struct dma_map_ops *get_dma_ops(struct device *d) { (void)d; return NULL; }\n"
+MOCK_BUS_H = "#ifndef _MOCK_BUS_H\n#define _MOCK_BUS_H\n#define BUS_NOTIFY_DEL_DEVICE 2\n#define BUS_NOTIFY_UNBOUND_DRIVER 6\n#define NOTIFY_DONE 0\nstruct bus_type { int unused; };\nstruct notifier_block { int (*notifier_call)(struct notifier_block *, unsigned long, void *); };\nextern struct bus_type pci_bus_type;\nint bus_register_notifier(struct bus_type *, struct notifier_block *);\nint bus_unregister_notifier(struct bus_type *, struct notifier_block *);\n#endif\n"
+MOCK_IOMMU_H = "#ifndef _MOCK_IOMMU_H\n#define _MOCK_IOMMU_H\nstruct device; struct iommu_domain;\nstatic inline struct iommu_domain *iommu_get_domain_for_dev(struct device *d) { (void)d; return NULL; }\nstatic inline bool device_iommu_mapped(struct device *d) { (void)d; return false; }\n#endif\n"
+MOCK_DMA_MAP_OPS_H = "#ifndef _MOCK_DMA_MAP_OPS_H\n#define _MOCK_DMA_MAP_OPS_H\nstruct device; struct dma_map_ops;\nstatic inline const struct dma_map_ops *get_dma_ops(struct device *d) { (void)d; return NULL; }\n#endif\n"
 MOCK_KTIME_H = "#include <linux/types.h>\nu64 ktime_get_ns(void);\n"
 
 HARNESS_C = r"""
@@ -933,6 +940,44 @@ int pcie_capability_clear_word(struct pci_dev *p, int pos, u16 clear) {
         return 0;
     }
     return -EINVAL;
+}
+int pcie_capability_write_word(struct pci_dev *p, int pos, u16 val) {
+    if (pos == PCI_EXP_DEVCTL) {
+        unsigned int enc = (val & PCI_EXP_DEVCTL_READRQ) >> 12;
+        p->pcie_devctl = val;
+        if (enc <= 5u)
+            p->pcie_readrq = 128 << enc;
+        return 0;
+    }
+    return -EINVAL;
+}
+int pcie_capability_clear_and_set_word(struct pci_dev *p, int pos, u16 clear, u16 set) {
+    if (pos == PCI_EXP_DEVCTL) {
+        p->pcie_devctl = (u16)((p->pcie_devctl & ~clear) | set);
+        if ((clear & PCI_EXP_DEVCTL_READRQ) == PCI_EXP_DEVCTL_READRQ) {
+            unsigned int enc = (set & PCI_EXP_DEVCTL_READRQ) >> 12;
+            if (enc <= 5u)
+                p->pcie_readrq = 128 << enc;
+        }
+        return 0;
+    }
+    return -EINVAL;
+}
+int pcie_get_readrq(struct pci_dev *p) { return p->pcie_readrq; }
+int pcie_set_readrq(struct pci_dev *p, int rq) {
+    unsigned int enc = 0;
+    switch (rq) {
+    case 128: enc = 0; break;
+    case 256: enc = 1; break;
+    case 512: enc = 2; break;
+    case 1024: enc = 3; break;
+    case 2048: enc = 4; break;
+    case 4096: enc = 5; break;
+    default: return -EINVAL;
+    }
+    p->pcie_readrq = rq;
+    p->pcie_devctl = (u16)((p->pcie_devctl & ~PCI_EXP_DEVCTL_READRQ) | (enc << 12));
+    return 0;
 }
 int pci_save_state(struct pci_dev *p) {
     if (M.save_state_ret)
@@ -1726,46 +1771,49 @@ int main(void)
 
 
 class PciAdapterKernelHostTests(unittest.TestCase):
+    @staticmethod
+    def _write_mock_headers(root: pathlib.Path) -> None:
+        linux_dir = root / "inc" / "linux"
+        gen_dir = root / "inc" / "generated"
+        linux_dir.mkdir(parents=True)
+        gen_dir.mkdir(parents=True)
+        linux_headers = {
+            "types.h": MOCK_TYPES_H,
+            "version.h": MOCK_VERSION_H,
+            "bitops.h": MOCK_BITOPS_H,
+            "atomic.h": MOCK_ATOMIC_H,
+            "kref.h": MOCK_KREF_H,
+            "list.h": MOCK_LIST_H,
+            "mutex.h": MOCK_MUTEX_H,
+            "spinlock.h": MOCK_SPINLOCK_H,
+            "sched.h": MOCK_SCHED_H,
+            "workqueue.h": MOCK_WORKQUEUE_H,
+            "slab.h": MOCK_SLAB_H,
+            "delay.h": MOCK_DELAY_H,
+            "jiffies.h": MOCK_JIFFIES_H,
+            "io.h": MOCK_IO_H,
+            "io-64-nonatomic-lo-hi.h": MOCK_EMPTY_H,
+            "string.h": MOCK_EMPTY_H,
+            "module.h": MOCK_MODULE_H,
+            "moduleparam.h": MOCK_MODULEPARAM_H,
+            "dma-mapping.h": MOCK_DMA_MAPPING_H,
+            "pm_runtime.h": MOCK_PM_RUNTIME_H,
+            "vgaarb.h": MOCK_VGAARB_H,
+            "pci.h": MOCK_PCI_H,
+            "iommu.h": MOCK_IOMMU_H,
+            "dma-map-ops.h": MOCK_DMA_MAP_OPS_H,
+            "ktime.h": MOCK_KTIME_H,
+        }
+        for name, content in linux_headers.items():
+            (linux_dir / name).write_text(content, encoding="utf-8")
+        (linux_dir / "device").mkdir(parents=True)
+        (linux_dir / "device" / "bus.h").write_text(MOCK_BUS_H, encoding="utf-8")
+        (gen_dir / "utsrelease.h").write_text(MOCK_UTSRELEASE_H, encoding="utf-8")
+
     def test_pci_adapter_kernel_mode(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nv-pci-adapter-kernel-") as tmp:
             root = pathlib.Path(tmp)
-            linux_dir = root / "inc" / "linux"
-            gen_dir = root / "inc" / "generated"
-            linux_dir.mkdir(parents=True)
-            gen_dir.mkdir(parents=True)
-
-            linux_headers = {
-                "types.h": MOCK_TYPES_H,
-                "version.h": MOCK_VERSION_H,
-                "bitops.h": MOCK_BITOPS_H,
-                "atomic.h": MOCK_ATOMIC_H,
-                "kref.h": MOCK_KREF_H,
-                "list.h": MOCK_LIST_H,
-                "mutex.h": MOCK_MUTEX_H,
-                "spinlock.h": MOCK_SPINLOCK_H,
-                "sched.h": MOCK_SCHED_H,
-                "workqueue.h": MOCK_WORKQUEUE_H,
-                "slab.h": MOCK_SLAB_H,
-                "delay.h": MOCK_DELAY_H,
-                "jiffies.h": MOCK_JIFFIES_H,
-                "io.h": MOCK_IO_H,
-                "io-64-nonatomic-lo-hi.h": MOCK_EMPTY_H,
-                "string.h": MOCK_EMPTY_H,
-                "module.h": MOCK_MODULE_H,
-                "moduleparam.h": MOCK_MODULEPARAM_H,
-                "dma-mapping.h": MOCK_DMA_MAPPING_H,
-                "pm_runtime.h": MOCK_PM_RUNTIME_H,
-                "vgaarb.h": MOCK_VGAARB_H,
-                "pci.h": MOCK_PCI_H,
-                "iommu.h": MOCK_IOMMU_H,
-                "dma-map-ops.h": MOCK_DMA_MAP_OPS_H,
-                "ktime.h": MOCK_KTIME_H,
-            }
-            for name, content in linux_headers.items():
-                (linux_dir / name).write_text(content, encoding="utf-8")
-            (linux_dir / "device").mkdir(parents=True)
-            (linux_dir / "device" / "bus.h").write_text(MOCK_BUS_H, encoding="utf-8")
-            (gen_dir / "utsrelease.h").write_text(MOCK_UTSRELEASE_H, encoding="utf-8")
+            self._write_mock_headers(root)
 
             harness = root / "harness.c"
             harness.write_text(HARNESS_C, encoding="utf-8")
@@ -1809,6 +1857,96 @@ class PciAdapterKernelHostTests(unittest.TestCase):
                 timeout=30,
             )
             self.assertIn("pci_adapter_kernel: PASS", run_res.stdout)
+
+    def test_mrrs_aer_close_access_preserves_restore_ownership(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nv_rs_pci_mrrs_aer_") as tmp:
+            root = pathlib.Path(tmp)
+            self._write_mock_headers(root)
+
+            harness_prefix = HARNESS_C.split("static void test_bar_index_open_and_ro(void)", 1)[0]
+            mrrs_c = (
+                harness_prefix
+                + '#include "' + str(PCI_ADAPTER_C) + '"\n'
+                + r"""
+static void test_mrrs_aer_close_access(void)
+{
+    struct pci_dev pdev;
+    struct pci_bus bus;
+    struct nv_rs_pci *p = NULL;
+
+    /* AER close_access sets removed=true before removal while tuning ownership
+     * still holds, so mark_removed restores MRRS (512) immediately with no pending entry. */
+    reset_mock();
+    init_pdev(&pdev, &bus, false);
+    pdev.driver = &g_drv_nvrs;
+    pdev.is_pcie = true;
+    pdev.pcie_readrq = 512;
+    pdev.pcie_devctl = (2u << 12) | (3u << 5); /* MPS=1024 */
+    pcie_mrrs = 1024;
+    assert(nv_rs_pci_open(&pdev, &p) == 0);
+    assert(pdev.pcie_readrq == 1024);
+    nv_rs_pci_close_access(p);
+    assert(nv_rs_pci_is_removed(p));
+    assert(!READ_ONCE(p->pcie_mrrs_removed));
+    nv_rs_pci_mark_removed(p);
+    assert(((pdev.pcie_devctl & PCI_EXP_DEVCTL_READRQ) >> 12) == 2);
+    assert(pdev.pcie_readrq == 512);
+    assert(nv_rs_pci_mrrs_pending_take(&pdev) == NULL);
+    nv_rs_pci_put(p);
+    pcie_mrrs = 0;
+    nv_rs_pci_mrrs_exit();
+}
+
+int main(void)
+{
+    test_mrrs_aer_close_access();
+    assert(mock_active_mutex_locks == 0);
+    printf("mrrs_aer_close_access: PASS\n");
+    return 0;
+}
+"""
+            )
+            src = root / "mrrs_aer_harness.c"
+            src.write_text(mrrs_c, encoding="utf-8")
+            binary = root / "pci_mrrs_aer_test"
+            compile_res = subprocess.run(
+                cc_cmd()
+                + [
+                    "-std=gnu11",
+                    "-UNDEBUG",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-Wno-sign-compare",
+                    "-Wno-unused-parameter",
+                    "-Wno-unused-function",
+                    "-Wno-unused-variable",
+                    "-DCONFIG_PM=1",
+                    f"-I{root / 'inc'}",
+                    f"-I{NVIDIA_INC}",
+                    f"-I{COMMON_INC}",
+                    str(src),
+                    "-o",
+                    str(binary),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(
+                compile_res.returncode,
+                0,
+                f"compile failed:\n{compile_res.stderr}",
+            )
+            run_res = run_probe(
+                binary,
+                "mrrs_aer_close_access",
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertIn("mrrs_aer_close_access: PASS", run_res.stdout)
 
 
 if __name__ == "__main__":
