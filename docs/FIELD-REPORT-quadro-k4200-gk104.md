@@ -5,7 +5,7 @@ Bare-metal validation notes for clean-room Kepler (`GK104`) support in `nvdriver
 > **Status on `master`:** `experimental_kepler` is currently **reserved and not yet active** on `master` (Kepler startup returns `-EOPNOTSUPP` regardless of its value), and `nvidia_rs_kepler_drm.ko` is **not yet built by `master`'s `kernel-open/Kbuild`** (proposed in draft PR #5550). All `[R]` hardware results below were captured on development branch `feat/kepler-gk104` (commit `418b3167`; refs #5).
 
 ## 1. Hardware & Software Stack (`N=1`)
-- **Test date:** `2026-12-30` (commit date of development branch `feat/kepler-gk104` `418b3167`).
+- **Test date:** Not recorded in this report (results come from `feat/kepler-gk104` commit `418b3167`, committed `2026-12-30`).
 - **Setup:** `[R]` Bare-metal single-GPU host (BIOS/UEFI pre-POSTed; no VFIO run in this report).
 - **Distro:** `[R]` Ubuntu `26.04.1 LTS`.
 - **GPU:** `[R]` NVIDIA Quadro K4200 (`GK104GL`, PCI ID `10de:11b4`, 4 GiB GDDR5, `sm_30`, 7 SMs / 1344 CUDA cores, 4 GPCs, TPCs per GPC `[2, 2, 2, 1]`).
