@@ -3784,8 +3784,9 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   `nv_rs_kms_lock` across the wait) before `drm_atomic_helper_commit()` swaps state or disables active heads when an
   enabling DP modeset may need the first manual-DP latch. It resolves the commit's output depth (including 10-to-8 bpc
   fallback) and checks an observation publication epoch so validation and readiness never disagree when an observation
-  publishes concurrently; if a new hotplug/probe starts after the pre-swap wait and `commit_head` returns `-EBUSY`,
-  `atomic_flush` waits for that observation to publish and retries once. For direct `kms_hw_commit_head()` callers,
+  publishes concurrently. After all heads pass, DRM checks the epoch under the latch lock and completes a required
+  first latch before swap. A racing observation can thus reject the commit before detach. The latch persists even
+  if DRM subsequently fails to prepare the commit. For direct `kms_hw_commit_head()` callers,
   `kms_dp_commit_pending_obs_busy()` (using the lowest reported link rate among eligible SORs) returns `-EBUSY` before
   `kms_hw_quiesce_heads_for_enable()`, the latch rechecks under `dp_manual_latch_lock`, and a mode that fits nominal
   uncompressed SST falls back to RM-managed SST when the latch refuses. Once latched, manual DP mode persists per GPU

@@ -386,13 +386,14 @@ struct nv_rs_kms_ops {
 	int (*wait_dp_obs_ready)(struct nv_rs_kms_device *dev, u32 dpy_id,
 				 u32 connector_type, u32 sor_index,
 				 const struct nv_rs_kms_mode_timings *mode,
-				 u32 fb_format, bool nonblock);
+				 u32 fb_format, bool nonblock, u64 *latch_epoch);
+	int (*latch_dp_manual)(struct nv_rs_kms_device *dev, u64 epoch);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      11U
+#define NV_RS_KMS_ABI_VERSION      12U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

@@ -7277,7 +7277,7 @@ static bool kms_dp_sink_obs_pending_locked(const struct nv_rs_kms_device *dev)
  * connector probe, observation bump, or UHBR sink publication can race between gate and
  * latch, without taking conn_probe_lock under dp_aux_lock or holding nv_rs_dp_sink_lock
  * across the GSP RM call. */
-static bool kms_latch_dp_manual_mode_uhbr_gated(struct nv_rs_kms_device *dev)
+static bool kms_latch_dp_manual_mode_uhbr_gated(struct nv_rs_kms_device *dev, const u64 *epoch)
 {
 	bool ok;
 
@@ -7288,7 +7288,8 @@ static bool kms_latch_dp_manual_mode_uhbr_gated(struct nv_rs_kms_device *dev)
 		bool blocked;
 
 		mutex_lock(&nv_rs_dp_sink_lock);
-		blocked = kms_dp_uhbr_blocks_manual_dsc_locked(dev) ||
+		blocked = (epoch && *epoch != dev->dp_sink_pub_epoch) ||
+			  kms_dp_uhbr_blocks_manual_dsc_locked(dev) ||
 			  kms_dp_sink_obs_pending_locked(dev);
 		mutex_unlock(&nv_rs_dp_sink_lock);
 		if (blocked) {
@@ -8937,7 +8938,7 @@ static bool kms_train_dp_link_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 			}
 		}
 
-		manual_ok = kms_latch_dp_manual_mode_uhbr_gated(dev);
+		manual_ok = kms_latch_dp_manual_mode_uhbr_gated(dev, NULL);
 		if (!manual_ok) {
 			memset(out_plan, 0, sizeof(*out_plan));
 			if (allow_rm_nominal_sst) {
@@ -10742,7 +10743,7 @@ static bool kms_dp_commit_pending_obs_busy(struct nv_rs_kms_device *dev,
 static int kms_wait_dp_obs_ready(struct nv_rs_kms_device *dev, u32 dpy_id,
 				 u32 connector_type, u32 sor_index,
 				 const struct nv_rs_kms_mode_timings *mode,
-				 u32 fb_format, bool nonblock)
+				 u32 fb_format, bool nonblock, u64 *latch_epoch)
 {
 	bool is_10bpc = false;
 	u64 pclk_hz;
@@ -10774,7 +10775,7 @@ static int kms_wait_dp_obs_ready(struct nv_rs_kms_device *dev, u32 dpy_id,
 		if (vrc != 0)
 			return vrc;
 		kms_dp_obs_snapshot(dev, &pending_after, &epoch_after);
-		if (!pending_after) {
+		if (!pending_after && !latch_epoch) {
 			if (epoch_after == epoch_before)
 				return 0;
 			continue;
@@ -10785,6 +10786,13 @@ static int kms_wait_dp_obs_ready(struct nv_rs_kms_device *dev, u32 dpy_id,
 			if (epoch_after == epoch_before)
 				return 0;
 			continue;
+		}
+		if (!pending_after) {
+			kms_dp_obs_snapshot(dev, &pending_after, &epoch_after);
+			if (epoch_after != epoch_before || pending_after)
+				continue;
+			*latch_epoch = epoch_after;
+			return 0;
 		}
 		if (nonblock)
 			return -EBUSY;
@@ -12801,12 +12809,22 @@ static int kms_awake_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 static int kms_awake_wait_dp_obs_ready(struct nv_rs_kms_device *dev, u32 dpy_id,
 		u32 connector_type, u32 sor_index, const struct nv_rs_kms_mode_timings *mode,
-		u32 fb_format, bool nonblock)
+		u32 fb_format, bool nonblock, u64 *latch_epoch)
 {
 	u32 awake;
 	int result = kms_wake(dev, &awake) ? -EIO :
 		kms_wait_dp_obs_ready(dev, dpy_id, connector_type, sor_index,
-				      mode, fb_format, nonblock);
+				      mode, fb_format, nonblock, latch_epoch);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
+static int kms_awake_latch_dp_manual(struct nv_rs_kms_device *dev, u64 epoch)
+{
+	u32 awake;
+	int result = kms_wake(dev, &awake) ? -EIO :
+		(kms_latch_dp_manual_mode_uhbr_gated(dev, &epoch) ? 0 : -EBUSY);
 
 	nv_rs_idle_put_all(awake);
 	return result;
@@ -12917,6 +12935,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->disown_memory           = kms_awake_disown_memory;
 	out_ops->map_bar1                = kms_awake_map_bar1;
 	out_ops->wait_dp_obs_ready       = kms_awake_wait_dp_obs_ready;
+	out_ops->latch_dp_manual         = kms_awake_latch_dp_manual;
 	out_ops->commit_head             = kms_awake_commit_head;
 	out_ops->move_cursor             = kms_awake_move_cursor;
 	out_ops->validate_mode           = kms_awake_validate_mode;

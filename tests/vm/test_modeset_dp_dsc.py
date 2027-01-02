@@ -1911,7 +1911,7 @@ int c_test_main(void) {
     dev.dp_sink_gen[1] = 1U;
     dev.dp_sink_pub_gen[1] = 0U;
     dev.conn_probe_active = 1U;
-    assert(kms_latch_dp_manual_mode_uhbr_gated(&dev));
+    assert(kms_latch_dp_manual_mode_uhbr_gated(&dev, NULL));
     assert(dev.dp_manual_enabled && mock_dp_manual_enabled);
     dev.conn_probe_active = 0U;
 
@@ -1922,17 +1922,17 @@ int c_test_main(void) {
     dev.dp_topology_known = true;
     dev.dp_dpy_mask = (1U << 1);
     dev.conn_probe_active = 1U;
-    assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev));
+    assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev, NULL));
     assert(!dev.dp_manual_enabled && !mock_dp_manual_enabled);
     dev.conn_probe_active = 0U;
     dev.dp_sink_gen[1] = 1U;
     dev.dp_sink_pub_gen[1] = 0U;
-    assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev));
+    assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev, NULL));
     assert(!dev.dp_manual_enabled && !mock_dp_manual_enabled);
     dev.dp_sink_pub_gen[1] = 1U;
     /* Queued DP plug IRQ (hotplug_dpy_mask) blocks latch; non-DP plug IRQ does not. */
     dev.hotplug_dpy_mask = (int)(1U << 1);
-    assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev));
+    assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev, NULL));
     assert(!dev.dp_manual_enabled && !mock_dp_manual_enabled);
     dev.hotplug_dpy_mask = (int)(1U << 2);
     /* Unpublished non-DP output (bit 2 outside dp_dpy_mask) must not block DP latch,
@@ -1945,11 +1945,11 @@ int c_test_main(void) {
     dev.dp_unclassified_mask = (1U << 3);
     dev.dp_sink_gen[3] = 1U;
     dev.dp_sink_pub_gen[3] = 0U;
-    assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev));
+    assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev, NULL));
     assert(!dev.dp_manual_enabled && !mock_dp_manual_enabled);
     dev.dp_sink_pub_gen[3] = 1U;
     dev.hotplug_dpy_mask = 1U << 3;
-    assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev));
+    assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev, NULL));
     dev.hotplug_dpy_mask = 1U << 2;
     dev.dp_unclassified_mask = 0U;
     dev.dp_dpy_mask = 0U;
@@ -1960,7 +1960,7 @@ int c_test_main(void) {
     dev.dp_dpy_mask = 1U << 1;
     /* Holding conn_probe_lock proves the latch never takes conn_probe_lock under dp_aux_lock. */
     mutex_lock(&dev.conn_probe_lock);
-    assert(kms_latch_dp_manual_mode_uhbr_gated(&dev));
+    assert(kms_latch_dp_manual_mode_uhbr_gated(&dev, NULL));
     mutex_unlock(&dev.conn_probe_lock);
     assert(dev.dp_manual_enabled && mock_dp_manual_enabled);
     dev.dp_sink[2].unread = 0U;
@@ -2861,7 +2861,7 @@ fn main() {{
         self.assertIn("dev->conn_probe_active--;", query)
         self.assertIn("dev->dp_unclassified_mask = supported_mask & ~classified_mask;", query)
         train = extract_function(source, "static bool kms_train_dp_link_locked(")
-        self.assertIn("manual_ok = kms_latch_dp_manual_mode_uhbr_gated(dev);", train)
+        self.assertIn("manual_ok = kms_latch_dp_manual_mode_uhbr_gated(dev, NULL);", train)
         self.assertNotIn("manual_ok = kms_enable_dp_manual_mode_gsp(dev);", train)
         commit = extract_function(source, "static int kms_hw_commit_head(")
         pending_busy = commit.index("kms_dp_commit_pending_obs_busy(dev, commit, pclk_hz, is_10bpc)")
@@ -6041,6 +6041,7 @@ int main(void) {{
             extract_function(source, "static void kms_dp_obs_snapshot("),
             extract_function(source, "static bool kms_dp_obs_pending_now("),
             extract_function(source, "static bool kms_dp_mode_needs_manual_latch_precheck("),
+            extract_function(source, "static bool kms_latch_dp_manual_mode_uhbr_gated("),
             extract_function(source, "static int kms_wait_dp_obs_ready(").replace(
                 "#ifdef __KERNEL__", "#if 1", 1
             ),
@@ -6162,6 +6163,11 @@ static u32 mock_caps_calls = 0U;
 static u32 mock_aux_calls = 0U;
 static struct nv_rs_kms_device *mock_mid_val_dev = NULL;
 static bool mock_mid_val_publish_uhbr = false;
+static bool kms_enable_dp_manual_mode_gsp(struct nv_rs_kms_device *d) {{
+    d->dp_manual_enabled = true;
+    return true;
+}}
+#define pr_warn(...) ((void)0)
 
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{
     (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A;
@@ -6558,13 +6564,13 @@ int main(void) {{
         dev.dp_sink_gen[1] = 1U;
         dev.dp_sink_pub_gen[1] = 0U;
         assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
-                                     &m_1ghz, DRM_FORMAT_XRGB2101010, true) == 0);
+                                     &m_1ghz, DRM_FORMAT_XRGB2101010, true, NULL) == 0);
 
         /* With DSC available, 10 bpc passes via DSC (needs manual latch), so nonblock returns -EBUSY. */
         mock_dpcd_90 = 0x01U;
         seed_sink(&dev);
         assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
-                                     &m_1ghz, DRM_FORMAT_XRGB2101010, true) == -EBUSY);
+                                     &m_1ghz, DRM_FORMAT_XRGB2101010, true, NULL) == -EBUSY);
 
         /* 7b. Mid-wait publication on port 1: non-UHBR allows 4K120 DSC; UHBR rejects 4K120
          * before DRM disables the active head, while 10-bit 1 GHz still succeeds via 8-bpc SST fallback. */
@@ -6573,14 +6579,14 @@ int main(void) {{
         mock_wait_publish_uhbr = false;
         mock_wait_calls = 0U;
         assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
-                                     &m_4k120, DRM_FORMAT_XRGB8888, false) == 0);
+                                     &m_4k120, DRM_FORMAT_XRGB8888, false, NULL) == 0);
         assert(mock_wait_calls == 1U);
 
         dev.dp_sink_gen[1] = 2U;
         mock_wait_publish_uhbr = true;
         mock_wait_calls = 0U;
         assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
-                                     &m_4k120, DRM_FORMAT_XRGB8888, false) == -EINVAL);
+                                     &m_4k120, DRM_FORMAT_XRGB8888, false, NULL) == -EINVAL);
         assert(mock_wait_calls == 1U);
 
         /* Mid-wait UHBR publication on 10-bit 1 GHz (with DSC): initial check keeps 10 bpc
@@ -6591,18 +6597,18 @@ int main(void) {{
         mock_wait_publish_uhbr = true;
         mock_wait_calls = 0U;
         assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
-                                     &m_1ghz, DRM_FORMAT_XRGB2101010, false) == 0);
+                                     &m_1ghz, DRM_FORMAT_XRGB2101010, false, NULL) == 0);
         assert(mock_wait_calls == 1U);
 
         /* 7c. Pre-wait publication (nothing pending on entry, port 1 already published UHBR):
          * 4K120 DSC rejects (-EINVAL), while nominal SST (m_margin) and 10-bit 1 GHz (8-bpc SST
          * fallback) still pass (0). */
         assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
-                                     &m_4k120, DRM_FORMAT_XRGB8888, false) == -EINVAL);
+                                     &m_4k120, DRM_FORMAT_XRGB8888, false, NULL) == -EINVAL);
         assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
-                                     &m_margin, DRM_FORMAT_XRGB8888, false) == 0);
+                                     &m_margin, DRM_FORMAT_XRGB8888, false, NULL) == 0);
         assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
-                                     &m_1ghz, DRM_FORMAT_XRGB2101010, false) == 0);
+                                     &m_1ghz, DRM_FORMAT_XRGB2101010, false, NULL) == 0);
 
         /* 7d. Publication racing between kms_validate_output_bpc_locked() and the readiness
          * check bumps dp_sink_pub_epoch, forcing revalidation rather than returning stale 0. */
@@ -6612,15 +6618,35 @@ int main(void) {{
         mock_mid_val_dev = &dev;
         mock_mid_val_publish_uhbr = true;
         assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
-                                     &m_4k120, DRM_FORMAT_XRGB8888, true) == -EINVAL);
+                                     &m_4k120, DRM_FORMAT_XRGB8888, true, NULL) == -EINVAL);
         assert(mock_mid_val_dev == NULL);
+
+        /* A fresh observation after readiness must lose or win before swap. */
+        memset(&dev.dp_sink[1], 0, sizeof(dev.dp_sink[1]));
+        u64 epoch = UINT64_MAX;
+        assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
+                                     &m_4k120, DRM_FORMAT_XRGB8888, false, &epoch) == 0);
+        assert(epoch == dev.dp_sink_pub_epoch);
+        dev.dp_sink_gen[1]++;
+        assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev, &epoch));
+        mock_publish_port1_cb();
+        assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev, &epoch));
+        assert(!dev.dp_manual_enabled);
+        memset(&dev.dp_sink[1], 0, sizeof(dev.dp_sink[1]));
+        assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
+                                     &m_4k120, DRM_FORMAT_XRGB8888, false, &epoch) == 0);
+        assert(kms_latch_dp_manual_mode_uhbr_gated(&dev, &epoch));
+        dev.dp_sink_gen[1]++;
+        mock_publish_port1_cb();
+        assert(dev.dp_manual_enabled && !kms_dp_obs_pending_now(&dev));
+        dev.dp_manual_enabled = false;
 
         /* Usable RM-managed UHBR on port 13 also remains allowed when port 1 has UHBR. */
         mock_dpcd_2206 = 0x03U;
         mock_dpcd_2215 = 0x01U; /* UHBR10 */
         seed_sink(&dev);
         assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
-                                     &m_4k144, DRM_FORMAT_XRGB8888, false) == 0);
+                                     &m_4k144, DRM_FORMAT_XRGB8888, false, NULL) == 0);
 
         mock_wait_cb = NULL;
         mock_wait_dev = NULL;

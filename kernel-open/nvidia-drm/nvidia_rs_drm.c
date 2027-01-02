@@ -6868,7 +6868,7 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 						     commit.sor_index,
 						     &commit.mode,
 						     commit.fb_format,
-						     false) == 0) {
+						     false, NULL) == 0) {
 				commit_rc = nv_kms.commit_head(kms, &commit);
 			}
 			/* Flip-done delivery is traced by drm:drm_vblank_event_delivered. */
@@ -7316,6 +7316,7 @@ static int nv_rs_atomic_wait_dp_obs_ready(struct nv_rs_drm_device *nv_dev,
 {
 	struct nv_rs_kms_device *kms;
 	int idx, ret = 0;
+	u64 latch_epoch = U64_MAX;
 	u32 i;
 
 	if (!nv_dev || !nv_kms.wait_dp_obs_ready)
@@ -7379,10 +7380,14 @@ static int nv_rs_atomic_wait_dp_obs_ready(struct nv_rs_drm_device *nv_dev,
 		nv_rs_drm_mode_to_kms_timings(&crtc_state->adjusted_mode, &tm);
 		ret = nv_kms.wait_dp_obs_ready(kms, conn_info.dpy_id, conn_info.type,
 					       conn_info.sor_index, &tm, fb_format,
-					       nonblock);
+					       nonblock, &latch_epoch);
 		if (ret)
 			break;
 	}
+	/* Finish the irreversible transition only after all heads pass.
+	 * A new observation invalidates the epoch before DRM can detach. */
+	if (!ret && latch_epoch != U64_MAX)
+		ret = nv_kms.latch_dp_manual(kms, latch_epoch);
 	nv_rs_kms_exit(idx);
 	return ret;
 }
