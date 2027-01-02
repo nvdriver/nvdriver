@@ -73,6 +73,8 @@ hb = (ctypes.c_float * N)(*(3 * i + 1 for i in range(N)))
 hc = (ctypes.c_float * N)()
 check("cuMemcpyHtoD_v2", a, ha, size)
 check("cuMemcpyHtoD_v2", b, hb, size)
+# Zero c first: every expected value is at least 1, so stale memory cannot pass as a result.
+check("cuMemsetD8_v2", c, 0, size)
 
 params = (ctypes.c_void_p * 3)(*(ctypes.addressof(d) for d in (a, b, c)))
 check("cuLaunchKernel", fn, N // 256, 1, 1, 256, 1, 1, 0, None, params, None)

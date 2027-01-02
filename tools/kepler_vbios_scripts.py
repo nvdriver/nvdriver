@@ -257,8 +257,15 @@ for idx in range(dcnt):
 
 for o, op in everything.items():
     total[op] += 1
-    if op in (0x47, 0x48, 0x6e, 0x7a, 0x90, 0x91, 0x97, 0x58, 0x77):
+    if op in (0x47, 0x48, 0x6e, 0x7a, 0x91, 0x97, 0x77):
         registers[u32(o + 1)] += 1
+    elif op == 0x90:
+        # COPY_ZM_REG: the source is at +1, the destination (written) at +5.
+        registers[u32(o + 5)] += 1
+    elif op == 0x58:
+        # ZM_REG_SEQUENCE: one write per value, to base, base+4, ...
+        for i in range(u8(o + 5)):
+            registers[u32(o + 1) + 4 * i] += 1
 
 print(f"\n{len(total)} distinct opcodes in {sum(total.values())} instructions:")
 for op, n in sorted(total.items(), key=lambda kv: -kv[1]):

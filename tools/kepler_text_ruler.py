@@ -28,14 +28,17 @@ def ruler(cols: int, rows: int) -> str:
                 cells.append("+")
             else:
                 cells.append(".")
-        label = f"{number:02d}"
+        # The label keeps to the row's width and never covers the '#' at the end.
+        label = f"{number:02d}"[: max(cols - 1, 0)]
         cells[: len(label)] = label
         return "".join(cells)
 
     lines = [row(n) for n in range(1, rows + 1)]
-    head = f" {cols} columns x {rows} rows "
-    top = lines[0]
-    lines[0] = top[:3] + head + top[3 + len(head):]
+    # The header keeps clear of the '#' at the end of the first row.
+    head = f" {cols} columns x {rows} rows "[: max(cols - 4, 0)]
+    if lines:
+        top = lines[0]
+        lines[0] = top[:3] + head + top[3 + len(head):]
     return "\n".join(lines)
 
 
@@ -50,7 +53,8 @@ def main() -> int:
     fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY)
     rows, cols = struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))[:2]
     os.write(fd, b"\033[2J\033[H" + ruler(cols, rows).encode())
-    print(f"drew a {cols}x{rows} ruler on {sys.argv[1]}")
+    # Stderr, not stdout: a line printed after a full-screen ruler would scroll it.
+    print(f"drew a {cols}x{rows} ruler on {sys.argv[1]}", file=sys.stderr)
     return 0
 
 

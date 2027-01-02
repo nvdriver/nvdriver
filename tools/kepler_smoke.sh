@@ -56,6 +56,10 @@ card_ok() { [ "$(sudo -n head -c2 "/sys/bus/pci/devices/$BDF/config" | od -An -t
 
 die() {
     echo "FAIL $1"
+    # Stop what this run started in the background (samplers, compute loops).
+    for j in $(jobs -p); do kill "$j"; done 2>/dev/null
+    # A suspend test that died may have left pm_test on "devices".
+    [ -z "${SUSPEND_TEST:-}" ] || timeout 5 sudo -n sh -c 'echo none >/sys/power/pm_test' 2>/dev/null
     sudo -n dmesg > "$LOG/dmesg.txt"
     fault | tail -5
     echo "logs: $LOG"
@@ -65,7 +69,7 @@ die() {
 # Health checks from AGENTS.md section 2: no oops/warn taint, no stuck GPU tasks.
 healthy() {
     [ $(($(cat /proc/sys/kernel/tainted) & (128 | 512))) -eq 0 ] &&
-        ! ps -eo stat,comm | grep -qE '^D.*(nv_open_q|nvidia|nouveau|modprobe|insmod|rmmod|python3)'
+        ! ps -eo stat,comm | grep -E '^D.*(nv_open_q|nvidia|nouveau|modprobe|insmod|rmmod|python3)' >/dev/null
 }
 
 # step NAME SECONDS COMMAND...  Foreground, with its own timeout. A timeout is a
@@ -87,8 +91,18 @@ step() {
 SMI=$(find "$USERSPACE" -name nvidia-smi -type f -perm -u+x | head -1)
 [ -n "$SMI" ] || die "preflight: nvidia-smi not found under $USERSPACE"
 [ -f "$ROOT/kernel-open/nvidia_rs.ko" ] || die "preflight: module not built"
-lsmod | grep -qE '^(nouveau|nvidia)' && die "preflight: a GPU module is already loaded; reboot first"
+lsmod | grep -E '^(nouveau|nvidia)' >/dev/null && die "preflight: a GPU module is already loaded; reboot first"
 card_ok || die "preflight: card does not answer on PCI"
+case "${CYCLES:-1}" in
+    ''|*[!0-9]*|0) die "preflight: CYCLES must be a positive integer" ;;
+esac
+for g in cuda_probe.py device_query.py bandwidth_test.py; do
+    [ -f "$GOLDEN/$g" ] || die "preflight: $GOLDEN/$g not found"
+done
+if [ -n "${DEMO_SUITE:-}" ]; then
+    # env -C changes directory before the suite runs, so the suite path must be absolute.
+    DEMO_SUITE=$(cd "$DEMO_SUITE" && pwd) || die "preflight: DEMO_SUITE is not a directory"
+fi
 if [ -n "${DISPLAY_CYCLES:-}${CONSOLE:-}${KEEP_DISPLAY:-}" ]; then
     command -v modetest >/dev/null || die "preflight: modetest not installed (libdrm-tests)"
     [ -f "$ROOT/kernel-open/nvidia_rs_kepler_drm.ko" ] || die "preflight: display module not built"
@@ -139,7 +153,7 @@ show_pattern() {
     line=$(drm_lines 'enabled ' | tail -1)
     echo "$line" >>"$LOG/steps.log"
     # Before compute opens the GPU, BAR1 is free and the picture must go through it.
-    drm_lines 'full picture copied' | tail -1 | grep -q 'via BAR1' || [ -n "${ALLOW_WINDOW:-}" ] ||
+    [ "${BAR1_COPY:-1}" = 0 ] || drm_lines 'full picture copied' | tail -1 | grep -q 'via BAR1' || [ -n "${ALLOW_WINDOW:-}" ] ||
         die "$name: the picture did not go through BAR1: $(drm_lines 'full picture copied' | tail -1)"
     # All four lanes locked and aligned (DisplayPort), the head scanning, the channel drained.
     [[ $line =~ DPCD\ 0x202\.\.4=${LANE_STATUS}\ scanline\ ([0-9]+)\ then\ ([0-9]+),\ core\ GET=(0x[0-9a-f]+)\ PUT=(0x[0-9a-f]+) ]] &&
@@ -208,6 +222,8 @@ for i in $(seq 1 "${CYCLES:-1}"); do
         if [ -n "${FLIP_TEST:-}" ]; then
             # modetest -v flips a frame buffer at every vblank and prints the rate; it stops
             # at any input, so give it a stdin that stays open.
+            crc_pid=""
+            compute_pid=""
             if [ -n "${TEAR_CHECK:-}" ]; then
                 [ "$FLIP_TEST" -ge 8 ] || die "TEAR_CHECK=1 requires FLIP_TEST>=8 (2s settle + 3s CRC window)"
                 # While modetest flips two different pictures at 60 Hz, capture the CRC of every
@@ -219,26 +235,34 @@ for i in $(seq 1 "${CYCLES:-1}"); do
                       [ "$(drm_lines 'enabled ' | wc -l)" -gt "$lit_before" ] && break
                       sleep 0.5
                   done
-                  sleep 2; sudo -n sh -c 'for f in /sys/kernel/debug/dri/*/kepler_crc; do echo 1 > $f; break; done'
-                  sleep 3; sudo -n sh -c 'for f in /sys/kernel/debug/dri/*/kepler_crc; do echo 0 > $f; break; done' ) &
+                  sleep 2; sudo -n sh -c 'set -- /sys/kernel/debug/dri/*/kepler_crc; echo 1 > "$1"' || exit 1
+                  sleep 3; sudo -n sh -c 'set -- /sys/kernel/debug/dri/*/kepler_crc; echo 0 > "$1"' || exit 1 ) &
+                crc_pid=$!
             fi
             if [ -n "${COMPUTE_DURING:-}" ]; then
                 # Compute at the same time (BAR1 bound, the RM locks busy): the pictures must
                 # still arrive whole.
                 sudo -n ln -sf /dev/nvidia-rs-uvm /dev/nvidia-uvm
                 ( for _ in $(seq 8); do
-                      env LD_LIBRARY_PATH="$LIB" python3 "$GOLDEN/bandwidth_test.py" || break
+                      timeout -k 5 90 env LD_LIBRARY_PATH="$LIB" python3 "$GOLDEN/bandwidth_test.py" || exit 1
                   done >"$LOG/c${i}_flip_compute.log" 2>&1 ) &
+                compute_pid=$!
             fi
             step "c${i}_flip" $((FLIP_TEST + 60)) sh -c \
-                "sleep $((FLIP_TEST + 5)) | sudo -n timeout $FLIP_TEST stdbuf -oL -eL modetest -M nvidia-rs-kepler -s $connector:$mode -v; true"
+                "sleep $((FLIP_TEST + 5)) | sudo -n timeout $FLIP_TEST stdbuf -oL -eL modetest -M nvidia-rs-kepler -s $connector:$mode -v; [ \$? -eq 124 ]"
+            # Both background jobs must finish cleanly before the module can be unloaded.
+            if [ -n "$compute_pid" ]; then
+                wait "$compute_pid" || die "c${i}: compute failed while the pictures flipped"
+            fi
+            if [ -n "$crc_pid" ]; then
+                wait "$crc_pid" || die "c${i}: the CRC capture failed"
+            fi
             rates=$(grep -o 'freq: [0-9.]*' "$LOG/c${i}_flip.log" | awk '{print $2}')
             echo "flip rates (Hz): $(echo $rates)" | tee -a "$LOG/steps.log"
             [ -n "$rates" ] || die "c${i}: modetest -v reported no flip rate"
             echo "$rates" | awk '$1 < 20 || $1 > 130 { bad = 1 } END { exit bad }' ||
                 die "c${i}: flip rate outside 20-130 Hz"
             if [ -n "${TEAR_CHECK:-}" ]; then
-                wait
                 drm_lines 'crc: entries' | tee -a "$LOG/steps.log"
                 n=$(drm_lines 'crc: entries' | tail -1 | sed 's/.*distinct=\([0-9]*\).*/\1/')
                 [ -n "$n" ] && [ "$n" -le 2 ] || die "c${i}: $n distinct frames while flipping two pictures (a torn frame?)"
@@ -256,7 +280,7 @@ for i in $(seq 1 "${CYCLES:-1}"); do
         [ "$(drm_lines 'enabled ' | wc -l)" -eq $((on + 1)) ] || die "c${i}: the console did not light the display"
         sudo -n sh -c 'printf "\033[2J\033[H" >/dev/tty1'
         step "c${i}_console_text" $((CONSOLE + 120)) sh -c \
-            "sudo -n chvt 1; for n in \$(seq 1 100); do echo \"kepler console line \$n: ABCDEFGHIJ abcdefghij 0123456789\"; sleep 0.1; done | sudo -n tee /dev/tty1; sleep $CONSOLE"
+            "sudo -n chvt 1 && for n in \$(seq 1 100); do echo \"kepler console line \$n: ABCDEFGHIJ abcdefghij 0123456789\"; sleep 0.1; done | sudo -n tee /dev/tty1 && sleep $CONSOLE"
         if [ -n "${FLIP_PROBE:-}" ]; then
             # Experiment (plan/12, step 0): flip between two buffers aimed at each scanline in
             # FLIP_PROBE ("600 1225"), 200 kicks (a few seconds) each, 6 s apart for a camera.
@@ -267,7 +291,7 @@ for i in $(seq 1 "${CYCLES:-1}"); do
                 [ "$dl" = "$entry" ] && dl=${PROBE_DEADLINE:-4294967295}
                 sleep 3
                 step "c${i}_flip_probe_${line}_$dl" 60 sudo -n sh -c \
-                    "for f in /sys/kernel/debug/dri/*/kepler_flip_probe; do echo '$line ${PROBE_KICKS:-200} ${PROBE_GAP:-0} ${PROBE_CRC:-0} $dl' > \$f; break; done"
+                    "set -- /sys/kernel/debug/dri/*/kepler_flip_probe; echo '$line ${PROBE_KICKS:-200} ${PROBE_GAP:-0} ${PROBE_CRC:-0} $dl' > \$1"
                 echo "flip_probe_${line}_$dl done at $(date +%T)" | tee -a "$LOG/steps.log"
             done
             sleep 6
@@ -287,7 +311,7 @@ for i in $(seq 1 "${CYCLES:-1}"); do
                     tee -a "$LOG/steps.log" || true
             else
                 step "c${i}_suspend" 180 sudo -n sh -c \
-                    'echo devices >/sys/power/pm_test && echo freeze >/sys/power/state; echo none >/sys/power/pm_test'
+                    'echo devices >/sys/power/pm_test && echo freeze >/sys/power/state; rc=$?; echo none >/sys/power/pm_test || rc=1; exit $rc'
             fi
             sleep 5
             [ "$(drm_lines 'disabled (0)' | wc -l)" -gt "$off" ] || die "c${i}: the display was not turned off for suspend"
@@ -296,9 +320,11 @@ for i in $(seq 1 "${CYCLES:-1}"); do
             sleep 5
         fi
         [ -z "$(drm_lines 'copy to the screen failed')" ] || die "c${i}: a copy to the screen failed"
-        drm_lines 'full picture copied' | tail -1 | grep -q 'via BAR1' || [ -n "${ALLOW_WINDOW:-}" ] ||
+        [ "${BAR1_COPY:-1}" = 0 ] || drm_lines 'full picture copied' | tail -1 | grep -q 'via BAR1' || [ -n "${ALLOW_WINDOW:-}" ] ||
             die "c${i}: the console picture did not go through BAR1"
         show_ruler "c${i}_ruler"
+        # Taken again here: the suspend's own disable event must not count as this unload's.
+        off=$(drm_lines 'disabled (0)' | wc -l)
         step "c${i}_remove_console" 60 sudo -n rmmod nvidia_rs_kepler_drm
         [ "$(drm_lines 'disabled (0)' | wc -l)" -gt "$off" ] || die "c${i}: not disabled cleanly"
     fi
