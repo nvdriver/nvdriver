@@ -898,7 +898,16 @@ int main(void) {
             assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
             assert(win_kickoffs == 1U && win_off_calls == 0U);
             assert(dev.heads[0].hw_win_off && !dev.heads[0].hw_win_has_surface);
-            assert(!win_log_find(NVC57E_SW_SET_MCLK_SWITCH, &val));
+            /* The complete log: geometry, present control and a plain UPDATE, nothing else. */
+            static const u32 nodma_methods[] = {
+                NVDISP_WIN_SET_SIZE, NVDISP_WIN_SET_STORAGE, NVDISP_WIN_SET_PARAMS,
+                NVDISP_WIN_SET_PLANAR_STRG0, NVDISP_WIN_SET_POINT_IN0,
+                NVDISP_WIN_SET_CROPPED_SIZE_IN, NVDISP_WIN_SET_SIZE_OUT,
+                NVDISP_WIN_SET_CONTROL, NVDISP_WIN_UPDATE,
+            };
+            assert(win_log_n == ARRAY_SIZE(nodma_methods));
+            for (u32 m = 0; m < win_log_n; m++)
+                assert(win_log[m].m == nodma_methods[m]);
 
             c = make_commit(&fb_entry.mem);
             reset_logs();
