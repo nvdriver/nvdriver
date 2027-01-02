@@ -206,11 +206,15 @@ fn r580_rtx5070_ti_pma_total_matches_stock() {
     let mut expected = raw;
     wr64(&mut expected, 0x10, 0x3_ddfc_ffff).unwrap();
     let uncarved = raw;
-    // A 512 MiB BAR1 can fit the internal pool below the client heap.
+    // A client heap reaching the top of the region (an internal pool below it) leaves it uncarved.
+    pma.patch_single_region_reply(&mut raw, total, 0x3_e5f1_ffff);
+    assert_eq!(raw, uncarved);
+    // A 512 MiB BAR1 below the 16 GiB heap: the internal pool goes on top, since a pool below the
+    // client heap would keep its 1:1 BAR1 span from client mappings.
     let mib = 1 << 20;
     let (bar1_usable, bar1_pt_bytes) =
         bar1_usable_and_pt_bytes(512 * mib, 16 * 1024 * mib, true).unwrap();
-    let bottom = plan_internal_vram_split(InternalVramSpec {
+    let plan = plan_internal_vram_split(InternalVramSpec {
         heap_base: 0x30_0000,
         heap_limit: 0x3_e5f1_ffff,
         bar1_usable,
@@ -223,11 +227,9 @@ fn r580_rtx5070_ti_pma_total_matches_stock() {
         stock_reserved_heap: 0,
     })
     .unwrap();
-    assert_eq!(bottom.client_base, bottom.int_top);
-    assert_eq!(bottom.client_last, 0x3_e5f1_ffff);
-    pma.patch_single_region_reply(&mut raw, total, bottom.client_last);
-    assert_eq!(raw, uncarved);
-    let client_bytes = bottom.client_last - bottom.client_base + 1;
+    assert_eq!(plan.client_base, 0x30_0000);
+    assert_eq!(plan.client_last, plan.int_floor - 1);
+    let client_bytes = plan.client_last - plan.client_base + 1;
     let mut fb_info = [0; 12];
     wr32(&mut fb_info, 0, 1).unwrap();
     wr32(&mut fb_info, 4, 0x09).unwrap();

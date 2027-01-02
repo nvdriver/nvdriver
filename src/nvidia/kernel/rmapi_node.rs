@@ -21049,9 +21049,11 @@ pub(crate) unsafe fn modeset_vram_alloc(
         };
         let static_prefix = bar1_allows_static_modeset_prefix(gpu_id);
         let bar1_req = (flags & 1) != 0;
-        // On pure dynamic-BAR1 GPUs (GV100), fail closed on `BAR1_MAPPABLE` modeset allocations;
-        // on hybrid GSP-RM dynamic BAR1 (e.g. TU106), permit the permanent 1:1 static prefix
-        // `[client_base, bar1_mapped)` (e.g. display head LUTs) while leaving high VRAM dynamic.
+        // On pure dynamic-BAR1 GPUs (GV100), and on hybrid GSP-RM dynamic BAR1 whose static prefix
+        // ends below the client heap (a small-BAR1 GA10x/TU10x with the kernel-side area above
+        // BAR1), fail closed on `BAR1_MAPPABLE` modeset allocations: the caller then maps the
+        // buffer through dynamic BAR1 or uses system memory. A static prefix that reaches the
+        // client heap serves `[client_base, bar1_mapped)` while leaving high VRAM dynamic.
         let region_last = if bar1_req {
             if !static_prefix || bar1_phys_base == 0 || bar1_mapped == 0 {
                 return -12; // -ENOMEM

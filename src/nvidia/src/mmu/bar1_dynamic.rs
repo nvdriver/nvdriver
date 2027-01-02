@@ -377,8 +377,8 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
     }
 
     /// Initializes the dynamic BAR1 VA arena `[va_start, align_down(aperture - 0x1000, 64 KiB))`,
-    /// preserving `[0, va_start)` for static 1:1 BAR1 mappings (e.g. GSP-RM internal `pt_wc` pool
-    /// and permanent static client prefix on non-ReBAR Turing/Ampere/Ada boards).
+    /// preserving `[0, va_start)` for static 1:1 BAR1 mappings (e.g. the minimum 2 MiB prefix and the
+    /// page-table window on non-ReBAR Turing/Ampere/Ada boards).
     pub fn init_range(
         &mut self,
         va_start: u64,

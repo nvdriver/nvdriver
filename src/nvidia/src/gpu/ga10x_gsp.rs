@@ -524,16 +524,21 @@ impl InternalVramPlan {
 ///
 /// Placement policy:
 /// - On fixed small-BAR1 GPUs (`bar1_usable < align_down(heap_limit + 1, 2 MiB)`), places the pool
-///   at `[align_up(heap_base, pool_align), bot_top)` when the effective (`vram_limit_mb`-clamped)
-///   client range `[bot_top, eff_client_last]` still leaves `>= raw_internal` client bytes and at
-///   least 128 MiB of CPU-visible BAR1 (`min(bar1_usable, eff_client_last + 1) - bot_top >= 128 MiB`)
-///   for client mappings and display scanout. This unlocks `pt_wc = true` on fixed-256 MiB BAR1 GPUs
-///   (intentional trade-off under `vram_limit_mb`: crossing the 128 MiB client-BAR1 threshold moves
-///   the pool from top-of-heap into `[bot_floor, bot_top)`, trading that lower span for `pt_wc`).
-/// - Otherwise (ReBAR GPUs where top-of-heap already satisfies `int_top <= bar1_usable`, large
-///   Attribute CB / tiny BAR1 GPUs, or low `vram_limit_mb` ceilings that would violate the bottom
-///   guards), places the pool at `[align_down(top - raw_internal, pool_align), top)` with
-///   `client_base = heap_base` and `client_last` clamped by `vram_limit_mb`.
+///   at `[align_up(heap_base, pool_align), bot_top)` only when the effective (`vram_limit_mb`-clamped)
+///   client range `[bot_top, eff_client_last]` then lies wholly inside BAR1
+///   (`eff_client_last < bar1_usable`), so every client page stays on the static 1:1 window and no
+///   dynamic BAR1 is planned, and it still holds `>= raw_internal` and at least 128 MiB of client
+///   bytes. This keeps `pt_wc = true` for the whole pool on a `vram_limit_mb`-capped fixed-BAR1 GPU.
+/// - Otherwise (ReBAR GPUs where top-of-heap already satisfies `int_top <= bar1_usable`, every
+///   uncapped small-BAR1 GPU, large Attribute CB / tiny BAR1 GPUs, or low `vram_limit_mb` ceilings
+///   that would violate the bottom guards), places the pool at
+///   `[align_down(top - raw_internal, pool_align), top)` with `client_base = heap_base` and
+///   `client_last` clamped by `vram_limit_mb`. On an uncapped small-BAR1 GPU the client heap needs
+///   dynamic BAR1 ([`plan_gsp_dynamic_bar1`]); a pool inside BAR1 would keep `[0, int_top)` 1:1 there,
+///   BAR1 VA that no client mapping can use (at least 28 MiB: a floor of at least 2 MiB plus a pool
+///   of at least 26 MiB, the 24 MiB minimum headroom rounded up with the fixed part; 132 MiB of
+///   client BAR1 on a 256 MiB RTX 3060 with a 49 MiB GSP-RM heap base), while a pool above BAR1 costs only the 2 MiB minimum static prefix and
+///   [`BAR1_PT_WINDOW`] (237.9 MiB of client BAR1 on the same card).
 ///
 /// Returns `None` if the heap is malformed, overflows, cannot leave at least `internal_bytes`
 /// of physical client VRAM, or `vram_limit_mb` clamps below `client_base`.
@@ -636,9 +641,10 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
 
     let top = align_down(heap_end, PAGE_2M);
 
-    // Fixed small-BAR1 GPUs: place the internal pool at the bottom of the BAR1-visible heap when
-    // it fits inside BAR1 and the effective (vram_limit_mb-clamped) client range still leaves
-    // >= 128 MiB of CPU-visible BAR1 and >= raw_internal client bytes.
+    // Fixed small-BAR1 GPUs: place the internal pool at the bottom of the BAR1-visible heap only
+    // when the effective (vram_limit_mb-clamped) client range then fits inside BAR1 (no dynamic
+    // BAR1, so the pool's 1:1 span costs no client mapping) with >= 128 MiB and >= raw_internal
+    // client bytes. A client heap that reaches past BAR1 gets more client BAR1 with the pool on top.
     if spec.bar1_usable < top {
         // Never include physical address 0 in the internal pool (`0` is the absent sentinel in
         // `ga10x_mem`/`ga10x_objects`); align up from at least 1 so `bot_floor >= pool_align > 0`.
@@ -655,13 +661,9 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
                     spec.vram_limit_mb,
                 ) {
                     if let Some(eff_client_end) = eff_client_last.checked_add(1) {
-                        let eff_bar1_usable = if spec.bar1_usable < eff_client_end {
-                            spec.bar1_usable
-                        } else {
-                            eff_client_end
-                        };
-                        if bot_top <= eff_bar1_usable
-                            && eff_bar1_usable - bot_top >= MIN_CLIENT_BAR1_HEADROOM
+                        if eff_client_end <= spec.bar1_usable
+                            && bot_top <= eff_client_end
+                            && eff_client_end - bot_top >= MIN_CLIENT_BAR1_HEADROOM
                             && heap >= raw_internal.saturating_mul(2)
                             && eff_client_end - bot_top >= raw_internal
                         {
@@ -746,9 +748,12 @@ pub const fn bar1_probe_va(client_base: u64, client_last: u64, mapped_len: u64) 
 /// (matching stock 580.178.04 `kbusIsStaticBar1Supported_TU102` + `kbusInitBar1_GM107`
 /// `bBar1Force64KBMapping` when PCI BAR1 cannot cover the full client VRAM heap).
 ///
-/// - `[0, static_end)` remains permanently 1:1 identity-mapped in 2 MiB `PD0` entries for
-///   GSP-RM reserved low VRAM, `Ga10xMem`'s internal `pt_wc` pool `[int_floor, int_top)`,
-///   boot `bar1_check`, and static-BAR1 modeset allocations (such as display head LUTs).
+/// - `[0, static_end)` remains permanently 1:1 identity-mapped in 2 MiB `PD0` entries: the 2 MiB
+///   minimum, `Ga10xMem`'s internal `pt_wc` pool `[int_floor, int_top)` when it lies inside BAR1,
+///   and, only when the client heap starts inside that, an 8 MiB static client prefix (boot
+///   `bar1_check`, static-BAR1 modeset allocations). A client heap that starts above it gets no
+///   static page: 1:1 VA below `client_base` maps GSP-RM's reserved low VRAM, which no client
+///   mapping can use (stock divergence SD-161).
 /// - `[static_end, dynamic_va_start)` is empty, or [`BAR1_PT_WINDOW`] over the top of an internal
 ///   pool that lies above BAR1, so its page tables are CPU-writable there (`pt_wc`).
 /// - `[dynamic_va_start, dynamic_va_end)` is managed by `DynamicBar1Hw`, remapping arbitrary
@@ -773,13 +778,15 @@ pub const BAR1_PT_WINDOW: u64 = 16 << 20;
 ///   dynamic BAR1 adapter cannot issue GSP-control sysmembar flushes,
 /// - ReBAR GPUs whose PCI BAR1 already covers `[0, client_last]` 1:1 (AD102 32 GiB, GA100 64 GiB),
 /// - degenerate layouts that cannot leave at least 16 MiB of dynamic BAR1 VA above `static_end`,
-/// - hybrid layouts whose static prefix contains no probeable client 4 KiB page
-///   (`bar1_plan_has_static_client_probe`) when BAR1 still reaches the client heap. When the
-///   aperture stops below the client heap (`client_base >= bar1_usable`, e.g. a 64 MiB BAR1
-///   with a 74.375 MiB GSP-RM heap base), there is no static client page at all: the plan is
-///   accepted with `static_end` holding only the minimum static prefix (2 MiB) below the
-///   dynamic VA range, and boot verification moves to the dynamic BAR1 round-trip check
-///   (`Ga10xMem::bar1_dyn_check`) after the root switch.
+/// - hybrid layouts with a static client prefix that contains no probeable client 4 KiB page
+///   (`bar1_plan_has_static_client_probe`).
+///
+/// When the client heap starts above the mandatory prefix (`client_base > static_end`: the
+/// pool lies above BAR1, as on an RTX 3060 with 256 MiB BAR1 and a 49 MiB GSP-RM heap base, or
+/// the aperture stops below the client heap, as on a 64 MiB BAR1 with a 74.375 MiB heap base),
+/// there is no static client page at all: `static_end` holds only that prefix, and boot
+/// verification moves to the page-table slot (`BAR1_PT_WINDOW`, when planned) or to the dynamic
+/// BAR1 round-trip check (`Ga10xMem::bar1_dyn_check`) after the root switch.
 pub const fn plan_gsp_dynamic_bar1(
     bar1_usable: u64,
     int_top: u64,
@@ -808,34 +815,42 @@ pub const fn plan_gsp_dynamic_bar1(
         return None;
     }
     let dynamic_va_end = align_down(bar1_usable.saturating_sub(BAR1_TOP_GUARD), BAR1_VA_GRANULE);
-    // Preserve `[0, int_top)` when the internal pool is bottom-placed inside BAR1 so `pt_wc`
-    // stays permanently 1:1 mapped, and keep at least one 2 MiB slot covering `client_base`
-    // for `bar1_check()` and `dynamic_va_start >= BAR1_MAILBOX_RESERVED`.
+    // The mandatory prefix: `[0, int_top)` when the internal pool is bottom-placed inside BAR1 so
+    // `pt_wc` stays permanently 1:1 mapped, and at least one 2 MiB slot so
+    // `dynamic_va_start >= BAR1_MAILBOX_RESERVED`.
     let pt_end = if int_top <= bar1_usable { int_top } else { 0 };
-    let client_min_end = if client_base < bar1_usable {
-        match client_base.checked_add(0x2000) {
-            Some(v) => v,
-            None => return None,
-        }
-    } else {
-        0
-    };
-    let min_raw = if pt_end > client_min_end {
-        pt_end
-    } else {
-        client_min_end
-    };
-    let Some(min_aligned) = checked_align_up(min_raw, BAR1_PAGE_2M) else {
+    let Some(base_aligned) = checked_align_up(pt_end, BAR1_PAGE_2M) else {
         return None;
     };
-    let min_static = if min_aligned < BAR1_PAGE_2M {
+    let base_static = if base_aligned < BAR1_PAGE_2M {
         BAR1_PAGE_2M
     } else {
-        min_aligned
+        base_aligned
     };
-    // Keep an 8 MiB permanent static 1:1 client prefix (for display head LUTs, `bar1_check`,
-    // and small static-BAR1 objects) whenever >= 64 MiB of dynamic VA remains above it.
-    let static_end = if client_base < bar1_usable {
+    // A static client prefix only where the client heap starts inside the mandatory prefix:
+    // above it, 1:1 VA up to `client_base` would map non-client VRAM, BAR1 that no client
+    // mapping can use (stock divergence SD-161).
+    let client_prefix = client_base <= base_static && client_base < bar1_usable;
+    // With a client prefix, keep at least one 2 MiB slot covering `client_base + 4 KiB` for
+    // `bar1_check()`.
+    let min_static = if client_prefix {
+        let Some(client_min_end) = client_base.checked_add(0x2000) else {
+            return None;
+        };
+        let Some(min_aligned) = checked_align_up(client_min_end, BAR1_PAGE_2M) else {
+            return None;
+        };
+        if min_aligned > base_static {
+            min_aligned
+        } else {
+            base_static
+        }
+    } else {
+        base_static
+    };
+    // Keep an 8 MiB permanent static 1:1 client prefix (for `bar1_check` and small static-BAR1
+    // objects) whenever >= 64 MiB of dynamic VA remains above it.
+    let static_end = if client_prefix {
         if let Some(pref_end) = client_base.checked_add(STATIC_CLIENT_PREFIX)
             && let Some(pref_raw) = checked_align_up(pref_end, BAR1_PAGE_2M)
         {
@@ -861,7 +876,7 @@ pub const fn plan_gsp_dynamic_bar1(
     {
         return None;
     }
-    if client_base < bar1_usable
+    if client_prefix
         && !bar1_plan_has_static_client_probe(bar1_usable, static_end, client_base, client_last)
     {
         return None;
@@ -883,9 +898,10 @@ pub const fn plan_gsp_dynamic_bar1(
 
 /// Whether a hybrid dynamic BAR1 plan has a client 4 KiB page inside its permanent static 1:1
 /// prefix, so `bar1_identity` can verify the root switch with the static BAR1 round-trip probe
-/// (`bar1_check`). False on the small-BAR1 geometry (`client_base >= bar1_usable`, e.g. a 64 MiB
-/// BAR1 below a 74.375 MiB GSP-RM heap base): the client heap lies wholly above the static
-/// prefix, so the plan is verified through the dynamic BAR1 round-trip check instead.
+/// (`bar1_check`). False when the client heap lies wholly above the static prefix (a pool above
+/// BAR1, or `client_base >= bar1_usable`, e.g. a 64 MiB BAR1 below a 74.375 MiB GSP-RM heap
+/// base): the plan is then verified through the page-table slot or the dynamic BAR1 round-trip
+/// check instead.
 pub const fn bar1_plan_has_static_client_probe(
     bar1_usable: u64,
     static_end: u64,
@@ -1645,10 +1661,71 @@ pub trait Bar1RoundtripIo {
     fn flush_fb(&mut self) -> Bar1Result;
 }
 
+/// The two words of a BAR1 boot round-trip probe: the first is written via BAR0 and read back through
+/// BAR1, the second written through BAR1 and read back via BAR0.
+pub const BAR1_PROBE_WORDS: (u32, u32) = (0x6a10_2b1a, 0x51de_0ba1);
+
+/// What the first probe word is changed to through BAR0 once BAR1 showed it, which BAR1 must then show too before
+/// anything is written through it: a page BAR1 maps somewhere else may already hold the first word.
+pub const BAR1_PROBE_RECHECK: u32 = !BAR1_PROBE_WORDS.0;
+
+/// Whether a BAR1 boot round-trip probe read back both [`BAR1_PROBE_WORDS`].
+pub const fn bar1_probe_words_ok((got, back): (u32, u32)) -> bool {
+    got == BAR1_PROBE_WORDS.0 && back == BAR1_PROBE_WORDS.1
+}
+
+/// How `bar1_identity` verifies its BAR1 root switch on a hybrid (static prefix + dynamic) plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bar1RootCheck {
+    /// A client page inside the static 1:1 prefix (`bar1_check`).
+    StaticClientPage,
+    /// No static client page: a page of the kernel-side area at the top of the page-table slot
+    /// (`pt_slot_check`).
+    PtSlot,
+    /// No static client page and no slot: the dynamic BAR1 round-trip check inside the activation.
+    DynamicActivation,
+}
+
+impl Bar1RootCheck {
+    /// The check for a plan with (`static_client_probe`) or without a static client page and a
+    /// page-table slot of `pt_slot` bytes (0 = none).
+    pub const fn choose(static_client_probe: bool, pt_slot: u64) -> Self {
+        if static_client_probe {
+            Self::StaticClientPage
+        } else if pt_slot != 0 {
+            Self::PtSlot
+        } else {
+            Self::DynamicActivation
+        }
+    }
+
+    /// Whether a failed dynamic BAR1 activation may try the static 1:1 fallback (all of BAR1 1:1
+    /// again, checked on a client page): only after a verified root switch.
+    pub const fn may_fall_back(self) -> bool {
+        !matches!(self, Self::DynamicActivation)
+    }
+
+    /// Whether the open goes on after a failed dynamic BAR1 activation whose static fallback did
+    /// (`fallback_client_page`) or did not verify a client page. A static client page keeps one
+    /// in the prefix either way. Without it the prefix ends below the client heap, so the GPU would
+    /// stay open with no BAR1 mapping of client memory unless the fallback verified one, even when
+    /// the page-table slot verified the root switch; with no verified root it fails closed.
+    pub const fn continues_after_dyn_failure(self, fallback_client_page: bool) -> bool {
+        match self {
+            Self::StaticClientPage => true,
+            Self::PtSlot => fallback_client_page,
+            Self::DynamicActivation => false,
+        }
+    }
+}
+
 /// Runs the BAR0 <-> BAR1 round-trip probe at `(phys, bar1_va)`:
-/// maps a 4 KiB BAR1 window, writes `0x6a10_2b1a` to `phys` and clears `phys + 4` via BAR0
-/// before draining PRAMIN and flushing FB, verifies all three BAR1 ops return `0`, always
-/// unmaps BAR1, and zeroes both words before returning.
+/// maps a 4 KiB BAR1 window, writes [`BAR1_PROBE_WORDS`]`.0` to `phys` and clears `phys + 4` via BAR0
+/// before draining PRAMIN and flushing FB, and reads the first word through BAR1. Only when it came through, and then
+/// also [`BAR1_PROBE_RECHECK`] written over it via BAR0 (so that a page elsewhere that already held the first word does
+/// not pass), writes the second word through BAR1: a BAR1 that maps elsewhere is never written. Verifies every BAR1
+/// op returns `0`, always unmaps BAR1, and zeroes both words before returning. A first word that did not come through
+/// returns `Ok((got, 0))`, with what BAR1 showed (after the recheck, when that is what failed).
 pub fn bar1_roundtrip_probe_with(
     io: &mut impl Bar1RoundtripIo,
     phys: u64,
@@ -1657,7 +1734,7 @@ pub fn bar1_roundtrip_probe_with(
     if io.bar1_map(bar1_va, 0x1000) != 0 {
         return Err(EIO);
     }
-    io.bar0_write32(phys, 0x6a10_2b1a);
+    io.bar0_write32(phys, BAR1_PROBE_WORDS.0);
     io.bar0_write32(phys + 4, 0);
     let _ = io.bar0_read32(phys);
     if let Err(e) = io.flush_fb() {
@@ -1667,14 +1744,40 @@ pub fn bar1_roundtrip_probe_with(
         return Err(e);
     }
     let (mut got, mut flush) = (0u32, 0u32);
-    let bar1_ok = io.bar1_read32(0, &mut got) == 0
-        && io.bar1_write32(4, 0x51de_0ba1) == 0
-        && io.bar1_read32(4, &mut flush) == 0;
+    let mut read_ok = io.bar1_read32(0, &mut got) == 0;
+    // Only a window that showed the BAR0 word, and then its change, is written through: `bar1_va` need not be `phys`
+    // (the page-table slot check), so a BAR1 that maps somewhere else, such as a root switch that did not take, must
+    // not be written, even when the page there already held the first word.
+    let mut mapped_here = read_ok && got == BAR1_PROBE_WORDS.0;
+    if mapped_here {
+        io.bar0_write32(phys, BAR1_PROBE_RECHECK);
+        let _ = io.bar0_read32(phys);
+        if let Err(e) = io.flush_fb() {
+            io.bar1_unmap();
+            io.bar0_write32(phys, 0);
+            io.bar0_write32(phys + 4, 0);
+            return Err(e);
+        }
+        let mut again = 0u32;
+        read_ok = io.bar1_read32(0, &mut again) == 0;
+        mapped_here = read_ok && again == BAR1_PROBE_RECHECK;
+        if read_ok && !mapped_here {
+            got = again;
+        }
+    }
+    let bar1_ok = read_ok
+        && (!mapped_here
+            || (io.bar1_write32(4, BAR1_PROBE_WORDS.1) == 0 && io.bar1_read32(4, &mut flush) == 0));
     io.bar1_unmap();
     if !bar1_ok {
         io.bar0_write32(phys, 0);
         io.bar0_write32(phys + 4, 0);
         return Err(EIO);
+    }
+    if !mapped_here {
+        io.bar0_write32(phys, 0);
+        io.bar0_write32(phys + 4, 0);
+        return Ok((got, 0));
     }
     let back = io.bar0_read32(phys + 4);
     io.bar0_write32(phys, 0);
@@ -8107,16 +8210,28 @@ mod tests {
         })
         .expect("TU106 plan");
 
+        // The client heap reaches past BAR1, so the pool goes on top: below the client heap it would
+        // keep [0, 98 MiB) 1:1 and leave 158 MiB of BAR1 for client mappings; on top the dynamic
+        // window gets all but the 2 MiB minimum prefix, the 16 MiB page-table window and the guard.
         assert_eq!(plan.internal_bytes, 66 * MIB);
-        assert_eq!(plan.int_floor, 32 * MIB);
-        assert_eq!(plan.int_top, 98 * MIB);
-        assert_eq!(plan.client_base, 98 * MIB);
-        assert_eq!(plan.client_last, heap_limit);
-        assert!(plan.pt_wc_eligible(bar1_usable));
-        assert_eq!(bar1_usable - plan.client_base, 158 * MIB);
-        assert!(bar1_usable - plan.client_base >= 128 * MIB);
+        assert_eq!(plan.int_top, 0x1_f3c0_0000);
+        assert_eq!(plan.int_floor, plan.int_top - 66 * MIB);
+        assert_eq!(plan.client_base, heap_base);
+        assert_eq!(plan.client_last, plan.int_floor - 1);
+        assert!(!plan.pt_wc_eligible(bar1_usable));
+        let bar1 = plan_gsp_dynamic_bar1(
+            bar1_usable,
+            plan.int_top,
+            plan.client_base,
+            plan.client_last,
+            false,
+        )
+        .expect("TU106 hybrid plan");
+        assert_eq!(bar1.static_end, 2 * MIB);
+        assert_eq!(bar1.dynamic_va_start, 2 * MIB + BAR1_PT_WINDOW);
+        assert_eq!(bar1.dynamic_va_end - bar1.dynamic_va_start, 0x0edf_0000);
+        assert!(bar1.dynamic_va_end - bar1.dynamic_va_start > bar1_usable - 98 * MIB);
         assert!(plan.int_floor >= heap_base);
-        assert!(plan.int_top <= plan.client_base);
         assert!(plan.client_base < plan.client_last);
         // Reclaims +182 MiB compared to the old 248 MiB static reserve (heap / 32).
         assert_eq!(248 * MIB - plan.internal_bytes, 182 * MIB);
@@ -8127,9 +8242,12 @@ mod tests {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
 
-        // 1. Non-ReBAR TU106 RTX 2070 (8 GiB VRAM, 256 MiB BAR1, int_top = client_base = 98 MiB):
-        //    keeps [0, 106 MiB) permanently 1:1 (98 MiB GSP+pt_wc + 8 MiB static client prefix)
-        //    and hands [106 MiB, 255.9375 MiB) to dynamic BAR1 with force_64k=true.
+        // 1. Non-ReBAR TU106 RTX 2070 (8 GiB VRAM, 256 MiB BAR1) with the pool inside BAR1 directly
+        //    below the client heap (int_top = client_base = 98 MiB; `plan_internal_vram_split` no
+        //    longer places it so for a heap that reaches past BAR1): the client heap starts at the
+        //    mandatory prefix, so it keeps [0, 106 MiB) permanently 1:1 (98 MiB GSP+pt_wc + 8 MiB
+        //    static client prefix) and hands [106 MiB, 255.9375 MiB) to dynamic BAR1 with
+        //    force_64k=true.
         let tu106 = plan_gsp_dynamic_bar1(256 * MIB, 98 * MIB, 98 * MIB, 0x1_f3d6_ffff, false)
             .expect("non-ReBAR TU106 must enable hybrid dynamic BAR1");
         assert_eq!(tu106.static_end, 106 * MIB);
@@ -8146,23 +8264,31 @@ mod tests {
         );
 
         // 2. Non-ReBAR AD102 / GA102 (24 GiB VRAM, 256 MiB BAR1, top-placed int_top > 256 MiB):
-        //    preserves [0, 40 MiB) (client_base 31.5 MiB + 8 MiB prefix aligned to 2 MiB) and
-        //    gives ~200 MiB to dynamic BAR1, above 16 MiB for the page tables of the top-placed pool.
+        //    the client heap (31.5 MiB) starts above the 2 MiB minimum prefix, so no static client
+        //    prefix: [0, 2 MiB) stays 1:1, then 16 MiB for the page tables of the top-placed pool, and
+        //    237.9375 MiB go to dynamic BAR1 (was 199.9375 MiB behind a [0, 40 MiB) static prefix).
         let non_rebar_24g =
             plan_gsp_dynamic_bar1(256 * MIB, 23 * GIB, 0x01f8_0000, 22 * GIB - 1, false)
                 .expect("non-ReBAR 24 GiB GPU must enable dynamic BAR1");
-        assert_eq!(non_rebar_24g.static_end, 40 * MIB);
-        assert_eq!(non_rebar_24g.dynamic_va_start, 40 * MIB + BAR1_PT_WINDOW);
+        assert_eq!(non_rebar_24g.static_end, 2 * MIB);
+        assert_eq!(non_rebar_24g.dynamic_va_start, 2 * MIB + BAR1_PT_WINDOW);
         assert_eq!(non_rebar_24g.dynamic_va_end, 0x0fff_0000);
         assert!(non_rebar_24g.force_64k);
+        assert!(!bar1_plan_has_static_client_probe(
+            256 * MIB,
+            non_rebar_24g.static_end,
+            0x01f8_0000,
+            22 * GIB - 1
+        ));
 
         //    Quadro RTX 6000 (TU102, 24 GiB): GSP-RM's heap starts at 143.25 MiB, so the pool cannot
-        //    be below 256 MiB either; 87.9375 MiB stay dynamic.
+        //    be below 256 MiB either; the static prefix no longer maps that 143.25 MiB, so
+        //    237.9375 MiB stay dynamic (was 87.9375 MiB above a [0, 152 MiB) prefix).
         let quadro =
             plan_gsp_dynamic_bar1(256 * MIB, 0x5_f3a0_0000, 0x8f4_0000, 0x5_e64f_ffff, false)
                 .expect("Quadro RTX 6000 must enable dynamic BAR1");
-        assert_eq!(quadro.static_end, 152 * MIB);
-        assert_eq!(quadro.dynamic_va_start, 168 * MIB);
+        assert_eq!(quadro.static_end, 2 * MIB);
+        assert_eq!(quadro.dynamic_va_start, 18 * MIB);
         assert_eq!(quadro.dynamic_va_end, 0x0fff_0000);
 
         // 3. ReBAR AD102 RTX 4090 (24 GiB VRAM, 32 GiB BAR1 clamped to 24 GiB) -> static 1:1.
@@ -8218,6 +8344,15 @@ mod tests {
             bar1_dyn_probe_phys(0x4a6_0000, 0x26eb_fffff, cmp50hx.static_end, 64 * MIB),
             Some(0x4a6_0000)
         );
+        // No page-table slot and no client page in BAR1: a failed dynamic activation fails the
+        // open closed, and a static fallback would have no client page to check.
+        let check = Bar1RootCheck::choose(false, cmp50hx.dynamic_va_start - cmp50hx.static_end);
+        assert_eq!(check, Bar1RootCheck::DynamicActivation);
+        assert!(!check.may_fall_back());
+        assert_eq!(
+            bar1_static_fallback_probe_va(0x4a6_0000, 0x26eb_fffff, cmp50hx.static_end, 64 * MIB),
+            None
+        );
 
         // A 10 MiB BAR1 leaves only 7.9375 MiB of dynamic VA above the 2 MiB static prefix
         // (< 16 MiB minimum): still rejected.
@@ -8235,6 +8370,182 @@ mod tests {
             98 * MIB,
             0x1_f3d6_ffff
         ));
+    }
+
+    #[test]
+    fn ga106_12g_256m_bar1_leaves_clients_all_but_18_mib_of_bar1() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // RTX 3060 (GA106, 12 GiB, 256 MiB BAR1 without ReBAR) on the GSP route: GSP-RM heap
+        // [0x311_0000, 0x2_efbd_ffff] from its boot log. The GR footprints are TU106's; they give the
+        // 74 MiB area the boot log shows (`heap split` 0x320_0000..0x7c0_0000 below the client heap).
+        let heap_base = 0x311_0000u64;
+        let heap_limit = 0x2_efbd_ffffu64;
+        let (bar1_usable, bar1_pt_bytes) =
+            bar1_usable_and_pt_bytes(256 * MIB, 12 * GIB, false).unwrap();
+        assert_eq!(bar1_usable, 256 * MIB);
+        let spec = InternalVramSpec {
+            heap_base,
+            heap_limit,
+            bar1_usable,
+            vram_limit_mb: 0,
+            gr_global_bytes: 0x98_3000,
+            gr_global_max_align: 0x1_0000,
+            gr_ctx_bytes: 0xf_c000,
+            bar1_pt_bytes,
+            has_display: true,
+            // the context-set headroom of the boot log, from before the stock reserved heap sized it
+            stock_reserved_heap: 0,
+        };
+
+        // With the client heap capped inside BAR1, the area goes where the old policy put it.
+        let capped = plan_internal_vram_split(InternalVramSpec {
+            vram_limit_mb: 256,
+            ..spec
+        })
+        .expect("capped GA106 plan");
+        assert_eq!((capped.int_floor, capped.int_top), (0x320_0000, 0x7c0_0000));
+
+        // Uncapped: on top, the client heap from GSP-RM's heap base.
+        let plan = plan_internal_vram_split(spec).expect("GA106 plan");
+        assert_eq!(plan.internal_bytes, 74 * MIB);
+        assert_eq!(plan.int_top, 0x2_efa0_0000);
+        assert_eq!(plan.int_floor, 0x2_eb00_0000);
+        assert_eq!(plan.client_base, heap_base);
+        assert_eq!(plan.client_last, 0x2_eaff_ffff);
+
+        // BAR1: the 2 MiB minimum 1:1 prefix, 16 MiB of page-table window, then dynamic BAR1 up to
+        // the 64 KiB-aligned top guard: 237.9375 MiB for client mappings.
+        let bar1 = plan_gsp_dynamic_bar1(
+            bar1_usable,
+            plan.int_top,
+            plan.client_base,
+            plan.client_last,
+            false,
+        )
+        .expect("GA106 hybrid plan");
+        assert_eq!(bar1.static_end, 2 * MIB);
+        assert_eq!(bar1.dynamic_va_start, 18 * MIB);
+        assert_eq!(bar1.dynamic_va_end, 0x0fff_0000);
+        assert_eq!(bar1.dynamic_va_end - bar1.dynamic_va_start, 0x0edf_0000);
+        assert!(bar1.force_64k);
+        // No static client page: the root switch is checked through the page-table slot.
+        assert!(!bar1_plan_has_static_client_probe(
+            bar1_usable,
+            bar1.static_end,
+            plan.client_base,
+            plan.client_last
+        ));
+        assert_eq!(
+            bar1_dyn_probe_phys(
+                plan.client_base,
+                plan.client_last,
+                bar1.static_end,
+                bar1_usable
+            ),
+            Some(256 * MIB)
+        );
+        // The root switch is verified through the page-table slot; after a failed dynamic
+        // activation the open goes on only if the static fallback verifies a client page, which
+        // exists here inside BAR1.
+        let check = Bar1RootCheck::choose(false, bar1.dynamic_va_start - bar1.static_end);
+        assert_eq!(check, Bar1RootCheck::PtSlot);
+        assert!(check.continues_after_dyn_failure(true));
+        assert!(!check.continues_after_dyn_failure(false));
+        // A failed dynamic activation can still fall back to static 1:1 on a client page in BAR1.
+        assert_eq!(
+            bar1_static_fallback_probe_va(
+                plan.client_base,
+                plan.client_last,
+                bar1.static_end,
+                bar1_usable
+            ),
+            Some(heap_base)
+        );
+
+        // The old layout, for comparison: the area below the client heap kept [0, 124 MiB) and an
+        // 8 MiB client prefix 1:1, leaving 123.9375 MiB of dynamic BAR1 (the measured 128 MiB ceiling
+        // of RM maps with the 8 MiB prefix).
+        let old = plan_gsp_dynamic_bar1(bar1_usable, 0x7c0_0000, 0x7c0_0000, heap_limit, false)
+            .expect("old GA106 hybrid plan");
+        assert_eq!(old.static_end, 132 * MIB);
+        assert_eq!(old.dynamic_va_end - old.dynamic_va_start, 0x07bf_0000);
+    }
+
+    #[test]
+    fn bar1_root_check_goes_on_after_a_dynamic_failure_only_with_a_client_page() {
+        use Bar1RootCheck::{DynamicActivation, PtSlot, StaticClientPage};
+        const MIB: u64 = 1 << 20;
+
+        assert_eq!(Bar1RootCheck::choose(true, 16 * MIB), StaticClientPage);
+        assert_eq!(Bar1RootCheck::choose(true, 0), StaticClientPage);
+        assert_eq!(Bar1RootCheck::choose(false, 16 * MIB), PtSlot);
+        assert_eq!(Bar1RootCheck::choose(false, 0), DynamicActivation);
+
+        // A client page in the static prefix: the open goes on whatever the fallback found.
+        assert!(StaticClientPage.may_fall_back());
+        assert!(StaticClientPage.continues_after_dyn_failure(true));
+        assert!(StaticClientPage.continues_after_dyn_failure(false));
+        // Root verified through the page-table slot, but the prefix ends below the client heap:
+        // only a fallback that verified a client page keeps the GPU open.
+        assert!(PtSlot.may_fall_back());
+        assert!(PtSlot.continues_after_dyn_failure(true));
+        assert!(!PtSlot.continues_after_dyn_failure(false));
+        // No verified root: no fallback, the open fails closed.
+        assert!(!DynamicActivation.may_fall_back());
+        assert!(!DynamicActivation.continues_after_dyn_failure(true));
+        assert!(!DynamicActivation.continues_after_dyn_failure(false));
+    }
+
+    #[test]
+    fn bar1_probe_words_need_both_directions() {
+        assert!(bar1_probe_words_ok(BAR1_PROBE_WORDS));
+        assert!(bar1_probe_words_ok((0x6a10_2b1a, 0x51de_0ba1)));
+        assert!(!bar1_probe_words_ok((BAR1_PROBE_WORDS.0, 0)));
+        assert!(!bar1_probe_words_ok((0, BAR1_PROBE_WORDS.1)));
+        assert!(!bar1_probe_words_ok((
+            BAR1_PROBE_WORDS.1,
+            BAR1_PROBE_WORDS.0
+        )));
+    }
+
+    #[test]
+    fn plan_gsp_dynamic_bar1_keeps_a_client_prefix_only_inside_the_mandatory_prefix() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let last = 8 * GIB - 1;
+
+        // Area above BAR1, client heap from 1 MiB or exactly 2 MiB: it starts inside the 2 MiB
+        // minimum prefix, so the 8 MiB static client prefix costs no non-client BAR1 and stays.
+        for (base, end) in [(MIB, 10 * MIB), (2 * MIB, 10 * MIB)] {
+            let plan = plan_gsp_dynamic_bar1(256 * MIB, 8 * GIB, base, last, false)
+                .expect("client heap inside the minimum prefix");
+            assert_eq!(plan.static_end, end, "base={base:#x}");
+            assert_eq!(plan.dynamic_va_start, end + BAR1_PT_WINDOW);
+            assert!(bar1_plan_has_static_client_probe(
+                256 * MIB,
+                plan.static_end,
+                base,
+                last
+            ));
+        }
+        // 64 KiB above it: the minimum prefix only, no static client page.
+        let above = plan_gsp_dynamic_bar1(256 * MIB, 8 * GIB, 2 * MIB + 0x1_0000, last, false)
+            .expect("client heap above the minimum prefix");
+        assert_eq!(above.static_end, 2 * MIB);
+        assert_eq!(above.dynamic_va_start, 18 * MIB);
+        assert!(!bar1_plan_has_static_client_probe(
+            256 * MIB,
+            above.static_end,
+            2 * MIB + 0x1_0000,
+            last
+        ));
+
+        // Area inside BAR1 with a gap to the client heap: the prefix covers the area only.
+        let gap = plan_gsp_dynamic_bar1(256 * MIB, 98 * MIB, 100 * MIB, last, false)
+            .expect("client heap above a bottom area");
+        assert_eq!((gap.static_end, gap.dynamic_va_start), (98 * MIB, 98 * MIB));
     }
 
     #[test]
@@ -8617,6 +8928,7 @@ mod tests {
         // Regression: two 4 KiB globals that each require 32 MiB alignment on a fixed 256 MiB BAR1
         // GPU with a 32 MiB heap base. The first lands at 32 MiB and the second must land at 64 MiB;
         // without inter-buffer alignment padding, a 26 MiB pool [32 MiB, 58 MiB) would ENOMEM.
+        // `vram_limit_mb = 256` keeps the client heap inside BAR1, where the pool goes at the bottom.
         let mut sz = [0u32; 0x1a];
         let mut al = [0u32; 0x1a];
         sz[0x11] = (4 * KIB) as u32;
@@ -8634,7 +8946,7 @@ mod tests {
             heap_base: 32 * MIB,
             heap_limit: 8 * GIB - 1,
             bar1_usable,
-            vram_limit_mb: 0,
+            vram_limit_mb: 256,
             gr_global_bytes,
             gr_global_max_align,
             gr_ctx_bytes: 0,
@@ -8700,7 +9012,7 @@ mod tests {
             heap_base: 32 * MIB,
             heap_limit: 8 * GIB - 1,
             bar1_usable,
-            vram_limit_mb: 0,
+            vram_limit_mb: 256,
             gr_global_bytes: four_bytes,
             gr_global_max_align: four_align,
             gr_ctx_bytes: 0,
@@ -8764,8 +9076,9 @@ mod tests {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
 
-        // Real RTX 2070 (TU106, 8 GiB, fixed 256 MiB BAR1): uncapped bottom placement uses
-        // [32 MiB, 98 MiB), leaving client_base = 98 MiB and 158 MiB BAR1 headroom.
+        // Real RTX 2070 (TU106, 8 GiB, fixed 256 MiB BAR1): bottom placement would use
+        // [32 MiB, 98 MiB), leaving client_base = 98 MiB; it is taken only while the capped client
+        // heap ends inside BAR1 (no dynamic BAR1) and still holds 128 MiB.
         let heap_base = 0x01f8_0000u64; // 31.5 MiB
         let heap_limit = 0x1_f3d6_ffffu64;
         let (bar1_usable, bar1_pt_bytes) =
@@ -8860,25 +9173,45 @@ mod tests {
         assert_eq!(at_226.client_last, 226 * MIB - 1);
         assert!(at_226.pt_wc_eligible(bar1_usable));
 
-        // Larger limits (4 GiB, or oversized 16 GiB > physical FB) keep bottom placement.
-        let at_4g = plan_internal_vram_split(InternalVramSpec {
-            vram_limit_mb: 4096,
+        // A limit at the end of BAR1 still keeps the client heap inside it: bottom placement.
+        let at_256 = plan_internal_vram_split(InternalVramSpec {
+            vram_limit_mb: 256,
             ..base_spec
         })
-        .expect("vram_limit_mb=4096 keeps bottom placement");
-        assert_eq!(at_4g.int_floor, 32 * MIB);
-        assert_eq!(at_4g.client_base, 98 * MIB);
-        assert_eq!(at_4g.client_last, 4096 * MIB - 1);
-        assert!(at_4g.pt_wc_eligible(bar1_usable));
+        .expect("vram_limit_mb=256 keeps bottom placement");
+        assert_eq!(at_256.int_floor, 32 * MIB);
+        assert_eq!(at_256.client_base, 98 * MIB);
+        assert_eq!(at_256.client_last, 256 * MIB - 1);
+        assert!(at_256.pt_wc_eligible(bar1_usable));
+
+        // Larger limits (257 MiB, 4 GiB, or oversized 16 GiB > physical FB) leave client memory
+        // above BAR1, which needs dynamic BAR1: the pool goes on top so that a 1:1 map of it does not
+        // take BAR1 from client mappings.
+        for limit_mb in [257u32, 4096] {
+            let capped = plan_internal_vram_split(InternalVramSpec {
+                vram_limit_mb: limit_mb,
+                ..base_spec
+            })
+            .expect("vram_limit_mb past BAR1 places the pool on top");
+            assert_eq!(capped.int_top, 0x1_f3c0_0000, "limit_mb={limit_mb}");
+            assert_eq!(capped.client_base, heap_base, "limit_mb={limit_mb}");
+            assert_eq!(
+                capped.client_last,
+                u64::from(limit_mb) * MIB - 1,
+                "limit_mb={limit_mb}"
+            );
+            assert!(!capped.pt_wc_eligible(bar1_usable));
+        }
 
         let oversized = plan_internal_vram_split(InternalVramSpec {
             vram_limit_mb: 16_384,
             ..base_spec
         })
         .expect("oversized vram_limit_mb matches uncapped");
-        assert_eq!(oversized.int_floor, 32 * MIB);
-        assert_eq!(oversized.client_base, 98 * MIB);
-        assert_eq!(oversized.client_last, heap_limit);
+        assert_eq!(Some(oversized), plan_internal_vram_split(base_spec));
+        assert_eq!(oversized.int_top, 0x1_f3c0_0000);
+        assert_eq!(oversized.client_base, heap_base);
+        assert_eq!(oversized.client_last, oversized.int_floor - 1);
 
         // Ceiling below heap_base (31 MiB < 31.5 MiB) still fails closed with None (ENOSPC).
         assert_eq!(
@@ -8941,9 +9274,24 @@ mod tests {
             assert!(!plan.pt_wc_eligible(tiny_bar1));
         }
 
-        // Exact boundary: 32 MiB floor + 66 MiB pool + 128 MiB BAR1 headroom = 226 MiB.
+        // Uncapped, the client heap reaches past any of these BAR1s: always on top, also where
+        // 32 MiB floor + 66 MiB pool + 128 MiB headroom would fit (226 MiB, 256 MiB, 512 MiB).
+        for bar1 in [226 * MIB, 256 * MIB, 512 * MIB] {
+            let plan = plan_internal_vram_split(InternalVramSpec {
+                bar1_usable: bar1,
+                ..base_spec
+            })
+            .expect("small BAR1 below an uncapped heap");
+            assert_eq!(plan.client_base, base_spec.heap_base, "bar1={bar1:#x}");
+            assert_eq!(plan.int_top, 0x1_f3c0_0000, "bar1={bar1:#x}");
+            assert!(!plan.pt_wc_eligible(bar1));
+        }
+
+        // A client heap capped at 226 MiB: the exact boundary of 32 MiB floor + 66 MiB pool +
+        // 128 MiB of client heap inside a 226 MiB BAR1.
         let at_threshold = plan_internal_vram_split(InternalVramSpec {
             bar1_usable: 226 * MIB,
+            vram_limit_mb: 226,
             ..base_spec
         })
         .expect("exact 128 MiB BAR1 headroom");
@@ -8951,8 +9299,10 @@ mod tests {
         assert_eq!(at_threshold.client_base, 98 * MIB);
         assert!(at_threshold.pt_wc_eligible(226 * MIB));
 
+        // One byte less BAR1 and the capped client heap ends past it: on top.
         let below_threshold = plan_internal_vram_split(InternalVramSpec {
             bar1_usable: 226 * MIB - 1,
+            vram_limit_mb: 226,
             ..base_spec
         })
         .expect("1 byte below 128 MiB BAR1 headroom");
@@ -9084,25 +9434,35 @@ mod tests {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
 
-        // Zero-based 8 GiB heap, fixed 256 MiB BAR1, 2 MiB alignment: bottom placement starts at
-        // `pool_align` (2 MiB) rather than 0 and still fits with >= 128 MiB BAR1 headroom.
-        let plan = plan_internal_vram_split(InternalVramSpec {
+        // Zero-based 8 GiB heap, fixed 256 MiB BAR1 with `vram_limit_mb = 256` (the client heap fits
+        // BAR1), 2 MiB alignment: bottom placement starts at `pool_align` (2 MiB) rather than 0 and
+        // still fits with >= 128 MiB BAR1 headroom.
+        let spec = InternalVramSpec {
             heap_base: 0,
             heap_limit: 8 * GIB - 1,
             bar1_usable: 256 * MIB,
-            vram_limit_mb: 0,
+            vram_limit_mb: 256,
             gr_global_bytes: 0x98_3000,
             gr_global_max_align: 0x1_0000,
             gr_ctx_bytes: 0xf_c000,
             bar1_pt_bytes: 0x10_0000,
             has_display: true,
             stock_reserved_heap: 0,
-        })
-        .expect("zero-based bottom plan");
+        };
+        let plan = plan_internal_vram_split(spec).expect("zero-based bottom plan");
         assert_eq!(plan.int_floor, 2 * MIB);
         assert!(plan.int_floor > 0);
         assert!(plan.int_top <= 256 * MIB - 128 * MIB);
         assert_eq!(plan.client_base, plan.int_top);
+        assert_eq!(plan.client_last, 256 * MIB - 1);
+        // Uncapped, the client heap reaches past BAR1: top placement, the client heap from 0.
+        let uncapped = plan_internal_vram_split(InternalVramSpec {
+            vram_limit_mb: 0,
+            ..spec
+        })
+        .expect("zero-based top plan");
+        assert_eq!(uncapped.client_base, 0);
+        assert_eq!(uncapped.int_top, 8 * GIB);
 
         // When 64 MiB alignment + internal footprint plus the positive floor (`64 MiB`) leaves
         // less than 128 MiB of BAR1 client headroom (`64 + 66 = 130 > 128`), bottom placement must
@@ -9111,7 +9471,7 @@ mod tests {
             heap_base: 0,
             heap_limit: 8 * GIB - 1,
             bar1_usable: 256 * MIB,
-            vram_limit_mb: 0,
+            vram_limit_mb: 256,
             gr_global_bytes: 16 * MIB,
             gr_global_max_align: 64 * MIB,
             gr_ctx_bytes: 0xf_c000,

@@ -48,14 +48,20 @@ called from `Ga10xMem::init` in `src/nvidia/kernel/ga10x_mem.rs`):
 - `raw_internal` = `align_up(fixed + headroom, 2 MiB)` aligned to
   `pool_align = gr_global_max_align.clamp(2 MiB, 64 MiB).next_power_of_two()`.
 - Placement: on fixed small-BAR1 GPUs, placed at `[align_up(heap_base, pool_align), bot_top)`
-  when `bot_top <= bar1_usable` and the effective (`vram_limit_mb` / `vram_limit_mb_map`-clamped)
-  client range still leaves `>= raw_internal` client bytes and at least `128 MiB` of
-  CPU-visible BAR1 (enabling BAR1 write-combining page-table writes `pt_wc`, falling back
-  to PRAMIN writes if `ioremap_wc` fails after the live BAR1 root is programmed); otherwise
-  placed at the top of the client heap (`[align_down(top - raw_internal, pool_align), top)`).
-  When raising `vram_limit_mb` crosses the `128 MiB` client-BAR1 threshold (e.g. `225 -> 226 MiB`
+  only when the effective (`vram_limit_mb` / `vram_limit_mb_map`-clamped) client range
+  `[bot_top, eff_client_last]` then ends inside BAR1 (no dynamic BAR1 is needed) and still holds
+  `>= raw_internal` and at least `128 MiB` of client bytes (enabling BAR1 write-combining
+  page-table writes `pt_wc` for the whole pool, falling back to PRAMIN writes if `ioremap_wc`
+  fails after the live BAR1 root is programmed); otherwise placed at the top of the client heap
+  (`[align_down(top - raw_internal, pool_align), top)`). An uncapped small-BAR1 GPU therefore
+  always gets the top placement: its client heap needs dynamic BAR1, and a pool inside BAR1
+  would keep `[0, int_top)` 1:1 mapped, BAR1 that client mappings cannot use, while a pool above
+  BAR1 costs only the 2 MiB minimum static prefix and the 16 MiB page-table window
+  (`BAR1_PT_WINDOW`, `pt_wc` for the top 16 MiB of the pool; stock divergence SD-161).
+  When raising `vram_limit_mb` crosses the `128 MiB` client threshold (e.g. `225 -> 226 MiB`
   on a 256 MiB BAR1 card), switching to bottom placement intentionally trades `[bot_floor, bot_top)`
-  out of the capped client span so `pt_wc = true` stays enabled.
+  out of the capped client span so `pt_wc = true` stays enabled; a limit past the end of BAR1
+  moves the pool back to the top.
 - The patched `FB_GET_INFO_V2` `HEAP_SIZE` index normally publishes the user
   video-memory extent `[client_base, client_last]` with that pool excluded,
   and CUDA's `totalGlobalMem` tracks it.
