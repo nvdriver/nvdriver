@@ -1036,11 +1036,15 @@ Existing entries keep their original numbers.
   sets the instance limit to 256 MiB - 1 (`PASCAL_BAR1_IDENTITY_BYTES`), and starts the legacy VRAM heap
   at 4 MiB, the end of the pool's PDE0 slot (`pascal_userd_bar1_window_end()`). `runtime_bar1_window()`
   publishes the 256 MiB as the modeset BAR1 window, so `BAR1_MAPPABLE` allocations stay below it and a
-  buffer above it gets no static BAR1 address. `kms_alloc_memory()` refuses a buffer that ends above
-  256 MiB on those chips (`!is_gsp_rm`, arch 0x131..0x13f) and falls through to
-  `nv_rs_modeset_vram_alloc()` or page-backed sysmem. A pre-C9 scanout buffer that lands in sysmem this
-  way and has no bound ctxdma is refused: `kms_alloc_memory()` returns `NULL` and the scanout
-  allocation fails. GP100 and Maxwell keep the pool-only BAR1 table, its limit and a heap from 0.
+  buffer above it gets no static BAR1 address. On those chips (`!is_gsp_rm`, arch 0x131..0x13f, BAR1 of at
+  least 256 MiB) `kms_alloc_memory()` keeps an RM-path (`0x0040`) buffer that ends above 256 MiB in VRAM
+  without a static BAR1 address: the RM path leaves `bar1_phys` at 0 and `kms_map_bar1()` establishes the
+  mapping on the first CPU use, so a later CPU `mmap` of such a buffer fails when no mapping is available,
+  while scanout through the bound ctxdma still works. The `nv_rs_modeset_vram_alloc()` fallback is asked for
+  `BAR1_MAPPABLE` memory, so it allocates below the window or fails, and the allocation then falls back to
+  page-backed sysmem; `kms_bar1_outside_pascal_window()` drops a `bar1_phys` above the window on that path
+  (in practice only a test mock returns one). GP100 and Maxwell keep the pool-only BAR1 table, its limit and
+  a heap from 0.
 - **Why:** Without those PDE0 slots a CPU write through BAR1 to the framebuffer (VRAM offset 4 MiB
   with `modeset=1`) hits an unmapped 2 MiB slot and raises the BAR1 MMU fault `0x259c` bit 4; the
   scrub channel doorbell then never reaches the PBDMA and `cuCtxCreate_v2` fails with 999 on a cold
@@ -1049,9 +1053,10 @@ Existing entries keep their original numbers.
   window of open PR #5516 refuses to map over a limit other than the pool's.
 - **Stock's likely reason:** Guess: stock's BAR1 page table covers the aperture it hands to KMS, not
   only the USERD window.
-- **Suspect it when:** A first open faults with `0x259c` bit 4 on Pascal, a `modeset` KMS allocation
-  on GP102-GP108 lands above 256 MiB and falls back to sysmem or fails without a ctxdma, or a BAR1 of
-  less than 256 MiB on those chips faults the same way as before this change (no identity map then).
+- **Suspect it when:** A first open faults with `0x259c` bit 4 on Pascal, a `modeset` KMS buffer on
+  GP102-GP108 ends above 256 MiB and has no static BAR1 address (its first CPU `mmap` through
+  `kms_map_bar1()` fails while scanout through the ctxdma still works), or a BAR1 of less than 256 MiB on
+  those chips faults the same way as before this change (no identity map then).
 - **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`bind_pascal_userd_bar1`, `has_pascal_bar1_identity_map`,
   `pascal_bar1_identity_bytes`, `pascal_userd_bar1_window_end`, comment `stock divergence SD-5257`),
   `src/nvidia/kernel/rmapi_node.rs` (`activate_legacy_runtime`, `runtime_bar1_window`),
