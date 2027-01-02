@@ -349,6 +349,7 @@ pub fn track_transition<C, G, A>(
     ctx: &mut C,
     current: &mut TrackedOperatingPoint,
     target: OperatingPoint,
+    target_generation: u64,
     curve_generation: u64,
     mut vid_valid: G,
     apply: A,
@@ -357,7 +358,10 @@ where
     G: FnMut(u32) -> bool,
     A: FnOnce(&mut C, OperatingPoint, OperatingPoint) -> Result<(), NvStatus>,
 {
-    if !current.is_confirmed() || !current.matches_generation(curve_generation) {
+    if !current.is_confirmed()
+        || !current.matches_generation(curve_generation)
+        || target_generation != curve_generation
+    {
         return Err(NvStatus::INVALID_LOCK_STATE);
     }
     let from = current.upper_bound;
@@ -436,6 +440,7 @@ where
             ))
             || (current.upper_bound == rated && current.lower_bound == rated))
     {
+        current.curve_generation = curve_generation;
         return FailClosedOutcome::AlreadyAtRated;
     }
     if is_transport_failed(ctx) {
@@ -4170,6 +4175,7 @@ mod tests {
                 &mut ok_cur,
                 boosted,
                 0,
+                0,
                 test_vid_grid_ok,
                 |slot, from, to| {
                     *slot = Some((from, to));
@@ -4369,6 +4375,7 @@ mod tests {
                 &mut sr_cur,
                 boosted,
                 0,
+                0,
                 test_vid_grid_ok,
                 |_, _, _| Err(NvStatus::NOT_SUPPORTED)
             ),
@@ -4409,6 +4416,7 @@ mod tests {
                 &mut cur,
                 boosted,
                 0,
+                0,
                 test_vid_grid_ok,
                 |_, _, _| Err(NvStatus::NOT_SUPPORTED)
             ),
@@ -4430,6 +4438,7 @@ mod tests {
                 &mut chained,
                 boosted,
                 0,
+                0,
                 test_vid_grid_ok,
                 |_, _, _| Err(NvStatus::NOT_SUPPORTED)
             ),
@@ -4447,6 +4456,7 @@ mod tests {
                 &mut chained,
                 mid_point,
                 0,
+                0,
                 test_vid_grid_ok,
                 |_, _, _| { unreachable!("must not run normal transition from unconfirmed cache") }
             ),
@@ -4457,6 +4467,7 @@ mod tests {
                 &mut (),
                 &mut chained,
                 boosted,
+                0,
                 0,
                 test_vid_grid_ok,
                 |_, _, _| {
@@ -5267,6 +5278,7 @@ mod tests {
                 &mut tt_cur,
                 offgrid_target,
                 0,
+                0,
                 test_vid_grid_ok,
                 |_, _, _| unreachable!("must not invoke apply for off-grid target"),
             ),
@@ -5281,6 +5293,7 @@ mod tests {
                 &mut (),
                 &mut tt_offgrid_from,
                 boosted,
+                0,
                 0,
                 test_vid_grid_ok,
                 |_, _, _| unreachable!("must not invoke apply for off-grid source"),
@@ -5303,6 +5316,7 @@ mod tests {
                 &mut (),
                 &mut stale_gen_cur,
                 rated,
+                2,
                 2,
                 test_vid_grid_ok,
                 |_, _, _| unreachable!("must not invoke apply across stale VF curve generation"),
@@ -5334,6 +5348,102 @@ mod tests {
         assert_eq!(
             stale_gen_cur,
             TrackedOperatingPoint::baseline_for_generation(baseline, 2)
+        );
+
+        // Fresh gen-2 source with stale gen-1 target (e.g. old 850 mV boost rung cached before
+        // warm refresh raised it to 875 mV): MUST return `INVALID_LOCK_STATE` without calling
+        // `apply` and leave `current` unchanged.
+        let mut fresh_src = TrackedOperatingPoint::confirmed_for_generation(rated, 2);
+        let fresh_before = fresh_src;
+        assert_eq!(
+            track_transition(
+                &mut (),
+                &mut fresh_src,
+                gen1_boost,
+                1,
+                2,
+                test_vid_grid_ok,
+                |_, _, _| unreachable!("must not apply stale target generation"),
+            ),
+            Err(NvStatus::INVALID_LOCK_STATE)
+        );
+        assert_eq!(fresh_src, fresh_before);
+
+        // Stale gen-1 confirmed rated cache + gen-2 refresh with unchanged rated anchor:
+        // `AlreadyAtRated` rebinds cached generation to 2 so a subsequent gen-2 transition works.
+        let mut stale_rated_cur = TrackedOperatingPoint::confirmed_for_generation(rated, 1);
+        assert_eq!(
+            execute_fail_closed_step_down(
+                &mut (),
+                &mut stale_rated_cur,
+                rated,
+                baseline,
+                2,
+                test_vid_grid_ok,
+                |_| false,
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_| unreachable!(),
+            ),
+            FailClosedOutcome::AlreadyAtRated
+        );
+        assert_eq!(
+            stale_rated_cur,
+            TrackedOperatingPoint::confirmed_for_generation(rated, 2)
+        );
+        let gen2_boost = test_point(3_746_000, 875_000);
+        assert_eq!(
+            track_transition(
+                &mut (),
+                &mut stale_rated_cur,
+                gen2_boost,
+                2,
+                2,
+                test_vid_grid_ok,
+                |_, _, _| Ok(()),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            stale_rated_cur,
+            TrackedOperatingPoint::confirmed_for_generation(gen2_boost, 2)
+        );
+
+        // Stale gen-1 confirmed baseline cache + gen-2 refresh where baseline remains safe:
+        // `AlreadyAtRated` rebinds cached generation to 2 so a subsequent gen-2 transition works.
+        let mut stale_base_cur = TrackedOperatingPoint::baseline_for_generation(baseline, 1);
+        assert_eq!(
+            execute_fail_closed_step_down(
+                &mut (),
+                &mut stale_base_cur,
+                rated,
+                baseline,
+                2,
+                test_vid_grid_ok,
+                |_| false,
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_| unreachable!(),
+            ),
+            FailClosedOutcome::AlreadyAtRated
+        );
+        assert_eq!(
+            stale_base_cur,
+            TrackedOperatingPoint::baseline_for_generation(baseline, 2)
+        );
+        assert_eq!(
+            track_transition(
+                &mut (),
+                &mut stale_base_cur,
+                rated,
+                2,
+                2,
+                test_vid_grid_ok,
+                |_, _, _| Ok(()),
+            ),
+            Ok(())
         );
         assert!(matches!(
             select_refreshed_rated_point(
