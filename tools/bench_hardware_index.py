@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Paired host-only benchmark of actual product and PCI admission tables."""
-import argparse,hashlib,json,os,platform,statistics,subprocess,sys,tempfile
+import argparse,hashlib,json,math,os,platform,statistics,subprocess,sys,tempfile
 from pathlib import Path
 _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
@@ -44,6 +44,10 @@ def main():
      for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):
       output = subprocess.check_output([str(bins[name]), mode, str(n)], text=True, timeout=BENCH_TIMEOUT)
       row[name] = parse_samples(output, f"{name} {mode} case {n} pair {i + 1}")
+     for name, samples in row.items():
+      # Non-finite samples are left to the strict JSON encoder (allow_nan=False).
+      if any(sample < 0 and math.isfinite(sample) for sample in samples):
+       raise ValueError(f"{name} {mode} case {n} pair {i + 1}: negative timing")
      pairs.append(row)
     summary={}
     for name in bins:
