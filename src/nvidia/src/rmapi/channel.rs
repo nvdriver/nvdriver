@@ -3464,7 +3464,13 @@ impl<A: RmAlloc> Table<A> {
         if !engine.present(group.gpu) {
             return status::NOT_SUPPORTED;
         }
-        let max_subcontexts = engine.max_subcontexts(group.gpu);
+        // GP107 RAMFC can address only subcontext zero. Keep the reservation
+        // bitmap authoritative even for ASYNC and explicitly requested shares.
+        let max_subcontexts = if engine.uses_gp107_ramfc(group.gpu) {
+            1
+        } else {
+            engine.max_subcontexts(group.gpu)
+        };
         let Some(slot_idx) = self.shares.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
@@ -4501,7 +4507,7 @@ impl<A: RmAlloc> Table<A> {
             privileged: physical.privileged,
             flag_3f9: policy.flag_3f9 || physical.privileged,
             engine_mode_84c: policy.engine_mode_84c,
-            method_buffer: Some(group.method_buffers[usize::from(physical.runqueue)]),
+            method_buffer: (!gp107).then_some(group.method_buffers[usize::from(physical.runqueue)]),
         };
         let result = engine.instance_begin(gpu, instance, Phase::Ramfc);
         if result != status::OK {

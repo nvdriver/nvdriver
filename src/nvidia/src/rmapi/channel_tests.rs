@@ -6447,6 +6447,14 @@ fn ramfc_write_list_reproduces_the_encoder() {
             engine_mode_84c: mode,
             method_buffer: buffer,
         };
+        if veid != 0 && buffer.is_none() {
+            assert_eq!(
+                crate::rmapi::channel_image::gp107_ramfc(&parameters, &mut |_| {
+                    panic!("GP107 emitted RAMFC words for a nonzero VEID")
+                }),
+                status::INVALID_ARGUMENT
+            );
+        }
         let mut expected = [0u8; image::RAMFC_IMAGE_BYTES];
         fifo::initialize_ramfc(&mut expected, parameters, &mut NoServices).unwrap();
         let mut built = [0u8; image::RAMFC_IMAGE_BYTES];
@@ -6912,8 +6920,7 @@ fn gp107_client_ramfc_matches_nvidia() {
             .channels
             .channel(world.client, CH0)
             .unwrap();
-        // The ASYNC share holds VEID 1, for which the pre-Volta RAMFC has no word.
-        assert_eq!(channel.veid, 1);
+        assert_eq!(channel.veid, 0);
         let instance = channel.instance.address;
         let observed = [
             (0x10, 0xface),
