@@ -17,10 +17,15 @@ fn gp104() -> GpuFacts {
     GpuFacts::new(0x1340_00a1, 0x1b80_10de, 0x119e_10de, 0xa1)
 }
 
-fn refresh_rm_fan(f: &mut GpuFacts, mut read: impl FnMut(u64, &mut u32) -> i32) {
+fn refresh_rm_fan(
+    f: &mut GpuFacts,
+    mut read: impl FnMut(u64, &mut u32) -> i32,
+) -> nv_rs_core::gpu::fan_cooler::MaxwellSciHwmonAction {
     let pci = ();
     let mut nv_rs_pci_read32 = |(), offset, value: &mut u32| read(offset, value);
+    let mut maxwell_sci_hwmon_action = nv_rs_core::gpu::fan_cooler::MaxwellSciHwmonAction::NoChange;
     /* LEGACY_FAN */
+    maxwell_sci_hwmon_action
 }
 
 fn sample(f: &GpuFacts, cur_gpc_khz: Option<u32>) -> HwmonSample {
@@ -222,4 +227,41 @@ fn gp100_has_no_boot_voltage_and_thermal_status_omits_memory() {
         status::OK
     );
     assert!(reply.iter().all(|&byte| byte == 0));
+}
+
+#[test]
+fn maxwell_sci_fan_publishes_and_clears_owned_state_and_skips_passive() {
+    use nv_rs_core::gpu::fan_cooler::{
+        MaxwellSciHwmonAction, NV_PGC6_SCI_FAN_CFG0_MAXWELL, NV_PGC6_SCI_FAN_CFG1_MAXWELL,
+    };
+
+    let mut active = gm107(0x13ba);
+    active.vbios_fan_cooler_built = Some(true);
+    active.maxwell_sci_fan_inverted = Some(false);
+    let action = refresh_rm_fan(&mut active, |offset, value| match offset as u32 {
+        NV_PGC6_SCI_FAN_CFG0_MAXWELL => {
+            *value = 0x1a00_03e8;
+            0
+        }
+        NV_PGC6_SCI_FAN_CFG1_MAXWELL => {
+            *value = 0x12c;
+            0
+        }
+        _ => -5,
+    });
+    assert_eq!(action, MaxwellSciHwmonAction::PublishPwm(77));
+    assert!(active.maxwell_sci_hwmon_owned);
+
+    let cleared = refresh_rm_fan(&mut active, |_, _| -5);
+    assert_eq!(cleared, MaxwellSciHwmonAction::ClearOwned);
+    assert!(!active.maxwell_sci_hwmon_owned);
+
+    let mut passive = gm107(0x13bd);
+    passive.vbios_fan_cooler_built = Some(false);
+    passive.maxwell_sci_fan_inverted = Some(false);
+    let skipped = refresh_rm_fan(&mut passive, |offset, _| {
+        panic!("passive Maxwell fan read {offset:#x}")
+    });
+    assert_eq!(skipped, MaxwellSciHwmonAction::NoChange);
+    assert!(!passive.maxwell_sci_hwmon_owned);
 }

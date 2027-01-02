@@ -3195,6 +3195,13 @@ pub struct GpuFacts {
     /// The same on Maxwell. `None`: not read, or no engine; `0x20808540`/`0x20808546` then have no
     /// answer.
     pub maxwell_thermal_limits: Option<super::maxwell_therm::MaxwellThermalLimits>,
+    /// Active-low polarity for Maxwell `PGC6_SCI_FAN` (`0x10eb10`/`0x10eb14`) decoded from
+    /// VBIOS DCB 4.1 GPIO `FAN_PWM` (`None` when unknown/unreadable).
+    pub maxwell_sci_fan_inverted: Option<bool>,
+    /// True when the Maxwell SCI path currently owns the published hwmon `pwm1` value.
+    pub maxwell_sci_hwmon_owned: bool,
+    /// True when the Maxwell activation path published `temp1_max`/`temp1_crit` to hwmon.
+    pub maxwell_hwmon_temp_limits_owned: bool,
     /// The VBIOS PERF TEST SPEC record (`nvml_ctrl::read_prom_perf_test_spec`) that
     /// `0x2080a034` returns; `None` keeps the zero fields.
     pub perf_test_spec: Option<crate::rmapi::nvml_ctrl::PerfTestSpec>,
@@ -3350,6 +3357,8 @@ pub struct GpuFacts {
     /// active Fan Cooler (`type == 1 || type == 2`); `Some(false)` suppresses PWM polling on
     /// passive/headless cards so `0x2080852e`/`0x2080852f` report no cooler (`Fan Speed : N/A`).
     pub vbios_fan_cooler_built: Option<bool>,
+    /// Maximum fan PWM duty (percent, `1..=100`) from `BIT 'P' +0x58` entry byte `+3`.
+    pub vbios_fan_max_duty_pct: Option<u8>,
     /// VBIOS Fan Policy Table 1.0 (`BIT 'P'` `+0x5c`) decoded for `0x20808532`.
     pub vbios_fan_policies:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosFanPolicies>>,
@@ -3710,6 +3719,9 @@ impl GpuFacts {
             thermal_event_regs: None,
             pascal_hwmon_limits: None,
             maxwell_thermal_limits: None,
+            maxwell_sci_fan_inverted: None,
+            maxwell_sci_hwmon_owned: false,
+            maxwell_hwmon_temp_limits_owned: false,
             perf_test_spec: None,
             vbios_load_record: None,
             vbios_ecc_capable: None,
@@ -3773,6 +3785,7 @@ impl GpuFacts {
             vbios_volt_rail_mask: None,
             volt_legacy_block: None,
             vbios_fan_cooler_built: None,
+            vbios_fan_max_duty_pct: None,
             vbios_fan_policies: None,
             vbios_fan_tests: None,
             vbios_fan_pwm_inverted: false,
@@ -4106,6 +4119,11 @@ impl GpuFacts {
     /// Whether this is a GM107 (`0x110:7`).
     pub fn is_gm107(&self) -> bool {
         matches!(self.arch(), [0x110, 7, _])
+    }
+
+    /// Whether this is a Maxwell GPU (`GM10x` `0x110` or `GM20x` `0x120`).
+    pub fn is_maxwell(&self) -> bool {
+        matches!(self.arch(), [0x110 | 0x120, _, _])
     }
 
     /// The voltage part of the GPC PLL for [`crate::gpu::maxwell_clock::live_core_clocks_khz`].
@@ -21832,10 +21850,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ),
             // 0x2080852f `_nv057639rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS (776 B R580 / 844 B R620).
             ctrl_ext2::CMD_THERM_852F => {
-                let done = crate::rmapi::nvml_ctrl::fan_cooler_get_status_with_pmu(
+                let max_duty = if gpu.is_maxwell() {
+                    gpu.vbios_fan_max_duty_pct
+                } else {
+                    None
+                };
+                let done = crate::rmapi::nvml_ctrl::fan_cooler_get_status_with_pmu_and_max_duty(
                     gpu.live_fan_pwm_fxp16,
                     gpu.live_fan_cooler_identity,
                     gpu.live_fan_pmu_status,
+                    max_duty,
                     params,
                 );
                 // Stock returns the status of its PMU query as it is (`_nv017936rm`).

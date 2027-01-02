@@ -2973,6 +2973,22 @@ const fn rpm_ratio_to_level_fxp16(num: u32, den: u32) -> u32 {
     (q + if r > (d >> 1) { 1 } else { 0 }) as u32
 }
 
+#[inline]
+const fn scale_pwm_fxp16_by_max_duty(fxp16: u32, vbios_max_duty_pct: Option<u8>) -> u32 {
+    match vbios_max_duty_pct {
+        Some(pct) if pct > 0 && pct < 100 => {
+            let max_fxp16 = pwm_ratio_to_level_fxp16(pct as u32, 100);
+            let scaled = pwm_ratio_to_level_fxp16(fxp16, max_fxp16);
+            if scaled > 0x1_0000 {
+                0x1_0000
+            } else {
+                scaled
+            }
+        }
+        _ => fxp16,
+    }
+}
+
 /// Stock `_nv027022rm` (`0x465b70..0x465bb2`) PWM-to-`UFXP16_16` level ratio:
 /// `((num << 16) + (den >> 1)) / den`.
 #[inline]
@@ -3030,6 +3046,23 @@ pub fn fan_cooler_get_status_with_pmu(
     live_fan_pwm_fxp16: Option<u32>,
     cooler_identity: Option<crate::gpu::fan_cooler::LiveFanCoolerIdentity>,
     pmu_status: Option<crate::gpu::fan_cooler::LivePmuFanStatus>,
+    params: &mut [u8],
+) -> NvStatus {
+    fan_cooler_get_status_with_pmu_and_max_duty(
+        live_fan_pwm_fxp16,
+        cooler_identity,
+        pmu_status,
+        None,
+        params,
+    )
+}
+
+#[inline(never)]
+pub fn fan_cooler_get_status_with_pmu_and_max_duty(
+    live_fan_pwm_fxp16: Option<u32>,
+    cooler_identity: Option<crate::gpu::fan_cooler::LiveFanCoolerIdentity>,
+    pmu_status: Option<crate::gpu::fan_cooler::LivePmuFanStatus>,
+    vbios_max_duty_pct: Option<u8>,
     params: &mut [u8],
 ) -> NvStatus {
     use crate::rmapi::r620_translate::{SIZE_580_FAN_COOLER_STATUS, SIZE_620_FAN_COOLER_STATUS};
@@ -3150,7 +3183,10 @@ pub fn fan_cooler_get_status_with_pmu(
                         None
                     }
                 }
-                None if control_unit == 1 => Some((0, 0x1_0000, fxp16, fxp16)),
+                None if control_unit == 1 => {
+                    let level = scale_pwm_fxp16_by_max_duty(fxp16, vbios_max_duty_pct);
+                    Some((0, 0x1_0000, level, level))
+                }
                 _ => None,
             };
             params[entry_base] = eff.host_type;
@@ -3174,9 +3210,10 @@ pub fn fan_cooler_get_status_with_pmu(
             }
         }
         None => {
+            let level = scale_pwm_fxp16_by_max_duty(fxp16, vbios_max_duty_pct);
             put(params, entry_base, FAN_COOLER_TYPE_ACTIVE_PWM);
-            put(params, legacy_curr_off, fxp16); // legacy levelCurrent
-            put(params, legacy_target_off, fxp16); // legacy levelTarget
+            put(params, legacy_curr_off, level); // legacy levelCurrent
+            put(params, legacy_target_off, level); // legacy levelTarget
         }
     }
     status::OK
@@ -12779,6 +12816,26 @@ pub fn try_read_prom_vbios_fan_cooler_built(rd32: impl FnMut(u64) -> Option<u32>
     status.finish(built)
 }
 
+/// Reads the primary `FAN_PWM` (`0x09` / alias `0x7b`) polarity from the VBIOS DCB 4.1
+/// GPIO table (`active_low`: `true` when `on_data == 0`). Returns `None` if the PROM read
+/// fails or no valid DCB 4.1 `FAN_PWM` entry exists.
+#[inline(never)]
+pub fn try_read_prom_vbios_fan_pwm_inverted(rd32: impl FnMut(u64) -> Option<u32>) -> Option<bool> {
+    use crate::gpu::dcb_gpio::{find_dcb41_gpio_by_func_with, find_dcb41_gpio_table_with};
+
+    let mut status = PromReadStatus::default();
+    let active_low = {
+        let mut raw = status.reader(rd32);
+        let len = PROM_BYTES as usize;
+        let mut rd_u8 = |off: usize| prom_byte_opt(&mut raw, off);
+        find_dcb41_gpio_table_with(len, &mut rd_u8)
+            .flatten()
+            .and_then(|gpio_off| find_dcb41_gpio_by_func_with(gpio_off, len, 0x09, &mut rd_u8))
+            .map(|entry| entry.active_low)
+    };
+    status.finish(active_low)
+}
+
 /// Whether stock 580.178.04 builds its Fan 2.x Fan Cooler `BOARDOBJGRP` (`OBJFAN+0x139`
 /// `bFan2xEnabled`) from this VBIOS (`BIT 'P'` version 2 dword 22 = slot `0x58`).
 ///
@@ -12794,6 +12851,28 @@ pub fn try_read_prom_vbios_fan_cooler_built(rd32: impl FnMut(u64) -> Option<u32>
 /// `Some(false)`: `BIT 'P'` v2 omits slot `0x58` (`size < 0x5c`), slot `0x58` is `0`, or no entry
 /// has type `1` or `2` (passive/headless boards).
 /// `None`: no `BIT 'P'` v2 token, an invalid/truncated table, or an oversized table with a cooler.
+#[inline(never)]
+pub fn try_read_prom_vbios_fan_cooler_max_duty_pct(
+    rd32: impl FnMut(u64) -> Option<u32>,
+) -> Option<u8> {
+    let mut status = PromReadStatus::default();
+    let max_duty = read_prom_vbios_fan_cooler_max_duty_pct(status.reader(rd32));
+    if status.failed {
+        return None;
+    }
+    max_duty
+}
+
+#[inline(never)]
+pub fn read_prom_vbios_fan_cooler_max_duty_pct(mut rd32: impl FnMut(u64) -> u32) -> Option<u8> {
+    const FAN_COOLER_SLOT: u32 = 22 * 4;
+    const MIN_TOKEN_BYTES: u32 = FAN_COOLER_SLOT + 4;
+
+    let locate = prom_bit_perf_group(&mut rd32, MIN_TOKEN_BYTES)??;
+    let coolers = PerfGroupTable::at_slot(&mut rd32, locate, FAN_COOLER_SLOT)??;
+    coolers.fan_cooler_max_duty_pct(&mut rd32)
+}
+
 #[inline(never)]
 pub fn read_prom_vbios_fan_cooler_built(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
     const FAN_COOLER_SLOT: u32 = 22 * 4;
@@ -13123,6 +13202,41 @@ impl PerfGroupTable {
             entry += self.entry_size;
         }
         Some(mask)
+    }
+
+    /// Reads the board's maximum PWM duty (percent, entry byte `+3`, `_nv013029rm`) from the
+    /// first valid active Fan Cooler Table entry. Returns `None` when absent or outside `1..=100`.
+    fn fan_cooler_max_duty_pct(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<u8> {
+        const MAX_FAN_SLOTS: u32 = 32;
+        if self.version & 0xf0 != 0x10
+            || self.header_size < 4
+            || self.entry_size < 0x16
+            || !crate::gpu::rom_bit::table_extent_fits(
+                PROM_BYTES as usize,
+                self.ptr as usize,
+                self.header_size as usize,
+                self.entry_size as usize,
+                self.count as usize,
+            )
+        {
+            return None;
+        }
+        let mut entry = self.ptr + self.header_size;
+        for _ in 0..self.count {
+            if matches!(prom_u8(rd32, entry), 1 | 2) {
+                if self.count > MAX_FAN_SLOTS {
+                    return None;
+                }
+                let rpm = prom_u32(rd32, entry + 14);
+                if (rpm & 0xffff) > (rpm >> 16) {
+                    return None;
+                }
+                let max_pct = prom_u8(rd32, entry + 3);
+                return (1..=100).contains(&max_pct).then_some(max_pct);
+            }
+            entry += self.entry_size;
+        }
+        None
     }
 
     fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
@@ -18946,6 +19060,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn read_prom_vbios_fan_cooler_max_duty_pct_validates_bounds_and_failures() {
+        // Active PWM entry (type=2) with byte +3 = max_duty_pct.
+        let mut table: [u8; 30] = [
+            0x10, 0x04, 0x1a, 0x01, 0x02, 0x00, 0x14, 75, 0x3d, 0x02, 0x00, 0x10, 0x00, 0x00, 0x09,
+            0x78, 0x69, 0x00, 0x78, 0x05, 0xc0, 0x12, 0x85, 0x0b, 0x88, 0x13, 0x00, 0x64, 0x00,
+            0x00,
+        ];
+        // Valid 75%.
+        let valid_prom = fan_cooler_prom(0x9c, 0x300, &table);
+        assert_eq!(
+            try_read_prom_vbios_fan_cooler_max_duty_pct(|a| Some(prom_reader(&valid_prom)(a))),
+            Some(75)
+        );
+        // Invalid percentages: 0 and 101 return None.
+        for bad in [0u8, 101u8] {
+            table[7] = bad;
+            let bad_prom = fan_cooler_prom(0x9c, 0x300, &table);
+            assert_eq!(
+                read_prom_vbios_fan_cooler_max_duty_pct(prom_reader(&bad_prom)),
+                None
+            );
+        }
+        // Truncated table (entry_size < 0x16) returns None.
+        table[7] = 75;
+        table[2] = 0x10;
+        let trunc_prom = fan_cooler_prom(0x9c, 0x300, &table);
+        assert_eq!(
+            read_prom_vbios_fan_cooler_max_duty_pct(prom_reader(&trunc_prom)),
+            None
+        );
+        // PROM transport failure returns None.
+        assert_eq!(try_read_prom_vbios_fan_cooler_max_duty_pct(|_| None), None);
+    }
+
+    #[test]
     fn fan_cooler_built_distinguishes_active_and_passive_pascal_tables() {
         // Exact Tesla P4 (GP104 passive) Fan Cooler Table at BIT 'P' slot 0x58:
         // ver=0x10, hsz=4, esz=0x1a (26), cnt=1, entry[0].type = 0 (INVALID).
@@ -19089,6 +19238,60 @@ pub(crate) mod tests {
             prom[0x300 + first] = 0;
             assert_eq!(classify(&prom), Some(false));
         }
+    }
+
+    #[test]
+    fn try_read_prom_vbios_fan_pwm_inverted_decodes_polarity_and_errors() {
+        let build_prom = |gpio_row: Option<[u8; 5]>| {
+            let mut prom = std::vec![0u8; 0x500];
+            // DCB pointer at 0x36 -> 0x100
+            prom[0x36..0x38].copy_from_slice(&0x100u16.to_le_bytes());
+            // DCB 4.1 header (27 bytes) with signature 0x4edcbdcb at +6 and GPIO ptr 0x200 at +10
+            prom[0x100] = 0x41;
+            prom[0x101] = 27;
+            prom[0x106..0x10a].copy_from_slice(&0x4edc_bdcb_u32.to_le_bytes());
+            prom[0x10a..0x10c].copy_from_slice(&0x200u16.to_le_bytes());
+            // GPIO 4.1 table at 0x200
+            if let Some(row) = gpio_row {
+                prom[0x200..0x206].copy_from_slice(&[0x41, 6, 1, 5, 0, 0]);
+                prom[0x206..0x20b].copy_from_slice(&row);
+            } else {
+                prom[0x200..0x206].copy_from_slice(&[0x41, 6, 0, 5, 0, 0]);
+            }
+            prom
+        };
+
+        // Active-high FAN_PWM (0x09, on_data bit 6 set -> 0x40).
+        let active_high = build_prom(Some([0x10, 0x09, 0x00, 0x80, 0x40]));
+        assert_eq!(
+            try_read_prom_vbios_fan_pwm_inverted(try_prom_reader(&active_high)),
+            Some(false)
+        );
+        // Active-low FAN_PWM (0x09, on_data bit 6 clear -> 0x00).
+        let active_low = build_prom(Some([0x10, 0x09, 0x00, 0x80, 0x00]));
+        assert_eq!(
+            try_read_prom_vbios_fan_pwm_inverted(try_prom_reader(&active_low)),
+            Some(true)
+        );
+        // Alias 0x7b active-low.
+        let alias_low = build_prom(Some([0x10, 0x7b, 0x00, 0x80, 0x00]));
+        assert_eq!(
+            try_read_prom_vbios_fan_pwm_inverted(try_prom_reader(&alias_low)),
+            Some(true)
+        );
+        // Missing FAN_PWM row.
+        let empty = build_prom(None);
+        assert_eq!(
+            try_read_prom_vbios_fan_pwm_inverted(try_prom_reader(&empty)),
+            None
+        );
+        // Failed PROM read on the GPIO row.
+        let fail_addr = PROM_BASE + 0x208;
+        let mut rd = prom_reader(&active_high);
+        assert_eq!(
+            try_read_prom_vbios_fan_pwm_inverted(move |addr| (addr != fail_addr).then(|| rd(addr))),
+            None
+        );
     }
 
     #[test]
@@ -19797,6 +20000,60 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(translated, b_st620);
+
+        // Legacy fallback without PMU status scales PWM by VBIOS max_duty_pct (`BIT 'P' +0x58`
+        // entry byte `+3`, `_nv027022rm`): EVGA GTX 750 Ti 60/200 (30%) with max=75% -> 40%.
+        let pwm_30 = pwm_ratio_to_level_fxp16(60, 200);
+        assert_eq!(pwm_30, 0x4ccd);
+        let mut s75 = [0u8; 776];
+        put(&mut s75, 4, 1);
+        assert_eq!(
+            fan_cooler_get_status_with_pmu_and_max_duty(
+                Some(pwm_30),
+                None,
+                None,
+                Some(75),
+                &mut s75
+            ),
+            status::OK
+        );
+        let lvl75 = get(&s75, 0x10);
+        assert_eq!(lvl75, 0x6667); // ~40.001% -> 40%
+        assert_eq!(get(&s75, 0x18), lvl75);
+        for max_opt in [Some(100), Some(0), None] {
+            let mut s100 = [0u8; 776];
+            put(&mut s100, 4, 1);
+            assert_eq!(
+                fan_cooler_get_status_with_pmu_and_max_duty(
+                    Some(pwm_30),
+                    None,
+                    None,
+                    max_opt,
+                    &mut s100
+                ),
+                status::OK
+            );
+            assert_eq!(get(&s100, 0x10), pwm_30);
+            assert_eq!(get(&s100, 0x18), pwm_30);
+        }
+        // Live PWM above vbios_max_duty_pct clamps to 0x1_0000 (100%) instead of overflowing.
+        let mut s_clamp = [0u8; 776];
+        put(&mut s_clamp, 4, 1);
+        assert_eq!(
+            fan_cooler_get_status_with_pmu_and_max_duty(
+                Some(0x1_0000),
+                None,
+                None,
+                Some(75),
+                &mut s_clamp
+            ),
+            status::OK
+        );
+        assert_eq!(get(&s_clamp, 0x10), 0x1_0000);
+        assert_eq!(get(&s_clamp, 0x18), 0x1_0000);
+        assert_eq!(scale_pwm_fxp16_by_max_duty(0x1_0000, Some(75)), 0x1_0000);
+        assert_eq!(scale_pwm_fxp16_by_max_duty(0x8000, Some(100)), 0x8000);
+        assert_eq!(scale_pwm_fxp16_by_max_duty(0x6000, Some(75)), 0x8000);
 
         for (rpm_curr, rpm_target, exp_curr, exp_target) in [
             (0, 0, 0, 0),

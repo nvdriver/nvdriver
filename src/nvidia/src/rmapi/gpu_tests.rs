@@ -50197,6 +50197,34 @@ fn fan_status_returns_why_the_pmu_gave_none() {
     }
 }
 
+#[test]
+fn fan_status_max_duty_scaling_applies_only_to_maxwell() {
+    use crate::rmapi::ctrl_ext2::CMD_THERM_852F;
+    let pwm_30 = 0x4ccd;
+    // Non-Maxwell (GV100) must ignore vbios_fan_max_duty_pct.
+    let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    gv100.facts().live_fan_pwm_fxp16 = Some(pwm_30);
+    gv100.facts().vbios_fan_max_duty_pct = Some(75);
+    let mut p_gv100 = std::vec![0u8; 776];
+    p_gv100[4] = 1;
+    assert_eq!(gv100.control(CMD_THERM_852F, &mut p_gv100), 0);
+    assert_eq!(
+        u32::from_le_bytes(p_gv100[0x10..0x14].try_into().unwrap()),
+        pwm_30
+    );
+    // Maxwell (GM107) applies max-duty scaling (30% / 75% -> 40% = 0x6667).
+    let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a1, 0x13ba_10de);
+    gm107.facts().live_fan_pwm_fxp16 = Some(pwm_30);
+    gm107.facts().vbios_fan_max_duty_pct = Some(75);
+    let mut p_gm107 = std::vec![0u8; 776];
+    p_gm107[4] = 1;
+    assert_eq!(gm107.control(CMD_THERM_852F, &mut p_gm107), 0);
+    assert_eq!(
+        u32::from_le_bytes(p_gm107[0x10..0x14].try_into().unwrap()),
+        0x6667
+    );
+}
+
 /// The settings of a Quadro GV100's cooler, in the layout of the stock 580.178.04 reply that
 /// `r595_fan_control_reply_matches_the_stock_capture` holds.
 #[test]
