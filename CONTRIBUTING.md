@@ -172,6 +172,8 @@ make check                                           # cargo fmt, clippy, lib te
 make modules KERNEL_OUTPUT=/path/to/kernel/headers   # builds nvidia_rs.ko; needs Linux kernel headers
 pip install -r requirements-ci.txt                   # pinned ruff, actionlint and pyyaml
 python3 -m unittest discover -s tests/offline
+# For CI parity, install shellcheck separately and put it on PATH.
+# actionlint skips shell checks if the executable is missing.
 SHELLCHECK_OPTS='-e SC2012' actionlint               # same shellcheck option as CI
 python3 tools/check_workflow_policy.py               # policy checks for .yml and .yaml workflows
 ```
