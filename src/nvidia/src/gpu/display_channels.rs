@@ -2404,10 +2404,7 @@ impl DisplayEngineState {
         let (ch_num, area) = if let Ok(cls) = DispChannelClass::from_rm_class(rm_class) {
             let is_nvdisp = !matches!(
                 self.family,
-                ArchFamily::Kepler
-                    | ArchFamily::Maxwell1
-                    | ArchFamily::Maxwell2
-                    | ArchFamily::Pascal
+                ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal
             );
             // The legacy EVO channel classes keep EVO numbering on every family: NVKMS
             // allocates 0x927c base channels per head even on NvDisplay
