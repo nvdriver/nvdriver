@@ -16615,7 +16615,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .classes
                 .memory
                 .has_register_window(device.gpu_id, offset, bytes)
-                ||self.os.register_window_busy(device.gpu_id, offset))
+                || self.os.register_window_busy(device.gpu_id, offset))
         {
             return status::STATE_IN_USE;
         }
@@ -19355,16 +19355,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
-            memory::CLASS_SUBDEVICE_MASTER => {
-                self.register_window(
-                    object,
-                    0,
-                    0x1000,
-                    memory::RegisterAccess::ReadOnly,
-                    false,
-                    false,
-                )
-            }
+            memory::CLASS_SUBDEVICE_MASTER => self.register_window(
+                object,
+                0,
+                0x1000,
+                memory::RegisterAccess::ReadOnly,
+                false,
+                false,
+            ),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
             channel::CLASS_CHANNEL

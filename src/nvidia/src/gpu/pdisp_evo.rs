@@ -16,7 +16,7 @@
 //!   - `NV_UDISP_DSI_CHN_ARMED_BASEADR(0)` (`0x660000`, per-head `0x660400 + head * 0x300`)
 //!   - `NV_UDISP_EVO_SFUSER_BASE` (`0x690000`, per-head stride `0x400`)
 
-use crate::gpu::bar0_poll::{is_pri_fault_word, poll_until_checked};
+use crate::gpu::bar0_poll::{checked, is_pri_fault_word, Wait, WaitError};
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::display::display_channels::{
     evo_user_area, evo_v0201_channel_num, evo_v0205_channel_num, DispChannelClass, DispUserArea,
@@ -337,23 +337,35 @@ pub fn connect_evo_dma_channel<R: RegisterIo, D: FnMut(u32)>(
     } else {
         CHNCTL_SATELLITE_STATE_IDLE
     };
-    poll_until_checked(
-        max_iters,
-        delay_us,
-        || {
-            let v = io.read32(pb.chnctl)?;
-            if is_pri_fault_word(v) {
-                Err(GPU_IS_LOST)
-            } else {
-                Ok(v)
-            }
-        },
+    poll_idle(io, pb.chnctl, expected_idle, max_iters, delay_us, delay)
+}
+
+fn poll_idle(
+    io: &mut impl RegisterIo,
+    reg: u32,
+    expected_idle: u32,
+    max_iters: u32,
+    delay_us: u32,
+    mut delay: impl FnMut(u32),
+) -> Result<u32, NvStatus> {
+    Wait {
+        tries: max_iters,
+        step_us: delay_us,
+    }
+    .until(
+        io,
+        |io| checked(io.read32(reg)?),
+        |_, us| delay(us),
         |v| {
             (v & CHNCTL_DMA_STATUS_PENDING) == 0
                 && ((v & CHNCTL_STATE_MASK) >> CHNCTL_STATE_SHIFT) == expected_idle
         },
-        delay,
     )
+    .map_err(|error| match error {
+        WaitError::Status(status) => status,
+        WaitError::TimeOver(_) => status::TIMEOUT,
+        WaitError::ReadFailed(_) | WaitError::GpuGone => GPU_IS_LOST,
+    })
 }
 
 /// Allocates an EVO PIO display channel (`OverlayImm` or `CursorImm`) and polls until `IDLE`,
@@ -381,23 +393,7 @@ pub fn allocate_evo_pio_channel<R: RegisterIo, D: FnMut(u32)>(
         return Err(status::NOT_SUPPORTED);
     }
     io.write32(chnctl, CHNCTL_PIO_ALLOCATION_ALLOCATE)?;
-    poll_until_checked(
-        max_iters,
-        delay_us,
-        || {
-            let v = io.read32(chnctl)?;
-            if is_pri_fault_word(v) {
-                Err(GPU_IS_LOST)
-            } else {
-                Ok(v)
-            }
-        },
-        |v| {
-            (v & CHNCTL_DMA_STATUS_PENDING) == 0
-                && ((v & CHNCTL_STATE_MASK) >> CHNCTL_STATE_SHIFT) == CHNCTL_PIO_STATE_IDLE
-        },
-        delay,
-    )
+    poll_idle(io, chnctl, CHNCTL_PIO_STATE_IDLE, max_iters, delay_us, delay)
 }
 
 /// Decoded active mode geometry from the EVO Core ARMED head register bank
@@ -483,7 +479,10 @@ mod tests {
         assert_eq!(decode_inst_mem0(0x01ff_fe19), None);
         assert_eq!(decode_inst_mem0(u32::MAX), None);
         assert_eq!(decode_inst_mem0(0xbadf_0009), None);
-        assert_eq!(encode_inst_mem0(0xbad0_0000_00, EvoInstTarget::VidMem), None);
+        assert_eq!(
+            encode_inst_mem0(0xbad0_0000_00, EvoInstTarget::VidMem),
+            None
+        );
 
         let mut bar0 = MockBar0::new();
         assert_eq!(
