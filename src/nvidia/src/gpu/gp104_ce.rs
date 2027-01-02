@@ -22,10 +22,13 @@
 //!   and GP104 no-op slots (`+0x1b0 = _nv018978rm`, `+0x1c8 = _nv018929rm`,
 //!   `+0x368 = _nv018997rm` — does NOT write Volta+ `0x10_4434`).
 //! - `_nv019113rm` + `_nv019098rm` (`+0x250`) + `_nv019115rm` (`+0x388`) +
-//!   `_nv019112rm` (`+0x398`) + `_nv019108rm`: `StateLoad` (PMC enable, MC IRQ enable +
-//!   per-LCE `0x10_4414 + lce * 0x80` bit 0 nonstall control, GP104 `0x10_4000`
-//!   SLCG/BLCG tables from `clock_gating::ChipTable::Gp104`) and symmetric `StateUnload`
-//!   (GP104 no-ops `_nv018992rm`/`_nv018990rm`/`_nv018863rm`/`_nv018852rm`).
+//!   `_nv019112rm` (`+0x398`) + `_nv019108rm`: `StateLoad` (`_nv037825rm` eng enable,
+//!   `_nv019115rm` -> `OBJMC+0x150` `_nv043634rm` -> `_nv043618rm` -> `_nv043639rm` ->
+//!   `_nv041568rm` toggling `NV_PMC_ENABLE` at `0x200` with a 2 us settle delay — NOT
+//!   `NV_PMC_INTR_EN` at `0x140`/`0x160`/`0x180` — plus per-LCE `0x10_4414 + lce * 0x80`
+//!   bit 0 nonstall control and GP104 `0x10_4000` SLCG/BLCG tables from
+//!   `clock_gating::ChipTable::Gp104`) and symmetric `StateUnload` (GP104 no-ops
+//!   `_nv018992rm`/`_nv018990rm`/`_nv018863rm`/`_nv018852rm`).
 
 use super::bar0_poll::read32_checked;
 use super::clock_gating::{self, ChipTable, Inputs as ClockGatingInputs};
@@ -90,7 +93,8 @@ pub const NOTIFIER_CE0: u32 = 0x17;
 pub const RC_CE0_ERROR: u32 = 0x27;
 pub const RC_CE3_BASE_OFFSET: u32 = 0x43;
 
-/// `StateLoad` / `StateUnload` flag bit 0 controlling IRQ enable/disable (`_nv019113rm`, `_nv019108rm`).
+/// `StateLoad` / `StateUnload` flag bit 0 controlling `_nv019098rm` (`_nv019115rm`
+/// `NV_PMC_ENABLE` toggle + per-LCE `INTR_CTRL` programming on load; `_nv019113rm`, `_nv019108rm`).
 pub const CE_STATE_FLAG_IRQ: u32 = 1 << 0;
 
 const fn lce_reg(lce: u32, offset: u32) -> Option<u32> {
@@ -370,9 +374,29 @@ pub fn clear_launch_error(
 
 /// Platform services needed by [`Gp104CeEngine`] outside raw `NV_PCE` BAR0 MMIO.
 pub trait Gp104CeServices: clock_gating::Services {
-    /// Enable the CE engine in `PMC` (`_nv037825rm` during `_nv019113rm`).
+    /// Queries whether `mc_engine_id`'s (`0x0f..=0x14`) `NV_PMC_ENABLE` (`0x200`) bit is
+    /// currently enabled in hardware before [`Self::enable_pmc`] mutates it.
+    ///
+    /// Implementations that can observe `NV_PMC_ENABLE` should return `Ok(Some(enabled))`.
+    /// The default `Ok(None)` signals that pre-load hardware state is unavailable;
+    /// [`Gp104CeEngine::state_load`] treats `Ok(None)` conservatively as already enabled so
+    /// mid-load rollback never disables a pre-existing CE enable bit (matching stock
+    /// `_nv019113rm`'s lack of mid-load PMC disable).
+    fn mc_enable_state(&mut self, mc_engine_id: u32) -> Result<Option<bool>, NvStatus> {
+        let _ = mc_engine_id;
+        Ok(None)
+    }
+    /// `OBJCE+0x188` subobject enable call during `_nv019113rm` (`_nv037825rm`,
+    /// dispatching vtable slot `+0x50` when `*(u32*)(subobj+0x38) != -1`).
+    ///
+    /// On `Ok(())`, guarantees the CE's `NV_PMC_ENABLE` bit is enabled (implementations
+    /// must return `Err` rather than silently succeeding when unavailable or unmapped).
+    /// Stock `_nv019113rm` has no symmetric disable call when `_nv019098rm` fails.
     fn enable_pmc(&mut self, public_id: u32) -> Result<(), NvStatus>;
-    /// Enable or disable the `OBJMC` interrupt route for `mc_engine_id` (`_nv019115rm`).
+    /// GP104 `_nv019115rm` (`OBJCE+0x388`): toggles the CE's `NV_PMC_ENABLE` (`0x200`)
+    /// reset/enable bit via `OBJMC+0x150` (`_nv043634rm` -> `_nv043618rm` -> `_nv043639rm`
+    /// -> `_nv041568rm`) with a 2 us settle delay. Does **not** touch `NV_PMC_INTR_EN`
+    /// (`0x140`/`0x160`/`0x180`); the method name is kept for trait compatibility.
     fn set_mc_irq_enable(&mut self, mc_engine_id: u32, enable: bool) -> Result<(), NvStatus>;
 }
 
@@ -451,8 +475,42 @@ impl Gp104CeEngine {
         self.nonstall_disabled
     }
 
+    /// Returns `true` when deferred `INTR_CTRL` restoration or `set_mc_irq_enable(false)`
+    /// cleanup is still latched. May remain `true` after [`Self::state_unload`] while
+    /// `in_reset` is `true` so `INTR_CTRL` is not written while the CE is in reset.
     pub const fn has_pending_cleanup(&self) -> bool {
         self.pending_ctrl_restore.is_some() || self.pending_mc_irq_disable
+    }
+
+    fn retry_ctrl_restore<S: Gp104CeServices>(
+        &mut self,
+        services: &mut S,
+        ctrl_reg: u32,
+    ) -> Result<(), NvStatus> {
+        if let Some(prev) = self.pending_ctrl_restore {
+            services.write32(ctrl_reg, prev)?;
+            self.pending_ctrl_restore = None;
+        }
+        Ok(())
+    }
+
+    // stock divergence SD-5650: updates `in_reset` to match `NV_PMC_ENABLE`.
+    fn disable_mc_irq_or_latch<S: Gp104CeServices>(
+        &mut self,
+        services: &mut S,
+        mc_id: u32,
+    ) -> Result<(), NvStatus> {
+        match services.set_mc_irq_enable(mc_id, false) {
+            Ok(()) => {
+                self.pending_mc_irq_disable = false;
+                self.in_reset = true;
+                Ok(())
+            }
+            Err(err) => {
+                self.pending_mc_irq_disable = true;
+                Err(err)
+            }
+        }
     }
 
     fn retry_pending_cleanup<S: Gp104CeServices>(
@@ -462,21 +520,21 @@ impl Gp104CeEngine {
         ctrl_reg: u32,
         force_mc_disable: bool,
     ) -> Result<(), NvStatus> {
-        let mut first_err = None;
-        if let Some(prev) = self.pending_ctrl_restore {
-            match services.write32(ctrl_reg, prev) {
-                Ok(()) => self.pending_ctrl_restore = None,
-                Err(err) => first_err = Some(err),
-            }
-        }
-        if self.pending_mc_irq_disable || force_mc_disable {
-            match services.set_mc_irq_enable(mc_id, false) {
-                Ok(()) => self.pending_mc_irq_disable = false,
-                Err(err) => {
-                    self.pending_mc_irq_disable = true;
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
+        let mc_disable_due = self.pending_mc_irq_disable || force_mc_disable;
+        let mut first_err = if self.in_reset {
+            None
+        } else if mc_disable_due {
+            // Best-effort restore before the reset pulse; keep `pending_ctrl_restore` latched
+            // because clearing `NV_PMC_ENABLE` can wipe `INTR_CTRL`.
+            self.pending_ctrl_restore
+                .and_then(|prev| services.write32(ctrl_reg, prev).err())
+        } else {
+            self.retry_ctrl_restore(services, ctrl_reg).err()
+        };
+        if mc_disable_due {
+            if let Err(err) = self.disable_mc_irq_or_latch(services, mc_id) {
+                if first_err.is_none() {
+                    first_err = Some(err);
                 }
             }
         }
@@ -486,12 +544,39 @@ impl Gp104CeEngine {
         }
     }
 
-    /// `_nv019113rm` -> `_nv019098rm` (`0x10_4414 + lce * 0x80`) -> GP104 `0x10_4000`
-    /// SLCG+BLCG -> `_nv019112rm`.
+    /// `_nv019113rm` -> `_nv019098rm` (`_nv019115rm` `NV_PMC_ENABLE` + `0x10_4414 + lce * 0x80`)
+    /// -> GP104 `0x10_4000` SLCG+BLCG -> `_nv019112rm`.
     ///
-    /// Rolls back `NV_PCE_LCE_INTR_CTRL(lce)` and MC IRQ enablement on mid-load failure;
-    /// if either rollback step fails, retains it as pending cleanup to be retried on
-    /// [`Self::state_unload`] (or a subsequent load).
+    /// - If `set_mc_irq_enable(mc_id, true)` fails after `enable_pmc` succeeded, returns
+    ///   that error immediately without calling `set_mc_irq_enable(mc_id, false)` (matching
+    ///   stock `_nv019113rm` / `_nv019098rm` / `_nv019115rm`; [`Gp104CeServices`] has no
+    ///   separate `disable_pmc` callback).
+    /// - On mid-load `INTR_CTRL` or clock-gating failure during an IRQ load
+    ///   (`flags & CE_STATE_FLAG_IRQ != 0`), clock-gating failure restores
+    ///   `NV_PCE_LCE_INTR_CTRL(lce)` (an `INTR_CTRL` read/write failure does not write
+    ///   `INTR_CTRL`), and either failure calls `set_mc_irq_enable(mc_id, false)` only
+    ///   when pre-load [`Gp104CeServices::mc_enable_state`] reported `Ok(Some(false))`
+    ///   (or a prior failed rollback left disable pending), preserving pre-existing or
+    ///   unobservable (`Ok(None)`) `NV_PMC_ENABLE` state otherwise. Whenever a PMC disable
+    ///   follows a successful `INTR_CTRL` read (either a failed initial `INTR_CTRL` write
+    ///   or a clock-gating rollback), `pending_ctrl_restore` remains latched even if a
+    ///   restore write succeeds because the `NV_PMC_ENABLE` reset pulse can wipe
+    ///   `INTR_CTRL`. A fresh `flags = 0` clock-gating failure never rolls back PMC.
+    /// - Queries [`Gp104CeServices::mc_enable_state`] before `enable_pmc` on IRQ loads
+    ///   (failing closed before touching hardware if it returns `Err`), sets
+    ///   `in_reset = false` after each successful `enable_pmc`, and sets `in_reset = true`
+    ///   whenever `set_mc_irq_enable(mc_id, false)` succeeds; if either rollback step
+    ///   fails, retains it as pending cleanup to be retried on [`Self::state_unload`] (or
+    ///   a subsequent load). On `flags = 0` with pending cleanup (stock divergence
+    ///   SD-5650), when `pending_mc_irq_disable` is set and `pending_ctrl_restore` is
+    ///   `None`, a checked pre-pulse read of `INTR_CTRL` latches any valid value (read
+    ///   errors/PRI faults skip saving and proceed with disable); any pending
+    ///   `set_mc_irq_enable(mc_id, false)` and its second `enable_pmc` re-enable run
+    ///   *before* `INTR_CTRL` restoration so the `NV_PMC_ENABLE` (`0x200`) reset pulse
+    ///   cannot wipe the restored value and `pending_ctrl_restore` stays latched if either
+    ///   step fails. If a subsequent IRQ load follows a failed post-disable re-enable,
+    ///   `INTR_CTRL` bit 0 is updated on top of the preserved `pending_ctrl_restore` value
+    ///   rather than the wiped register.
     pub fn state_load<S: Gp104CeServices>(
         &mut self,
         services: &mut S,
@@ -507,47 +592,90 @@ impl Gp104CeEngine {
         let ctrl_reg = lce_intr_ctrl_reg(self.lce_index).ok_or(NvStatus::INVALID_ARGUMENT)?;
         let enable_irq = flags & CE_STATE_FLAG_IRQ != 0;
 
-        services.enable_pmc(self.public_id)?;
+        let had_pending_disable = self.pending_mc_irq_disable;
+        let was_mc_enabled = if enable_irq {
+            // stock divergence SD-5650: observe pre-load `NV_PMC_ENABLE` state instead of
+            // relying on cached engine state so a fresh engine never disables a pre-existing
+            // enable bit on mid-load rollback; treat `Ok(None)` conservatively as enabled.
+            services.mc_enable_state(mc_id)?.unwrap_or(true)
+        } else {
+            true
+        };
 
+        services.enable_pmc(self.public_id)?;
+        self.in_reset = false;
+
+        // stock divergence SD-5650: stock `_nv019113rm` never retries pending cleanup on
+        // `flags == 0` loads or re-enables PMC after `_nv019115rm(false)`.
         if !enable_irq && self.has_pending_cleanup() {
-            self.retry_pending_cleanup(services, mc_id, ctrl_reg, false)?;
+            if self.pending_mc_irq_disable {
+                // On GP104, `_nv019115rm(false)` clears the same `NV_PMC_ENABLE` (`0x200`) bit
+                // that `enable_pmc` sets, so capture `INTR_CTRL` (when not already latched and
+                // the read succeeds without a PRI fault), finish the disable, and re-enable PMC
+                // before restoring `INTR_CTRL` (otherwise the reset pulse can wipe `INTR_CTRL`).
+                // Keep `pending_ctrl_restore` latched if either step fails.
+                if self.pending_ctrl_restore.is_none() {
+                    if let Ok(prev) = read32_checked(services, ctrl_reg) {
+                        self.pending_ctrl_restore = Some(prev);
+                    }
+                }
+                self.disable_mc_irq_or_latch(services, mc_id)?;
+                services.enable_pmc(self.public_id)?;
+                self.in_reset = false;
+            }
+            self.retry_ctrl_restore(services, ctrl_reg)?;
         }
 
         let mut saved_ctrl: Option<u32> = None;
+        let mut should_rollback_mc = false;
         if enable_irq {
             services.set_mc_irq_enable(mc_id, true)?;
             self.pending_mc_irq_disable = false;
-            let ctrl_res = (|| -> Result<u32, NvStatus> {
-                let prev = read32_checked(services, ctrl_reg)?;
-                let restore_val = self.pending_ctrl_restore.unwrap_or(prev);
-                let next = if nonstall_disabled {
-                    prev & !LCE_INTR_CTRL_NONSTALL_EN
-                } else {
-                    prev | LCE_INTR_CTRL_NONSTALL_EN
-                };
-                services.write32(ctrl_reg, next)?;
-                Ok(restore_val)
-            })();
-            match ctrl_res {
-                Ok(restore_val) => saved_ctrl = Some(restore_val),
+            should_rollback_mc = !was_mc_enabled || had_pending_disable;
+            let prev = match read32_checked(services, ctrl_reg) {
+                Ok(val) => val,
                 Err(err) => {
-                    if services.set_mc_irq_enable(mc_id, false).is_err() {
-                        self.pending_mc_irq_disable = true;
+                    if should_rollback_mc {
+                        // stock divergence SD-5650: roll back PMC enable on mid-load failure.
+                        let _ = self.disable_mc_irq_or_latch(services, mc_id);
                     }
                     return Err(err);
                 }
+            };
+            let restore_val = self.pending_ctrl_restore.unwrap_or(prev);
+            let next = if nonstall_disabled {
+                restore_val & !LCE_INTR_CTRL_NONSTALL_EN
+            } else {
+                restore_val | LCE_INTR_CTRL_NONSTALL_EN
+            };
+            if let Err(err) = services.write32(ctrl_reg, next) {
+                if should_rollback_mc {
+                    // stock divergence SD-5650: roll back PMC enable on mid-load failure, and
+                    // latch the pre-write `INTR_CTRL` value because the disable reset pulse can
+                    // wipe `INTR_CTRL`.
+                    self.pending_ctrl_restore = Some(restore_val);
+                    let _ = self.disable_mc_irq_or_latch(services, mc_id);
+                }
+                return Err(err);
             }
+            saved_ctrl = Some(restore_val);
         }
 
         if is_clock_gating_owner {
             if let Err(err) = load_gp104_ce_clock_gating(services, clock_gating_inputs) {
                 if let Some(prev) = saved_ctrl {
-                    if services.write32(ctrl_reg, prev).is_ok() {
+                    let restore_ok = services.write32(ctrl_reg, prev).is_ok();
+                    if should_rollback_mc {
+                        // stock divergence SD-5650: roll back PMC enable on mid-load failure, and
+                        // keep `pending_ctrl_restore` latched because the disable reset pulse can
+                        // wipe `INTR_CTRL`.
+                        self.pending_ctrl_restore = Some(prev);
+                        let _ = self.disable_mc_irq_or_latch(services, mc_id);
+                    } else if restore_ok {
                         self.pending_ctrl_restore = None;
                     } else {
                         self.pending_ctrl_restore = Some(prev);
                     }
-                    self.pending_mc_irq_disable = services.set_mc_irq_enable(mc_id, false).is_err();
                 }
                 return Err(err);
             }
@@ -566,8 +694,19 @@ impl Gp104CeEngine {
     }
 
     /// `_nv019108rm`: clears `loaded`, retries any pending rollback cleanup (`INTR_CTRL`
-    /// restoration and MC IRQ disable), runs GP104 no-op `_nv018852rm`, and disables
-    /// MC IRQ via `_nv019098rm(enable = false)` when `flags & CE_STATE_FLAG_IRQ != 0`.
+    /// restoration and `_nv019115rm(enable = false)`), runs GP104 no-op `_nv018852rm`,
+    /// and invokes `_nv019098rm(enable = false)` -> `_nv019115rm(enable = false)` when
+    /// `flags & CE_STATE_FLAG_IRQ != 0`.
+    ///
+    /// Whenever `set_mc_irq_enable(mc_id, false)` succeeds, sets `in_reset = true` to
+    /// reflect the GP104 `NV_PMC_ENABLE` reset asserted by `_nv019115rm(false)`
+    /// (stock divergence SD-5650: stock `_nv019108rm` clears `OBJCE+0x487`/`+0x485` and
+    /// leaves `OBJCE+0x484` untouched). Whenever a PMC disable is due during cleanup,
+    /// `pending_ctrl_restore` remains latched even after a best-effort restore write so
+    /// the reset pulse cannot discard the saved value. While `in_reset` is `true`,
+    /// `INTR_CTRL` restoration is skipped; in either case [`Self::has_pending_cleanup`]
+    /// may remain `true` after this call until a subsequent [`Self::state_load`] enables
+    /// PMC and restores it.
     pub fn state_unload<S: Gp104CeServices>(
         &mut self,
         services: &mut S,
@@ -667,6 +806,8 @@ mod tests {
         gpu_22c8: None,
         gpu_6d41: false,
     };
+    const TEST_NV_PMC_ENABLE: u32 = 0x0000_0200;
+    const TEST_CE_PMC_BIT: u32 = 1 << 21;
 
     struct MockCeBus {
         regs: Vec<(u32, u32)>,
@@ -686,6 +827,11 @@ mod tests {
         fail_pmc: bool,
         fail_irq_enable: bool,
         fail_irq_disable: bool,
+        ce_bit: u32,
+        mc_enable_query: Option<Result<Option<bool>, NvStatus>>,
+        fail_reenable_after_disable: bool,
+        wipe_ctrl_on_disable: Option<u32>,
+        events: Option<Vec<&'static str>>,
     }
 
     impl MockCeBus {
@@ -708,6 +854,34 @@ mod tests {
                 fail_pmc: false,
                 fail_irq_enable: false,
                 fail_irq_disable: false,
+                ce_bit: TEST_CE_PMC_BIT,
+                mc_enable_query: None,
+                fail_reenable_after_disable: false,
+                wipe_ctrl_on_disable: None,
+                events: None,
+            }
+        }
+
+        fn with_wipe_and_events(ctrl_reg: u32) -> Self {
+            let mut bus = Self::new();
+            bus.wipe_ctrl_on_disable = Some(ctrl_reg);
+            bus.events = Some(Vec::new());
+            bus
+        }
+
+        fn record_event(&mut self, event: &'static str) {
+            if let Some(events) = &mut self.events {
+                events.push(event);
+            }
+        }
+
+        fn events(&self) -> &[&'static str] {
+            self.events.as_deref().unwrap_or(&[])
+        }
+
+        fn clear_events(&mut self) {
+            if let Some(events) = &mut self.events {
+                events.clear();
             }
         }
 
@@ -765,6 +939,7 @@ mod tests {
             } else {
                 self.set(offset, value);
             }
+            self.record_event("write");
             Ok(())
         }
     }
@@ -826,10 +1001,23 @@ mod tests {
     }
 
     impl Gp104CeServices for MockCeBus {
+        fn mc_enable_state(&mut self, _mc_engine_id: u32) -> Result<Option<bool>, NvStatus> {
+            if let Some(res) = self.mc_enable_query {
+                return res;
+            }
+            Ok(Some(self.get(TEST_NV_PMC_ENABLE) & self.ce_bit != 0))
+        }
+
         fn enable_pmc(&mut self, public_id: u32) -> Result<(), NvStatus> {
             if self.fail_pmc {
                 return Err(GENERIC);
             }
+            if self.fail_reenable_after_disable && self.get(TEST_NV_PMC_ENABLE) & self.ce_bit == 0 {
+                return Err(GENERIC);
+            }
+            self.record_event("enable_pmc");
+            let next = self.get(TEST_NV_PMC_ENABLE) | self.ce_bit;
+            self.set(TEST_NV_PMC_ENABLE, next);
             self.pmc_enables.push(public_id);
             Ok(())
         }
@@ -842,6 +1030,19 @@ mod tests {
                 return Err(INVALID_STATE);
             }
             self.mc_irqs.push((mc_engine_id, enable));
+            self.record_event(if enable { "irq_enable" } else { "irq_disable" });
+            let cur = self.get(TEST_NV_PMC_ENABLE);
+            let next = if enable {
+                cur | self.ce_bit
+            } else {
+                cur & !self.ce_bit
+            };
+            self.set(TEST_NV_PMC_ENABLE, next);
+            if !enable {
+                if let Some(reg) = self.wipe_ctrl_on_disable {
+                    self.set(reg, 0xdeaf_0000);
+                }
+            }
             Ok(())
         }
     }
@@ -1352,7 +1553,7 @@ mod tests {
             .unwrap();
         assert!(bus.writes.is_empty());
         ce.state_unload(&mut bus, CE_STATE_FLAG_IRQ).unwrap();
-        assert!(!ce.is_loaded());
+        assert!(!ce.is_loaded() && ce.is_in_reset());
         assert!(bus.writes.is_empty());
         assert_eq!(bus.mc_irqs, std::vec![(0x11, true), (0x11, false)]);
 
@@ -1365,25 +1566,26 @@ mod tests {
         assert!(ce.nonstall_disabled() && !ce.is_clock_gating_owner());
         assert_eq!(bus.writes, std::vec![(ctrl_reg, 0x10)]);
 
-        // Unload with flags=0 skips MC IRQ disable; reload with flags=0 preserves nonstall_disabled.
+        // Unload with flags=0 skips _nv019115rm(false) (leaves in_reset=false); reload with flags=0 preserves nonstall_disabled.
         ce.state_unload(&mut bus, 0).unwrap();
+        assert!(!ce.is_loaded() && !ce.is_in_reset());
         assert_eq!(bus.mc_irqs, std::vec![(0x11, true)]);
         bus.writes.clear();
         ce.state_load(&mut bus, 0, false, false, DEFAULT_CG_INPUTS)
             .unwrap();
-        assert!(ce.nonstall_disabled());
+        assert!(ce.nonstall_disabled() && !ce.is_in_reset());
         assert!(bus.writes.is_empty());
 
-        // Unload propagates MC IRQ disable error and retries cleanly once cleared.
+        // Unload propagates _nv019115rm(false) error (leaves in_reset=false until retry succeeds).
         bus.fail_irq_disable = true;
         assert_eq!(
             ce.state_unload(&mut bus, CE_STATE_FLAG_IRQ),
             Err(INVALID_STATE)
         );
-        assert!(!ce.is_loaded() && ce.has_pending_cleanup());
+        assert!(!ce.is_loaded() && !ce.is_in_reset() && ce.has_pending_cleanup());
         bus.fail_irq_disable = false;
         ce.state_unload(&mut bus, 0).unwrap();
-        assert!(!ce.has_pending_cleanup());
+        assert!(!ce.has_pending_cleanup() && ce.is_in_reset());
         assert_eq!(bus.mc_irqs, std::vec![(0x11, true), (0x11, false)]);
 
         // PMC failure and IRQ-enable failure leave unloaded with no BAR0 writes.
@@ -1413,7 +1615,14 @@ mod tests {
             ),
             Err(NvStatus::NOT_SUPPORTED)
         );
-        assert!(!ce.is_loaded() && irq_fail.writes.is_empty());
+        // Stock _nv019113rm / _nv019098rm does not call _nv019115rm(false) when _nv019115rm(true) fails,
+        // so PMC stays enabled (in_reset=false) from the preceding enable_pmc call.
+        assert!(!ce.is_loaded() && !ce.is_in_reset() && !ce.has_pending_cleanup());
+        assert_eq!(irq_fail.pmc_enables, std::vec![2]);
+        assert!(irq_fail.mc_irqs.is_empty() && irq_fail.writes.is_empty());
+
+        // Start from a disabled CE for the independent rollback sub-cases below.
+        let mut ce = Gp104CeEngine::new(2, 2).unwrap();
 
         // PRI fault on INTR_CTRL rolls back MC IRQ (and retains pending disable if rollback fails).
         let mut pri_fail = MockCeBus::new();
@@ -1428,13 +1637,14 @@ mod tests {
                 DEFAULT_CG_INPUTS
             )
             .is_err());
-        assert!(ce.has_pending_cleanup());
+        assert!(!ce.is_loaded() && !ce.is_in_reset() && ce.has_pending_cleanup());
         pri_fail.fail_irq_disable = false;
         ce.state_unload(&mut pri_fail, 0).unwrap();
         assert!(!ce.has_pending_cleanup());
         assert_eq!(pri_fail.mc_irqs, std::vec![(0x11, true), (0x11, false)]);
 
-        // Clock-gating failure with clean rollback clears pending cleanup immediately.
+        // Clock-gating failure with clean rollback writes INTR_CTRL=0x0, disables PMC, and keeps
+        // pending_ctrl_restore latched because the disable reset pulse can wipe INTR_CTRL.
         let mut cg_clean = MockCeBus::new();
         cg_clean.set(ctrl_reg, 0x0);
         cg_clean.fail_write_at = Some(0x10_4200);
@@ -1448,14 +1658,14 @@ mod tests {
             ),
             Err(INVALID_STATE)
         );
-        assert!(!ce.is_loaded() && !ce.has_pending_cleanup());
+        assert!(!ce.is_loaded() && ce.has_pending_cleanup() && ce.is_in_reset());
         assert_eq!(cg_clean.get(ctrl_reg), 0x0);
         assert_eq!(cg_clean.mc_irqs, std::vec![(0x11, true), (0x11, false)]);
 
         // Clock-gating failure with failed INTR_CTRL restore + failed MC disable retains both
         // pending operations; repeated IRQ load preserves the original saved value (0x0),
-        // flags=0 load retries cleanup, partial retry does not repeat succeeded steps, and
-        // state_unload(flags=0) completes remaining pending MC IRQ disable.
+        // flags=0 load while disable still fails leaves INTR_CTRL untouched, and
+        // state_unload(flags=0) completes the MC disable while keeping pending_ctrl_restore latched.
         let mut cg_fail = MockCeBus::new();
         cg_fail.set(ctrl_reg, 0x0);
         cg_fail.fail_write_at = Some(0x10_4200);
@@ -1471,7 +1681,7 @@ mod tests {
             ),
             Err(INVALID_STATE)
         );
-        assert!(!ce.is_loaded() && ce.has_pending_cleanup());
+        assert!(!ce.is_loaded() && !ce.is_in_reset() && ce.has_pending_cleanup());
         assert_eq!(cg_fail.get(ctrl_reg), 0x1);
 
         // Second IRQ load while INTR_CTRL is already 0x1 still preserves original 0x0 on rollback.
@@ -1485,10 +1695,11 @@ mod tests {
             ),
             Err(INVALID_STATE)
         );
-        assert!(ce.has_pending_cleanup());
+        assert!(!ce.is_loaded() && !ce.is_in_reset() && ce.has_pending_cleanup());
 
-        // Partial retry via flags=0 state_load: INTR_CTRL restore to 0x0 succeeds while MC disable
-        // still fails, so the subsequent state_unload(0) must NOT rewrite INTR_CTRL again.
+        // flags=0 retry while MC disable still fails must NOT restore/clear pending_ctrl_restore
+        // before the pending NV_PMC_ENABLE reset pulse completes; state_unload(0) completes the
+        // disable and attempts a best-effort restore while keeping pending_ctrl_restore latched.
         cg_fail.fail_write_values.clear();
         cg_fail.writes.clear();
         assert_eq!(
@@ -1496,15 +1707,16 @@ mod tests {
             Err(INVALID_STATE)
         );
         assert!(!ce.is_loaded() && ce.has_pending_cleanup());
-        assert_eq!(cg_fail.get(ctrl_reg), 0x0);
-        assert_eq!(cg_fail.writes, std::vec![(ctrl_reg, 0x0)]);
+        assert_eq!(cg_fail.get(ctrl_reg), 0x1);
+        assert!(cg_fail.writes.is_empty());
 
         cg_fail.writes.clear();
         cg_fail.mc_irqs.clear();
         cg_fail.fail_irq_disable = false;
         ce.state_unload(&mut cg_fail, 0).unwrap();
-        assert!(!ce.has_pending_cleanup());
-        assert!(cg_fail.writes.is_empty());
+        assert!(ce.has_pending_cleanup() && ce.is_in_reset());
+        assert_eq!(cg_fail.get(ctrl_reg), 0x0);
+        assert_eq!(cg_fail.writes, std::vec![(ctrl_reg, 0x0)]);
         assert_eq!(cg_fail.mc_irqs, std::vec![(0x11, false)]);
 
         // flags=0 state_load succeeds once pending cleanup succeeds.
@@ -1524,12 +1736,907 @@ mod tests {
         );
         assert!(ce.has_pending_cleanup());
         load_retry.fail_irq_disable = false;
+        load_retry.pmc_enables.clear();
         load_retry.mc_irqs.clear();
         ce.state_load(&mut load_retry, 0, false, false, DEFAULT_CG_INPUTS)
             .unwrap();
-        assert!(ce.is_loaded() && !ce.has_pending_cleanup());
+        assert!(ce.is_loaded() && !ce.is_in_reset() && !ce.has_pending_cleanup());
         assert_eq!(load_retry.mc_irqs, std::vec![(0x11, false)]);
+        assert_eq!(load_retry.pmc_enables, std::vec![2, 2]);
         ce.state_unload(&mut load_retry, 0).unwrap();
+    }
+
+    #[test]
+    fn gp104_ce_retry_flags0_load_reenables_shared_pmc_enable_bit() {
+        let ctrl_reg = lce_intr_ctrl_reg(2).unwrap();
+        let mut bus = MockCeBus::new();
+        bus.set(ctrl_reg, 0x0);
+        bus.fail_write_at = Some(0x10_4200);
+        bus.fail_irq_disable = true;
+
+        // 1. BLCG write fails and rollback set_mc_irq_enable(false) fails -> pending_mc_irq_disable=true.
+        let mut ce = Gp104CeEngine::new(2, 2).unwrap();
+        assert_eq!(
+            ce.state_load(&mut bus, CE_STATE_FLAG_IRQ, true, false, DEFAULT_CG_INPUTS),
+            Err(INVALID_STATE)
+        );
+        assert!(!ce.is_loaded() && !ce.is_in_reset() && ce.has_pending_cleanup());
+
+        // 2. Retry with flags=0 clears the shared NV_PMC_ENABLE bit during cleanup, then re-enables it
+        //    before returning Ok(()) so the CE is never left disabled while loaded=true.
+        bus.fail_irq_disable = false;
+        bus.pmc_enables.clear();
+        bus.mc_irqs.clear();
+        ce.state_load(&mut bus, 0, false, false, DEFAULT_CG_INPUTS)
+            .unwrap();
+        assert!(ce.is_loaded() && !ce.is_in_reset() && !ce.has_pending_cleanup());
+        assert_eq!(bus.get(TEST_NV_PMC_ENABLE) & bus.ce_bit, bus.ce_bit);
+        assert_eq!(bus.mc_irqs, std::vec![(0x11, false)]);
+        assert_eq!(bus.pmc_enables, std::vec![2, 2]);
+
+        // 3. If the post-cleanup enable_pmc fails, state_load returns Err with loaded=false,
+        //    in_reset=true, and pending_ctrl_restore latched (captured before the reset pulse).
+        let mut ce2 = Gp104CeEngine::new(2, 2).unwrap();
+        bus.set(TEST_NV_PMC_ENABLE, 0);
+        bus.fail_irq_disable = true;
+        assert_eq!(
+            ce2.state_load(&mut bus, CE_STATE_FLAG_IRQ, true, false, DEFAULT_CG_INPUTS),
+            Err(INVALID_STATE)
+        );
+        assert!(!ce2.is_loaded() && !ce2.is_in_reset() && ce2.has_pending_cleanup());
+        bus.fail_irq_disable = false;
+        bus.pmc_enables.clear();
+        bus.fail_reenable_after_disable = true;
+        assert_eq!(
+            ce2.state_load(&mut bus, 0, false, false, DEFAULT_CG_INPUTS),
+            Err(GENERIC)
+        );
+        assert_eq!(bus.pmc_enables, std::vec![2]);
+        assert!(!ce2.is_loaded() && ce2.is_in_reset() && ce2.has_pending_cleanup());
+        assert_eq!(bus.get(TEST_NV_PMC_ENABLE) & bus.ce_bit, 0);
+
+        // 4. If clock gating fails on a flags=0 retry after post-cleanup enable_pmc re-enabled
+        //    the shared NV_PMC_ENABLE bit, in_reset stays false so a subsequent failed IRQ load
+        //    observes the pre-existing enable bit and does not clear it.
+        let mut ce3 = Gp104CeEngine::new(2, 2).unwrap();
+        bus.fail_reenable_after_disable = false;
+        bus.set(TEST_NV_PMC_ENABLE, 0);
+        bus.set(ctrl_reg, 0x0);
+        bus.fail_write_at = Some(0x10_4200);
+        bus.fail_irq_disable = true;
+        assert_eq!(
+            ce3.state_load(&mut bus, CE_STATE_FLAG_IRQ, true, false, DEFAULT_CG_INPUTS),
+            Err(INVALID_STATE)
+        );
+        assert!(!ce3.is_loaded() && !ce3.is_in_reset() && ce3.has_pending_cleanup());
+        bus.fail_irq_disable = false;
+        bus.pmc_enables.clear();
+        bus.mc_irqs.clear();
+        assert_eq!(
+            ce3.state_load(&mut bus, 0, true, false, DEFAULT_CG_INPUTS),
+            Err(INVALID_STATE)
+        );
+        assert!(!ce3.is_loaded() && !ce3.is_in_reset() && !ce3.has_pending_cleanup());
+        assert_eq!(bus.get(TEST_NV_PMC_ENABLE) & bus.ce_bit, bus.ce_bit);
+        assert_eq!(bus.mc_irqs, std::vec![(0x11, false)]);
+        assert_eq!(bus.pmc_enables, std::vec![2, 2]);
+        bus.mc_irqs.clear();
+        assert_eq!(
+            ce3.state_load(&mut bus, CE_STATE_FLAG_IRQ, true, false, DEFAULT_CG_INPUTS),
+            Err(INVALID_STATE)
+        );
+        assert!(!ce3.is_loaded() && !ce3.is_in_reset() && !ce3.has_pending_cleanup());
+        assert_eq!(bus.get(TEST_NV_PMC_ENABLE) & bus.ce_bit, bus.ce_bit);
+        assert_eq!(bus.mc_irqs, std::vec![(0x11, true)]);
+
+        // 5. A fresh flags=0 load whose clock gating fails after enable_pmc also leaves in_reset=false.
+        let mut ce4 = Gp104CeEngine::new(2, 2).unwrap();
+        bus.set(TEST_NV_PMC_ENABLE, 0);
+        bus.pmc_enables.clear();
+        bus.mc_irqs.clear();
+        assert_eq!(
+            ce4.state_load(&mut bus, 0, true, false, DEFAULT_CG_INPUTS),
+            Err(INVALID_STATE)
+        );
+        assert!(!ce4.is_loaded() && !ce4.is_in_reset() && !ce4.has_pending_cleanup());
+        assert_eq!(bus.get(TEST_NV_PMC_ENABLE) & bus.ce_bit, bus.ce_bit);
+        assert_eq!(bus.pmc_enables, std::vec![2]);
+        assert!(bus.mc_irqs.is_empty());
+
+        // 6. When both pending_ctrl_restore and pending_mc_irq_disable are set on a flags=0 retry,
+        //    clearing NV_PMC_ENABLE may reset INTR_CTRL on real silicon, so INTR_CTRL is restored
+        //    after the disable + re-enable pulse (and stays preserved across failed disable,
+        //    failed post-disable enable_pmc, and a subsequent IRQ load).
+        let setup_pending_both = |ce: &mut Gp104CeEngine, wipe_bus: &mut MockCeBus| {
+            wipe_bus.fail_reenable_after_disable = false;
+            wipe_bus.set(TEST_NV_PMC_ENABLE, 0);
+            wipe_bus.set(ctrl_reg, 0x10);
+            wipe_bus.fail_write_at = Some(0x10_4200);
+            wipe_bus.fail_write_values = std::vec![(ctrl_reg, 0x10)];
+            wipe_bus.fail_irq_disable = true;
+            assert_eq!(
+                ce.state_load(wipe_bus, CE_STATE_FLAG_IRQ, true, false, DEFAULT_CG_INPUTS),
+                Err(INVALID_STATE)
+            );
+            assert!(!ce.is_loaded() && !ce.is_in_reset() && ce.has_pending_cleanup());
+            assert_eq!(wipe_bus.get(ctrl_reg), 0x11);
+            wipe_bus.fail_write_values.clear();
+            wipe_bus.fail_irq_disable = false;
+            wipe_bus.fail_write_at = None;
+            wipe_bus.writes.clear();
+            wipe_bus.pmc_enables.clear();
+            wipe_bus.mc_irqs.clear();
+        };
+
+        // 6a. Failed post-disable enable_pmc leaves pending_ctrl_restore latched and writes nothing.
+        let mut ce5 = Gp104CeEngine::new(2, 2).unwrap();
+        let mut wipe_bus = MockCeBus::new();
+        wipe_bus.wipe_ctrl_on_disable = Some(ctrl_reg);
+        setup_pending_both(&mut ce5, &mut wipe_bus);
+        wipe_bus.fail_reenable_after_disable = true;
+        assert_eq!(
+            ce5.state_load(&mut wipe_bus, 0, false, false, DEFAULT_CG_INPUTS),
+            Err(GENERIC)
+        );
+        assert!(!ce5.is_loaded() && ce5.is_in_reset() && ce5.has_pending_cleanup());
+        assert_eq!(wipe_bus.get(TEST_NV_PMC_ENABLE) & wipe_bus.ce_bit, 0);
+        assert_eq!(wipe_bus.pmc_enables, std::vec![2]);
+        assert_eq!(wipe_bus.mc_irqs, std::vec![(0x11, false)]);
+        assert_eq!(wipe_bus.get(ctrl_reg), 0xdeaf_0000);
+        assert!(wipe_bus.writes.is_empty());
+
+        // Following flags=0 retry re-enables PMC and restores the preserved INTR_CTRL value.
+        wipe_bus.fail_reenable_after_disable = false;
+        wipe_bus.pmc_enables.clear();
+        wipe_bus.mc_irqs.clear();
+        ce5.state_load(&mut wipe_bus, 0, false, false, DEFAULT_CG_INPUTS)
+            .unwrap();
+        assert!(ce5.is_loaded() && !ce5.is_in_reset() && !ce5.has_pending_cleanup());
+        assert_eq!(wipe_bus.get(ctrl_reg), 0x10);
+        assert_eq!(wipe_bus.writes, std::vec![(ctrl_reg, 0x10)]);
+        assert_eq!(wipe_bus.pmc_enables, std::vec![2]);
+        assert!(wipe_bus.mc_irqs.is_empty());
+
+        // 6b. Single-call flags=0 happy path restores INTR_CTRL after disable + re-enable wipe.
+        let mut ce6 = Gp104CeEngine::new(2, 2).unwrap();
+        setup_pending_both(&mut ce6, &mut wipe_bus);
+        ce6.state_load(&mut wipe_bus, 0, false, false, DEFAULT_CG_INPUTS)
+            .unwrap();
+        assert!(ce6.is_loaded() && !ce6.is_in_reset() && !ce6.has_pending_cleanup());
+        assert_eq!(wipe_bus.pmc_enables, std::vec![2, 2]);
+        assert_eq!(wipe_bus.mc_irqs, std::vec![(0x11, false)]);
+        assert_eq!(wipe_bus.get(ctrl_reg), 0x10);
+        assert_eq!(wipe_bus.writes, std::vec![(ctrl_reg, 0x10)]);
+
+        // 6c. Failed post-disable enable_pmc followed by IRQ load computes next from restore_val (0x10 -> 0x11).
+        let mut ce7 = Gp104CeEngine::new(2, 2).unwrap();
+        setup_pending_both(&mut ce7, &mut wipe_bus);
+        wipe_bus.fail_reenable_after_disable = true;
+        assert_eq!(
+            ce7.state_load(&mut wipe_bus, 0, false, false, DEFAULT_CG_INPUTS),
+            Err(GENERIC)
+        );
+        assert_eq!(wipe_bus.get(ctrl_reg), 0xdeaf_0000);
+        wipe_bus.fail_reenable_after_disable = false;
+        ce7.state_load(
+            &mut wipe_bus,
+            CE_STATE_FLAG_IRQ,
+            false,
+            false,
+            DEFAULT_CG_INPUTS,
+        )
+        .unwrap();
+        assert!(ce7.is_loaded() && !ce7.is_in_reset() && !ce7.has_pending_cleanup());
+        assert_eq!(wipe_bus.get(ctrl_reg), 0x11);
+        assert_eq!(wipe_bus.writes, std::vec![(ctrl_reg, 0x11)]);
+
+        // 6d. Failed disable on flags=0 keeps pending_ctrl_restore latched for the next flags=0 retry.
+        let mut ce8 = Gp104CeEngine::new(2, 2).unwrap();
+        setup_pending_both(&mut ce8, &mut wipe_bus);
+        wipe_bus.fail_irq_disable = true;
+        assert_eq!(
+            ce8.state_load(&mut wipe_bus, 0, false, false, DEFAULT_CG_INPUTS),
+            Err(INVALID_STATE)
+        );
+        assert!(!ce8.is_loaded() && ce8.has_pending_cleanup());
+        assert!(wipe_bus.writes.is_empty());
+        wipe_bus.fail_irq_disable = false;
+        ce8.state_load(&mut wipe_bus, 0, false, false, DEFAULT_CG_INPUTS)
+            .unwrap();
+        assert!(ce8.is_loaded() && !ce8.is_in_reset() && !ce8.has_pending_cleanup());
+        assert_eq!(wipe_bus.get(ctrl_reg), 0x10);
+        assert_eq!(wipe_bus.writes, std::vec![(ctrl_reg, 0x10)]);
+    }
+
+    #[test]
+    fn gp104_ce_unload_in_reset_keeps_pending_ctrl_and_prepulseread_preserves_intr_ctrl() {
+        let ctrl_reg = lce_intr_ctrl_reg(2).unwrap();
+        let make_bus = || MockCeBus::with_wipe_and_events(ctrl_reg);
+
+        // 1. Failed post-disable enable_pmc -> state_unload(0) must NOT write INTR_CTRL while in_reset
+        //    and must leave pending_ctrl_restore latched until the next state_load(0) enables PMC first.
+        let mut ce = Gp104CeEngine::new(2, 2).unwrap();
+        let mut bus = make_bus();
+        bus.set(ctrl_reg, 0x10);
+        bus.fail_write_at = Some(0x10_4200);
+        bus.fail_write_values = std::vec![(ctrl_reg, 0x10)];
+        bus.fail_irq_disable = true;
+        assert_eq!(
+            ce.state_load(&mut bus, CE_STATE_FLAG_IRQ, true, false, DEFAULT_CG_INPUTS),
+            Err(INVALID_STATE)
+        );
+        bus.fail_write_values.clear();
+        bus.fail_write_at = None;
+        bus.fail_irq_disable = false;
+        bus.fail_reenable_after_disable = true;
+        assert_eq!(
+            ce.state_load(&mut bus, 0, false, false, DEFAULT_CG_INPUTS),
+            Err(GENERIC)
+        );
+        assert!(!ce.is_loaded() && ce.is_in_reset() && ce.has_pending_cleanup());
+        assert_eq!(bus.get(ctrl_reg), 0xdeaf_0000);
+
+        bus.writes.clear();
+        bus.clear_events();
+        ce.state_unload(&mut bus, 0).unwrap();
+        assert!(!ce.is_loaded() && ce.is_in_reset() && ce.has_pending_cleanup());
+        assert!(bus.writes.is_empty() && bus.events().is_empty());
+
+        bus.fail_reenable_after_disable = false;
+        ce.state_load(&mut bus, 0, false, false, DEFAULT_CG_INPUTS)
+            .unwrap();
+        assert!(ce.is_loaded() && !ce.is_in_reset() && !ce.has_pending_cleanup());
+        assert_eq!(bus.events(), &["enable_pmc", "write"]);
+        assert_eq!(bus.get(ctrl_reg), 0x10);
+        assert_eq!(bus.writes, std::vec![(ctrl_reg, 0x10)]);
+
+        // Helper: leave pending_mc_irq_disable=true with pending_ctrl_restore=None via failed unload(IRQ).
+        let setup_pending_disable_only = |ce: &mut Gp104CeEngine, b: &mut MockCeBus, val: u32| {
+            b.fail_reenable_after_disable = false;
+            b.fail_irq_disable = false;
+            b.set(TEST_NV_PMC_ENABLE, 0);
+            b.set(ctrl_reg, val);
+            ce.state_load(b, CE_STATE_FLAG_IRQ, false, false, DEFAULT_CG_INPUTS)
+                .unwrap();
+            b.set(ctrl_reg, val);
+            b.fail_irq_disable = true;
+            assert_eq!(ce.state_unload(b, CE_STATE_FLAG_IRQ), Err(INVALID_STATE));
+            assert!(!ce.is_loaded() && !ce.is_in_reset() && ce.has_pending_cleanup());
+            b.fail_irq_disable = false;
+            b.reads.clear();
+            b.read_counts.clear();
+            b.writes.clear();
+            b.pmc_enables.clear();
+            b.mc_irqs.clear();
+            b.clear_events();
+        };
+
+        // 2a. Pre-pulse read captures INTR_CTRL when pending_ctrl_restore is None and retains it across disable failure.
+        let mut ce_dis = Gp104CeEngine::new(2, 2).unwrap();
+        let mut bus_dis = make_bus();
+        setup_pending_disable_only(&mut ce_dis, &mut bus_dis, 0x10);
+        bus_dis.fail_irq_disable = true;
+        assert_eq!(
+            ce_dis.state_load(&mut bus_dis, 0, false, false, DEFAULT_CG_INPUTS),
+            Err(INVALID_STATE)
+        );
+        assert!(!ce_dis.is_loaded() && ce_dis.has_pending_cleanup());
+        assert_eq!(bus_dis.reads, std::vec![ctrl_reg]);
+        assert!(bus_dis.writes.is_empty());
+        // Mutate live INTR_CTRL to confirm the next retry keeps the earlier captured 0x10 without re-reading.
+        bus_dis.set(ctrl_reg, 0x55);
+        bus_dis.fail_irq_disable = false;
+        ce_dis
+            .state_load(&mut bus_dis, 0, false, false, DEFAULT_CG_INPUTS)
+            .unwrap();
+        assert!(ce_dis.is_loaded() && !ce_dis.is_in_reset() && !ce_dis.has_pending_cleanup());
+        assert_eq!(bus_dis.reads, std::vec![ctrl_reg]);
+        assert_eq!(bus_dis.get(ctrl_reg), 0x10);
+        assert_eq!(bus_dis.writes, std::vec![(ctrl_reg, 0x10)]);
+
+        // 2b. Pre-pulse captured INTR_CTRL is retained across post-disable enable_pmc failure and restored later.
+        let mut ce_re = Gp104CeEngine::new(2, 2).unwrap();
+        let mut bus_re = make_bus();
+        setup_pending_disable_only(&mut ce_re, &mut bus_re, 0x14);
+        bus_re.fail_reenable_after_disable = true;
+        assert_eq!(
+            ce_re.state_load(&mut bus_re, 0, false, false, DEFAULT_CG_INPUTS),
+            Err(GENERIC)
+        );
+        assert!(!ce_re.is_loaded() && ce_re.is_in_reset() && ce_re.has_pending_cleanup());
+        assert_eq!(bus_re.get(ctrl_reg), 0xdeaf_0000);
+        assert!(bus_re.writes.is_empty());
+        bus_re.fail_reenable_after_disable = false;
+        bus_re.clear_events();
+        ce_re
+            .state_load(&mut bus_re, 0, false, false, DEFAULT_CG_INPUTS)
+            .unwrap();
+        assert!(ce_re.is_loaded() && !ce_re.is_in_reset() && !ce_re.has_pending_cleanup());
+        assert_eq!(bus_re.events(), &["enable_pmc", "write"]);
+        assert_eq!(bus_re.get(ctrl_reg), 0x14);
+        assert_eq!(bus_re.writes, std::vec![(ctrl_reg, 0x14)]);
+
+        // 2c. Faulted pre-pulse INTR_CTRL read (PRI fault) skips saving but still completes pending disable + re-enable.
+        let mut ce_pri = Gp104CeEngine::new(2, 2).unwrap();
+        let mut bus_pri = make_bus();
+        setup_pending_disable_only(&mut ce_pri, &mut bus_pri, 0x10);
+        bus_pri.set(ctrl_reg, 0xbadf_0000);
+        ce_pri
+            .state_load(&mut bus_pri, 0, false, false, DEFAULT_CG_INPUTS)
+            .unwrap();
+        assert!(ce_pri.is_loaded() && !ce_pri.is_in_reset() && !ce_pri.has_pending_cleanup());
+        assert_eq!(bus_pri.reads, std::vec![ctrl_reg]);
+        assert_eq!(bus_pri.get(ctrl_reg), 0xdeaf_0000);
+        assert_eq!(bus_pri.mc_irqs, std::vec![(0x11, false)]);
+        assert_eq!(bus_pri.pmc_enables, std::vec![2, 2]);
+        assert!(bus_pri.writes.is_empty());
+
+        // 2d. IO error on pre-pulse INTR_CTRL read skips saving but still completes pending disable + re-enable.
+        let mut ce_io = Gp104CeEngine::new(2, 2).unwrap();
+        let mut bus_io = make_bus();
+        setup_pending_disable_only(&mut ce_io, &mut bus_io, 0x10);
+        bus_io.fail_read_at_call = Some((ctrl_reg, 1));
+        ce_io
+            .state_load(&mut bus_io, 0, false, false, DEFAULT_CG_INPUTS)
+            .unwrap();
+        assert!(ce_io.is_loaded() && !ce_io.is_in_reset() && !ce_io.has_pending_cleanup());
+        assert_eq!(bus_io.reads, std::vec![ctrl_reg]);
+        assert_eq!(bus_io.get(ctrl_reg), 0xdeaf_0000);
+        assert_eq!(bus_io.mc_irqs, std::vec![(0x11, false)]);
+        assert_eq!(bus_io.pmc_enables, std::vec![2, 2]);
+        assert!(bus_io.writes.is_empty());
+
+        // 2e. Clock-gating rollback that disables PMC must keep pending_ctrl_restore latched
+        //     across the reset wipe (even when the restore write succeeded before disable).
+        let mut ce_cg_wipe = Gp104CeEngine::new(2, 2).unwrap();
+        let mut bus_cg_wipe = make_bus();
+        bus_cg_wipe.set(ctrl_reg, 0x10);
+        bus_cg_wipe.fail_write_at = Some(0x10_4200);
+        bus_cg_wipe.fail_write_values = std::vec![(ctrl_reg, 0x10)];
+        bus_cg_wipe.fail_irq_disable = true;
+        assert_eq!(
+            ce_cg_wipe.state_load(
+                &mut bus_cg_wipe,
+                CE_STATE_FLAG_IRQ,
+                true,
+                false,
+                DEFAULT_CG_INPUTS
+            ),
+            Err(INVALID_STATE)
+        );
+        bus_cg_wipe.fail_write_values.clear();
+        bus_cg_wipe.fail_irq_disable = false;
+        bus_cg_wipe.fail_reenable_after_disable = true;
+        assert_eq!(
+            ce_cg_wipe.state_load(&mut bus_cg_wipe, 0, false, false, DEFAULT_CG_INPUTS),
+            Err(GENERIC)
+        );
+        assert!(
+            !ce_cg_wipe.is_loaded() && ce_cg_wipe.is_in_reset() && ce_cg_wipe.has_pending_cleanup()
+        );
+        assert_eq!(bus_cg_wipe.get(ctrl_reg), 0xdeaf_0000);
+        bus_cg_wipe.fail_reenable_after_disable = false;
+        bus_cg_wipe.writes.clear();
+        bus_cg_wipe.clear_events();
+        assert_eq!(
+            ce_cg_wipe.state_load(
+                &mut bus_cg_wipe,
+                CE_STATE_FLAG_IRQ,
+                true,
+                false,
+                DEFAULT_CG_INPUTS
+            ),
+            Err(INVALID_STATE)
+        );
+        assert!(
+            !ce_cg_wipe.is_loaded() && ce_cg_wipe.is_in_reset() && ce_cg_wipe.has_pending_cleanup()
+        );
+        assert_eq!(bus_cg_wipe.get(ctrl_reg), 0xdeaf_0000);
+        let ctrl_writes: std::vec::Vec<_> = bus_cg_wipe
+            .writes
+            .iter()
+            .copied()
+            .filter(|(reg, _)| *reg == ctrl_reg)
+            .collect();
+        assert_eq!(ctrl_writes, std::vec![(ctrl_reg, 0x11), (ctrl_reg, 0x10)]);
+        assert_eq!(
+            bus_cg_wipe.events(),
+            &[
+                "enable_pmc",
+                "irq_enable",
+                "write",
+                "write",
+                "write",
+                "irq_disable"
+            ]
+        );
+        bus_cg_wipe.fail_write_at = None;
+        bus_cg_wipe.writes.clear();
+        bus_cg_wipe.clear_events();
+        ce_cg_wipe
+            .state_load(&mut bus_cg_wipe, 0, false, false, DEFAULT_CG_INPUTS)
+            .unwrap();
+        assert!(
+            ce_cg_wipe.is_loaded()
+                && !ce_cg_wipe.is_in_reset()
+                && !ce_cg_wipe.has_pending_cleanup()
+        );
+        assert_eq!(bus_cg_wipe.events(), &["enable_pmc", "write"]);
+        assert_eq!(bus_cg_wipe.get(ctrl_reg), 0x10);
+        assert_eq!(bus_cg_wipe.writes, std::vec![(ctrl_reg, 0x10)]);
+
+        // 2f. state_unload(0) with in_reset=false and both cleanups pending keeps
+        //     pending_ctrl_restore latched when the following PMC disable wipes INTR_CTRL.
+        let mut ce_un_wipe = Gp104CeEngine::new(2, 2).unwrap();
+        let mut bus_un_wipe = make_bus();
+        bus_un_wipe.set(ctrl_reg, 0x10);
+        bus_un_wipe.fail_write_at = Some(0x10_4200);
+        bus_un_wipe.fail_write_values = std::vec![(ctrl_reg, 0x10)];
+        bus_un_wipe.fail_irq_disable = true;
+        assert_eq!(
+            ce_un_wipe.state_load(
+                &mut bus_un_wipe,
+                CE_STATE_FLAG_IRQ,
+                true,
+                false,
+                DEFAULT_CG_INPUTS
+            ),
+            Err(INVALID_STATE)
+        );
+        assert!(
+            !ce_un_wipe.is_loaded()
+                && !ce_un_wipe.is_in_reset()
+                && ce_un_wipe.has_pending_cleanup()
+        );
+        bus_un_wipe.fail_write_values.clear();
+        bus_un_wipe.fail_write_at = None;
+        bus_un_wipe.fail_irq_disable = false;
+        bus_un_wipe.writes.clear();
+        bus_un_wipe.clear_events();
+        ce_un_wipe.state_unload(&mut bus_un_wipe, 0).unwrap();
+        assert!(
+            !ce_un_wipe.is_loaded() && ce_un_wipe.is_in_reset() && ce_un_wipe.has_pending_cleanup()
+        );
+        assert_eq!(bus_un_wipe.events(), &["write", "irq_disable"]);
+        assert_eq!(bus_un_wipe.get(ctrl_reg), 0xdeaf_0000);
+        assert_eq!(bus_un_wipe.writes, std::vec![(ctrl_reg, 0x10)]);
+        bus_un_wipe.writes.clear();
+        bus_un_wipe.clear_events();
+        ce_un_wipe
+            .state_load(&mut bus_un_wipe, 0, false, false, DEFAULT_CG_INPUTS)
+            .unwrap();
+        assert!(
+            ce_un_wipe.is_loaded()
+                && !ce_un_wipe.is_in_reset()
+                && !ce_un_wipe.has_pending_cleanup()
+        );
+        assert_eq!(bus_un_wipe.events(), &["enable_pmc", "write"]);
+        assert_eq!(bus_un_wipe.get(ctrl_reg), 0x10);
+        assert_eq!(bus_un_wipe.writes, std::vec![(ctrl_reg, 0x10)]);
+
+        // 2g. Initial INTR_CTRL write failure after a successful checked read must latch
+        //     restore_val before rollback disables PMC and wipes INTR_CTRL.
+        let mut ce_wr_wipe = Gp104CeEngine::new(2, 2).unwrap();
+        let mut bus_wr_wipe = make_bus();
+        bus_wr_wipe.set(ctrl_reg, 0x10);
+        bus_wr_wipe.fail_write_values = std::vec![(ctrl_reg, 0x11)];
+        assert_eq!(
+            ce_wr_wipe.state_load(
+                &mut bus_wr_wipe,
+                CE_STATE_FLAG_IRQ,
+                false,
+                false,
+                DEFAULT_CG_INPUTS
+            ),
+            Err(INVALID_STATE)
+        );
+        assert!(
+            !ce_wr_wipe.is_loaded() && ce_wr_wipe.is_in_reset() && ce_wr_wipe.has_pending_cleanup()
+        );
+        assert_eq!(bus_wr_wipe.mc_irqs, std::vec![(0x11, true), (0x11, false)]);
+        assert_eq!(bus_wr_wipe.get(ctrl_reg), 0xdeaf_0000);
+        assert!(bus_wr_wipe.writes.is_empty());
+
+        bus_wr_wipe.fail_write_values.clear();
+        bus_wr_wipe.clear_events();
+        ce_wr_wipe
+            .state_load(&mut bus_wr_wipe, 0, false, false, DEFAULT_CG_INPUTS)
+            .unwrap();
+        assert!(
+            ce_wr_wipe.is_loaded()
+                && !ce_wr_wipe.is_in_reset()
+                && !ce_wr_wipe.has_pending_cleanup()
+        );
+        assert_eq!(bus_wr_wipe.events(), &["enable_pmc", "write"]);
+        assert_eq!(bus_wr_wipe.get(ctrl_reg), 0x10);
+        assert_eq!(bus_wr_wipe.writes, std::vec![(ctrl_reg, 0x10)]);
+
+        // 2h. Same failed initial INTR_CTRL write followed by IRQ load computes bit 0 on top of
+        //     preserved 0x10 (writing 0x11), not the wiped 0xdeaf_0000.
+        let mut ce_wr_irq = Gp104CeEngine::new(2, 2).unwrap();
+        let mut bus_wr_irq = make_bus();
+        bus_wr_irq.set(ctrl_reg, 0x10);
+        bus_wr_irq.fail_write_values = std::vec![(ctrl_reg, 0x11)];
+        assert_eq!(
+            ce_wr_irq.state_load(
+                &mut bus_wr_irq,
+                CE_STATE_FLAG_IRQ,
+                false,
+                false,
+                DEFAULT_CG_INPUTS
+            ),
+            Err(INVALID_STATE)
+        );
+        assert!(ce_wr_irq.is_in_reset() && ce_wr_irq.has_pending_cleanup());
+        assert_eq!(bus_wr_irq.get(ctrl_reg), 0xdeaf_0000);
+        bus_wr_irq.fail_write_values.clear();
+        ce_wr_irq
+            .state_load(
+                &mut bus_wr_irq,
+                CE_STATE_FLAG_IRQ,
+                false,
+                false,
+                DEFAULT_CG_INPUTS,
+            )
+            .unwrap();
+        assert!(
+            ce_wr_irq.is_loaded() && !ce_wr_irq.is_in_reset() && !ce_wr_irq.has_pending_cleanup()
+        );
+        assert_eq!(bus_wr_irq.get(ctrl_reg), 0x11);
+        assert_eq!(bus_wr_irq.writes, std::vec![(ctrl_reg, 0x11)]);
+
+        // 2i. Failed initial INTR_CTRL write plus failed rollback disable keeps both latched
+        //     until a later flags=0 retry finishes the disable wipe, re-enables PMC, and restores.
+        //     Mutate live INTR_CTRL before retrying so the test proves 0x10 was latched on the
+        //     failed write rather than re-read during pre-pulse capture.
+        let mut ce_wr_both = Gp104CeEngine::new(2, 2).unwrap();
+        let mut bus_wr_both = make_bus();
+        bus_wr_both.set(ctrl_reg, 0x10);
+        bus_wr_both.fail_write_values = std::vec![(ctrl_reg, 0x11)];
+        bus_wr_both.fail_irq_disable = true;
+        assert_eq!(
+            ce_wr_both.state_load(
+                &mut bus_wr_both,
+                CE_STATE_FLAG_IRQ,
+                false,
+                false,
+                DEFAULT_CG_INPUTS
+            ),
+            Err(INVALID_STATE)
+        );
+        assert!(
+            !ce_wr_both.is_loaded()
+                && !ce_wr_both.is_in_reset()
+                && ce_wr_both.has_pending_cleanup()
+        );
+        bus_wr_both.set(ctrl_reg, 0x55);
+        bus_wr_both.fail_write_values.clear();
+        bus_wr_both.fail_irq_disable = false;
+        bus_wr_both.reads.clear();
+        bus_wr_both.writes.clear();
+        bus_wr_both.mc_irqs.clear();
+        bus_wr_both.clear_events();
+        ce_wr_both
+            .state_load(&mut bus_wr_both, 0, false, false, DEFAULT_CG_INPUTS)
+            .unwrap();
+        assert!(
+            ce_wr_both.is_loaded()
+                && !ce_wr_both.is_in_reset()
+                && !ce_wr_both.has_pending_cleanup()
+        );
+        assert!(bus_wr_both.reads.is_empty());
+        assert_eq!(
+            bus_wr_both.events(),
+            &["enable_pmc", "irq_disable", "enable_pmc", "write"]
+        );
+        assert_eq!(bus_wr_both.mc_irqs, std::vec![(0x11, false)]);
+        assert_eq!(bus_wr_both.get(ctrl_reg), 0x10);
+        assert_eq!(bus_wr_both.writes, std::vec![(ctrl_reg, 0x10)]);
+
+        // 2j. Contrast: initial INTR_CTRL read failure (PRI fault) wipes on rollback without
+        //     latching a bogus pending_ctrl_restore.
+        let mut ce_rd_wipe = Gp104CeEngine::new(2, 2).unwrap();
+        let mut bus_rd_wipe = make_bus();
+        bus_rd_wipe.set(ctrl_reg, 0xbadf_0000);
+        assert!(ce_rd_wipe
+            .state_load(
+                &mut bus_rd_wipe,
+                CE_STATE_FLAG_IRQ,
+                false,
+                false,
+                DEFAULT_CG_INPUTS
+            )
+            .is_err());
+        assert!(
+            !ce_rd_wipe.is_loaded()
+                && ce_rd_wipe.is_in_reset()
+                && !ce_rd_wipe.has_pending_cleanup()
+        );
+        assert_eq!(bus_rd_wipe.mc_irqs, std::vec![(0x11, true), (0x11, false)]);
+        assert_eq!(bus_rd_wipe.get(ctrl_reg), 0xdeaf_0000);
+    }
+
+    #[test]
+    fn gp104_ce_preserves_preexisting_pmc_enable_on_rollback_and_tracks_in_reset() {
+        let ctrl_reg = lce_intr_ctrl_reg(2).unwrap();
+        let mut bus = MockCeBus::new();
+        bus.set(ctrl_reg, 0x0);
+        let mut ce = Gp104CeEngine::new(2, 2).unwrap();
+
+        // Initial IRQ load enables NV_PMC_ENABLE; flags=0 unload leaves it enabled (in_reset=false).
+        ce.state_load(&mut bus, CE_STATE_FLAG_IRQ, false, false, DEFAULT_CG_INPUTS)
+            .unwrap();
+        assert!(ce.is_loaded() && !ce.is_in_reset());
+        ce.state_unload(&mut bus, 0).unwrap();
+        assert!(!ce.is_loaded() && !ce.is_in_reset());
+
+        // Subsequent IRQ load failing on INTR_CTRL PRI fault must NOT clear pre-existing NV_PMC_ENABLE.
+        let mut pri_fail = MockCeBus::new();
+        pri_fail.set(TEST_NV_PMC_ENABLE, TEST_CE_PMC_BIT);
+        pri_fail.set(ctrl_reg, 0xbadf_0000);
+        assert!(ce
+            .state_load(
+                &mut pri_fail,
+                CE_STATE_FLAG_IRQ,
+                false,
+                false,
+                DEFAULT_CG_INPUTS
+            )
+            .is_err());
+        assert!(!ce.is_loaded() && !ce.is_in_reset() && !ce.has_pending_cleanup());
+        assert_eq!(pri_fail.mc_irqs, std::vec![(0x11, true)]);
+        assert_eq!(
+            pri_fail.get(TEST_NV_PMC_ENABLE) & TEST_CE_PMC_BIT,
+            TEST_CE_PMC_BIT
+        );
+
+        // Subsequent IRQ load failing on clock gating restores INTR_CTRL without clearing NV_PMC_ENABLE.
+        let mut cg_fail = MockCeBus::new();
+        cg_fail.set(TEST_NV_PMC_ENABLE, TEST_CE_PMC_BIT);
+        cg_fail.set(ctrl_reg, 0x0);
+        cg_fail.fail_write_at = Some(0x10_4200);
+        assert_eq!(
+            ce.state_load(
+                &mut cg_fail,
+                CE_STATE_FLAG_IRQ,
+                true,
+                false,
+                DEFAULT_CG_INPUTS
+            ),
+            Err(INVALID_STATE)
+        );
+        assert!(!ce.is_loaded() && !ce.is_in_reset() && !ce.has_pending_cleanup());
+        assert_eq!(cg_fail.get(ctrl_reg), 0x0);
+        assert_eq!(cg_fail.mc_irqs, std::vec![(0x11, true)]);
+        assert_eq!(
+            cg_fail.get(TEST_NV_PMC_ENABLE) & TEST_CE_PMC_BIT,
+            TEST_CE_PMC_BIT
+        );
+
+        // Fresh engine against hardware that already has NV_PMC_ENABLE set must preserve that
+        // pre-existing bit across INTR_CTRL PRI fault, INTR_CTRL write failure, and clock-gating failure.
+        let mut fresh_hw_pri = MockCeBus::new();
+        fresh_hw_pri.set(TEST_NV_PMC_ENABLE, TEST_CE_PMC_BIT);
+        fresh_hw_pri.set(ctrl_reg, 0xbadf_0000);
+        let mut fresh_ce = Gp104CeEngine::new(2, 2).unwrap();
+        assert!(fresh_ce.is_in_reset());
+        assert!(fresh_ce
+            .state_load(
+                &mut fresh_hw_pri,
+                CE_STATE_FLAG_IRQ,
+                false,
+                false,
+                DEFAULT_CG_INPUTS
+            )
+            .is_err());
+        assert!(
+            !fresh_ce.is_loaded() && !fresh_ce.is_in_reset() && !fresh_ce.has_pending_cleanup()
+        );
+        assert_eq!(fresh_hw_pri.mc_irqs, std::vec![(0x11, true)]);
+        assert_eq!(
+            fresh_hw_pri.get(TEST_NV_PMC_ENABLE) & TEST_CE_PMC_BIT,
+            TEST_CE_PMC_BIT
+        );
+
+        let mut fresh_hw_wr = MockCeBus::new();
+        fresh_hw_wr.set(TEST_NV_PMC_ENABLE, TEST_CE_PMC_BIT);
+        fresh_hw_wr.set(ctrl_reg, 0x10);
+        fresh_hw_wr.fail_write_values = std::vec![(ctrl_reg, 0x11)];
+        let mut fresh_ce_wr = Gp104CeEngine::new(2, 2).unwrap();
+        assert_eq!(
+            fresh_ce_wr.state_load(
+                &mut fresh_hw_wr,
+                CE_STATE_FLAG_IRQ,
+                false,
+                false,
+                DEFAULT_CG_INPUTS
+            ),
+            Err(INVALID_STATE)
+        );
+        assert!(
+            !fresh_ce_wr.is_loaded()
+                && !fresh_ce_wr.is_in_reset()
+                && !fresh_ce_wr.has_pending_cleanup()
+        );
+        assert_eq!(fresh_hw_wr.mc_irqs, std::vec![(0x11, true)]);
+        assert_eq!(
+            fresh_hw_wr.get(TEST_NV_PMC_ENABLE) & TEST_CE_PMC_BIT,
+            TEST_CE_PMC_BIT
+        );
+
+        let mut fresh_hw_cg = MockCeBus::new();
+        fresh_hw_cg.set(TEST_NV_PMC_ENABLE, TEST_CE_PMC_BIT);
+        fresh_hw_cg.set(ctrl_reg, 0x10);
+        fresh_hw_cg.fail_write_at = Some(0x10_4200);
+        let mut fresh_ce_cg = Gp104CeEngine::new(2, 2).unwrap();
+        assert_eq!(
+            fresh_ce_cg.state_load(
+                &mut fresh_hw_cg,
+                CE_STATE_FLAG_IRQ,
+                true,
+                false,
+                DEFAULT_CG_INPUTS
+            ),
+            Err(INVALID_STATE)
+        );
+        assert!(
+            !fresh_ce_cg.is_loaded()
+                && !fresh_ce_cg.is_in_reset()
+                && !fresh_ce_cg.has_pending_cleanup()
+        );
+        assert_eq!(fresh_hw_cg.get(ctrl_reg), 0x10);
+        assert_eq!(fresh_hw_cg.mc_irqs, std::vec![(0x11, true)]);
+        assert_eq!(
+            fresh_hw_cg.get(TEST_NV_PMC_ENABLE) & TEST_CE_PMC_BIT,
+            TEST_CE_PMC_BIT
+        );
+
+        // Fresh engine with mc_enable_state returning Ok(None) conservatively preserves PMC_ENABLE.
+        let mut unknown_pmc = MockCeBus::new();
+        unknown_pmc.mc_enable_query = Some(Ok(None));
+        unknown_pmc.set(ctrl_reg, 0x10);
+        unknown_pmc.fail_write_at = Some(0x10_4200);
+        let mut unknown_ce = Gp104CeEngine::new(2, 2).unwrap();
+        assert_eq!(
+            unknown_ce.state_load(
+                &mut unknown_pmc,
+                CE_STATE_FLAG_IRQ,
+                true,
+                false,
+                DEFAULT_CG_INPUTS
+            ),
+            Err(INVALID_STATE)
+        );
+        assert!(
+            !unknown_ce.is_loaded()
+                && !unknown_ce.is_in_reset()
+                && !unknown_ce.has_pending_cleanup()
+        );
+        assert_eq!(unknown_pmc.get(ctrl_reg), 0x10);
+        assert_eq!(unknown_pmc.mc_irqs, std::vec![(0x11, true)]);
+        assert_eq!(
+            unknown_pmc.get(TEST_NV_PMC_ENABLE) & TEST_CE_PMC_BIT,
+            TEST_CE_PMC_BIT
+        );
+
+        // Fresh engine with mc_enable_state returning Err fails closed before touching hardware.
+        let mut query_err = MockCeBus::new();
+        query_err.mc_enable_query = Some(Err(INVALID_STATE));
+        let mut err_ce = Gp104CeEngine::new(2, 2).unwrap();
+        assert_eq!(
+            err_ce.state_load(
+                &mut query_err,
+                CE_STATE_FLAG_IRQ,
+                true,
+                false,
+                DEFAULT_CG_INPUTS
+            ),
+            Err(INVALID_STATE)
+        );
+        assert!(!err_ce.is_loaded() && err_ce.is_in_reset() && !err_ce.has_pending_cleanup());
+        assert!(
+            query_err.pmc_enables.is_empty()
+                && query_err.mc_irqs.is_empty()
+                && query_err.reads.is_empty()
+                && query_err.writes.is_empty()
+        );
+
+        // Explicit flags=0 state_load enables NV_PMC_ENABLE; state_unload(0) leaves it enabled,
+        // so a subsequent failed IRQ load preserves that pre-existing enable bit (in_reset=false).
+        let mut fresh = Gp104CeEngine::new(2, 2).unwrap();
+        let mut fresh_bus = MockCeBus::new();
+        fresh_bus.set(ctrl_reg, 0x0);
+        fresh
+            .state_load(&mut fresh_bus, 0, false, false, DEFAULT_CG_INPUTS)
+            .unwrap();
+        fresh.state_unload(&mut fresh_bus, 0).unwrap();
+        assert!(!fresh.is_in_reset());
+        fresh_bus.fail_write_at = Some(0x10_4200);
+        assert_eq!(
+            fresh.state_load(
+                &mut fresh_bus,
+                CE_STATE_FLAG_IRQ,
+                true,
+                false,
+                DEFAULT_CG_INPUTS
+            ),
+            Err(INVALID_STATE)
+        );
+        assert!(!fresh.is_loaded() && !fresh.is_in_reset() && !fresh.has_pending_cleanup());
+        assert_eq!(fresh_bus.mc_irqs, std::vec![(0x11, true)]);
+        assert_eq!(fresh_bus.get(ctrl_reg), 0x0);
+
+        // Explicit unload(CE_STATE_FLAG_IRQ) asserts NV_PMC_ENABLE reset and sets in_reset=true.
+        let mut unload_bus = MockCeBus::new();
+        ce.state_unload(&mut unload_bus, CE_STATE_FLAG_IRQ).unwrap();
+        assert!(!ce.is_loaded() && ce.is_in_reset());
+        assert_eq!(unload_bus.mc_irqs, std::vec![(0x11, false)]);
+
+        // Pending disable left by a failed rollback must still be retried on a later failed IRQ load.
+        let mut sticky_bus = MockCeBus::new();
+        sticky_bus.set(ctrl_reg, 0x0);
+        sticky_bus.fail_write_at = Some(0x10_4200);
+        sticky_bus.fail_irq_disable = true;
+        assert_eq!(
+            ce.state_load(
+                &mut sticky_bus,
+                CE_STATE_FLAG_IRQ,
+                true,
+                false,
+                DEFAULT_CG_INPUTS
+            ),
+            Err(INVALID_STATE)
+        );
+        assert!(!ce.is_loaded() && !ce.is_in_reset() && ce.has_pending_cleanup());
+        sticky_bus.fail_irq_disable = false;
+        sticky_bus.mc_irqs.clear();
+        sticky_bus.set(ctrl_reg, 0xbadf_0000);
+        assert!(ce
+            .state_load(
+                &mut sticky_bus,
+                CE_STATE_FLAG_IRQ,
+                false,
+                false,
+                DEFAULT_CG_INPUTS
+            )
+            .is_err());
+        assert!(!ce.is_loaded() && ce.is_in_reset() && ce.has_pending_cleanup());
+        assert_eq!(sticky_bus.mc_irqs, std::vec![(0x11, true), (0x11, false)]);
+
+        // Pending disable left by a failed state_unload(IRQ) is also retried on a later CG failure.
+        let mut unload_retry = MockCeBus::new();
+        unload_retry.set(ctrl_reg, 0x0);
+        ce.state_load(
+            &mut unload_retry,
+            CE_STATE_FLAG_IRQ,
+            false,
+            false,
+            DEFAULT_CG_INPUTS,
+        )
+        .unwrap();
+        unload_retry.fail_irq_disable = true;
+        assert_eq!(
+            ce.state_unload(&mut unload_retry, CE_STATE_FLAG_IRQ),
+            Err(INVALID_STATE)
+        );
+        assert!(!ce.is_loaded() && !ce.is_in_reset() && ce.has_pending_cleanup());
+        unload_retry.fail_irq_disable = false;
+        unload_retry.fail_write_at = Some(0x10_4200);
+        unload_retry.mc_irqs.clear();
+        assert_eq!(
+            ce.state_load(
+                &mut unload_retry,
+                CE_STATE_FLAG_IRQ,
+                true,
+                false,
+                DEFAULT_CG_INPUTS
+            ),
+            Err(INVALID_STATE)
+        );
+        assert!(!ce.is_loaded() && ce.is_in_reset() && ce.has_pending_cleanup());
+        assert_eq!(unload_retry.mc_irqs, std::vec![(0x11, true), (0x11, false)]);
+        // First state_load(IRQ) succeeded with INTR_CTRL=0x1, so the second load's rollback restores 0x1.
+        assert_eq!(unload_retry.get(ctrl_reg), 0x1);
     }
 
     #[test]
