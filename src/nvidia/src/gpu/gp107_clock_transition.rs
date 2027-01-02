@@ -5,7 +5,7 @@ use super::{
     gp107_clock_fll::{self, LUT_POINTS},
     gp107_clock_points::{evaluated_point_with_kind, VfPair},
     gp107_clock_programs::{ClockPrograms, VfSource},
-    gp107_clock_pstate::{ClockBounds, ClockPstates},
+    gp107_clock_pstate::{ClockBounds, ClockPstates, Pstate},
     gp107_clock_vfe::ClockVfe,
     gp107_voltage::ThermalVid,
 };
@@ -129,22 +129,13 @@ impl FllClocks {
     }
 }
 
-/// Selection policy over validated V/F curve points for a clock domain.
-#[derive(Clone, Copy)]
-enum VfPick {
-    /// Lowest point with frequency `>= requested_mhz`.
-    AtOrAbove(u16),
-    /// Highest nonzero point with frequency `<= max_mhz`.
-    HighestAtOrBelow(u16),
-}
-
-fn select_vf_point(
+fn point_at_or_above(
     domains: &ClockDomains<'_>,
     programs: &ClockPrograms<'_>,
     status: &[u8],
     regulator: Option<&ThermalVid>,
     domain_index: u8,
-    pick: VfPick,
+    requested_mhz: u16,
 ) -> Result<(u8, VfPair), NvStatus> {
     let (first, last) = domains
         .domains()
@@ -174,13 +165,7 @@ fn select_vf_point(
             {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
-            let freq_ok = match pick {
-                VfPick::AtOrAbove(requested_mhz) => point.frequency_mhz >= requested_mhz,
-                VfPick::HighestAtOrBelow(max_mhz) => {
-                    point.frequency_mhz > 0 && point.frequency_mhz <= max_mhz
-                }
-            };
-            let is_candidate = freq_ok
+            let is_candidate = point.frequency_mhz >= requested_mhz
                 && point.frequency_mhz > program.min_mhz
                 && point.frequency_mhz <= program.max_mhz;
             if let Some(expected_uv) = program.expected_voltage_uv(index)? {
@@ -200,16 +185,8 @@ fn select_vf_point(
                 }
             }
             if is_candidate
-                && chosen.is_none_or(|(_, old): (u8, VfPair)| match pick {
-                    VfPick::AtOrAbove(_) => {
-                        (point.frequency_mhz, point.voltage_uv)
-                            < (old.frequency_mhz, old.voltage_uv)
-                    }
-                    VfPick::HighestAtOrBelow(_) => {
-                        point.frequency_mhz > old.frequency_mhz
-                            || (point.frequency_mhz == old.frequency_mhz
-                                && point.voltage_uv < old.voltage_uv)
-                    }
+                && chosen.is_none_or(|(_, old): (u8, VfPair)| {
+                    (point.frequency_mhz, point.voltage_uv) < (old.frequency_mhz, old.voltage_uv)
                 })
             {
                 chosen = Some((program.program_index, point));
@@ -218,24 +195,6 @@ fn select_vf_point(
         Ok(())
     })?;
     chosen.ok_or(NvStatus::NOT_SUPPORTED)
-}
-
-fn point_at_or_above(
-    domains: &ClockDomains<'_>,
-    programs: &ClockPrograms<'_>,
-    status: &[u8],
-    regulator: Option<&ThermalVid>,
-    domain_index: u8,
-    requested_mhz: u16,
-) -> Result<(u8, VfPair), NvStatus> {
-    select_vf_point(
-        domains,
-        programs,
-        status,
-        regulator,
-        domain_index,
-        VfPick::AtOrAbove(requested_mhz),
-    )
 }
 
 pub(crate) fn slave_frequency(
@@ -262,6 +221,113 @@ pub(crate) fn slave_frequency(
     Ok(frequency * 1000)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn derive_pstate_operating_point(
+    domains: &ClockDomains<'_>,
+    programs: &ClockPrograms<'_>,
+    state: &Pstate,
+    fll: &[u8],
+    status: &[u8],
+    regulator: &ThermalVid,
+    gpc_requested_mhz: u16,
+    video_requested_mhz: u16,
+    cap_gpc_slaves: bool,
+) -> Result<OperatingPoint, NvStatus> {
+    let gpc = state.clocks[usize::from(GPC_DOMAIN)];
+    if gpc_requested_mhz == 0 || !(gpc.min_mhz..=gpc.max_mhz).contains(&gpc_requested_mhz) {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    let gpc_point = point_at_or_above(
+        domains,
+        programs,
+        status,
+        Some(regulator),
+        GPC_DOMAIN,
+        gpc_requested_mhz,
+    )?;
+    if gpc_point.1.frequency_mhz > gpc.max_mhz {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    // The logic-rail floor also covers the independent video and memory
+    // clock programs in NVIDIA's GP107 descriptor.
+    let memory = state.clocks[usize::from(MEMORY_DOMAIN)];
+    let video = state.clocks[usize::from(VIDEO_DOMAIN)];
+    let memory_point = point_at_or_above(
+        domains,
+        programs,
+        status,
+        Some(regulator),
+        MEMORY_DOMAIN,
+        memory.nominal_mhz,
+    )?;
+    if memory_point.1.frequency_mhz > memory.max_mhz {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    let video_point = point_at_or_above(
+        domains,
+        programs,
+        status,
+        Some(regulator),
+        VIDEO_DOMAIN,
+        video_requested_mhz,
+    )?;
+    if video_point.1.frequency_mhz > video.max_mhz {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    // Confirm the FLL group carries a valid GPC controller and can represent the GPC target.
+    let gpc_scale = gp107_clock_fll::frequency_scale(fll, GPC2CLK, None)?;
+    if gpc_scale.round_down(gpc_point.1.frequency_mhz) != u32::from(gpc_point.1.frequency_mhz) {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    let gpc_khz = u32::from(gpc_point.1.frequency_mhz) * 1000;
+    let slave = |domain, mask| {
+        let master_index = domains
+            .domains()
+            .find(|entry| entry.index == domain)
+            .and_then(|entry| entry.master_index)
+            .ok_or(NvStatus::NOT_SUPPORTED)?;
+        let (master, point) = match master_index {
+            GPC_DOMAIN => gpc_point,
+            MEMORY_DOMAIN => memory_point,
+            VIDEO_DOMAIN => video_point,
+            _ => return Err(NvStatus::NOT_SUPPORTED),
+        };
+        let ratio = programs
+            .slave_ratio(master, domain)
+            .ok_or(NvStatus::NOT_SUPPORTED)?;
+        let khz = slave_frequency(
+            fll,
+            mask,
+            point.frequency_mhz,
+            ratio,
+            state.clocks[usize::from(domain)],
+        )?;
+        if cap_gpc_slaves && master_index == GPC_DOMAIN && khz > gpc_khz {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        Ok(khz)
+    };
+    let clocks = FllClocks {
+        gpc_khz,
+        xbar_khz: slave(XBAR_DOMAIN, XBAR2CLK)?,
+        sys_khz: slave(SYS_DOMAIN, SYS2CLK)?,
+    };
+    for uv in [
+        gpc_point.1.voltage_uv,
+        memory_point.1.voltage_uv,
+        video_point.1.voltage_uv,
+    ] {
+        let _ = regulator.expected_duty(uv)?;
+    }
+    let minimum_uv = memory_point.1.voltage_uv.max(video_point.1.voltage_uv);
+    let rail = LogicRail {
+        target_uv: gpc_point.1.voltage_uv.max(minimum_uv),
+        minimum_uv,
+    };
+    rail.validate_for(regulator)?;
+    Ok(OperatingPoint { clocks, rail })
+}
+
 /// Derive GP107's active FLL target using the board's boost request and
 /// the actual signed-firmware results. This does not program a clock.
 pub fn boost_operating_point(
@@ -282,107 +348,29 @@ pub fn boost_operating_point(
     let domains = ClockDomains::from_rom(rom)?;
     let programs = ClockPrograms::from_rom(rom)?;
     programs.validate_vfe(vfe)?;
-    let gpc = active.clocks[usize::from(GPC_DOMAIN)];
     let requested_mhz = u16::try_from(boost.frequency_mhz).map_err(|_| NvStatus::NOT_SUPPORTED)?;
-    if !(gpc.min_mhz..=gpc.max_mhz).contains(&requested_mhz) {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
-    let gpc_point = point_at_or_above(
-        &domains,
-        &programs,
-        status,
-        Some(regulator),
-        GPC_DOMAIN,
-        requested_mhz,
-    )?;
-    if gpc_point.1.frequency_mhz > gpc.max_mhz {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
-    // The logic-rail floor also covers the independent video and memory
-    // clock programs in NVIDIA's GP107 active descriptor.
-    let memory = active.clocks[usize::from(MEMORY_DOMAIN)];
     let video = active.clocks[usize::from(VIDEO_DOMAIN)];
-    let memory_point = point_at_or_above(
+    derive_pstate_operating_point(
         &domains,
         &programs,
+        &active,
+        fll,
         status,
-        Some(regulator),
-        MEMORY_DOMAIN,
-        memory.nominal_mhz,
-    )?;
-    if memory_point.1.frequency_mhz > memory.max_mhz {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
-    let video_point = point_at_or_above(
-        &domains,
-        &programs,
-        status,
-        Some(regulator),
-        VIDEO_DOMAIN,
+        regulator,
+        requested_mhz,
         video.max_mhz,
-    )?;
-    if video_point.1.frequency_mhz > video.max_mhz {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
-    let slave = |domain, mask| {
-        let master_index = domains
-            .domains()
-            .find(|entry| entry.index == domain)
-            .and_then(|entry| entry.master_index)
-            .ok_or(NvStatus::NOT_SUPPORTED)?;
-        let (master, point) = match master_index {
-            GPC_DOMAIN => gpc_point,
-            MEMORY_DOMAIN => memory_point,
-            VIDEO_DOMAIN => video_point,
-            _ => return Err(NvStatus::NOT_SUPPORTED),
-        };
-        let ratio = programs
-            .slave_ratio(master, domain)
-            .ok_or(NvStatus::NOT_SUPPORTED)?;
-        slave_frequency(
-            fll,
-            mask,
-            point.frequency_mhz,
-            ratio,
-            active.clocks[usize::from(domain)],
-        )
-    };
-    // Confirm the FLL group carries a valid GPC controller and can represent the GPC target.
-    let gpc_scale = gp107_clock_fll::frequency_scale(fll, GPC2CLK, None)?;
-    if gpc_scale.round_down(gpc_point.1.frequency_mhz) != u32::from(gpc_point.1.frequency_mhz) {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
-    let clocks = FllClocks {
-        gpc_khz: u32::from(gpc_point.1.frequency_mhz) * 1000,
-        xbar_khz: slave(XBAR_DOMAIN, XBAR2CLK)?,
-        sys_khz: slave(SYS_DOMAIN, SYS2CLK)?,
-    };
-    for uv in [
-        gpc_point.1.voltage_uv,
-        memory_point.1.voltage_uv,
-        video_point.1.voltage_uv,
-    ] {
-        let _ = regulator.expected_duty(uv)?;
-    }
-    let minimum_uv = memory_point.1.voltage_uv.max(video_point.1.voltage_uv);
-    let rail = LogicRail {
-        target_uv: gpc_point.1.voltage_uv.max(minimum_uv),
-        minimum_uv,
-    };
-    rail.validate_for(regulator)?;
-    Ok(OperatingPoint { clocks, rail })
+        false,
+    )
 }
 
-/// Minimum safe logic-rail voltage floor (`600 mV`) enforced when deriving a P8 idle target.
-pub const MIN_SAFE_IDLE_UV: u32 = 600_000;
-
-/// Derive a VBIOS-certified P8 low-power idle operating point strictly at or below `baseline`,
-/// quantized onto exact FLL frequency steps and PWM VID steps with a `>= 600 mV` safety floor.
-/// This does not program hardware.
+/// Derive GP107's VBIOS-certified P8 low-power idle operating point strictly at or below
+/// `baseline`, using the board's P8 bounds, evaluated V/F curve, FLL grid, and `ThermalVid`
+/// regulator. This does not program hardware.
 ///
 /// Fails closed (`Err(NvStatus::NOT_SUPPORTED)` or `Err(NvStatus::INVALID_ARGUMENT)`) when P8 is
-/// absent, V/F or VFE validation fails, any snapped target would exceed `baseline`, or no clock
-/// or voltage reduction below `baseline` is achieved.
+/// absent, V/F or VFE validation fails, the selected GPC V/F point is not representable on the
+/// FLL grid within P8 bounds, a GPC-mastered slave would exceed the GPC clock, any clock or rail
+/// voltage would exceed `baseline`, or no reduction below `baseline` is achieved.
 pub fn p8_idle_operating_point(
     rom: &[u8],
     fll: &[u8],
@@ -396,126 +384,29 @@ pub fn p8_idle_operating_point(
     let domains = ClockDomains::from_rom(rom)?;
     let programs = ClockPrograms::from_rom(rom)?;
     programs.validate_vfe(vfe)?;
-    let gpc_scale = gp107_clock_fll::frequency_scale(fll, GPC2CLK, None)?;
-
     let gpc = p8.clocks[usize::from(GPC_DOMAIN)];
-    let base_gpc_mhz = u16::try_from(baseline.clocks.gpc_khz / 1000).unwrap_or(u16::MAX);
-    let req_mhz = gpc.min_mhz.min(base_gpc_mhz);
-    let gpc_point = match select_vf_point(
-        &domains,
-        &programs,
-        status,
-        Some(regulator),
-        GPC_DOMAIN,
-        VfPick::HighestAtOrBelow(req_mhz),
-    ) {
-        Ok(pt) => pt,
-        Err(NvStatus::NOT_SUPPORTED) => {
-            let pt = point_at_or_above(
-                &domains,
-                &programs,
-                status,
-                Some(regulator),
-                GPC_DOMAIN,
-                req_mhz,
-            )?;
-            if pt.1.frequency_mhz > gpc.max_mhz
-                || u32::from(pt.1.frequency_mhz) * 1000 > baseline.clocks.gpc_khz
-            {
-                return Err(NvStatus::NOT_SUPPORTED);
-            }
-            pt
-        }
-        Err(err) => return Err(err),
-    };
-    let snapped_gpc_mhz = gpc_scale.round_down(gpc_point.1.frequency_mhz);
-    let snapped_gpc_u16 = u16::try_from(snapped_gpc_mhz).map_err(|_| NvStatus::NOT_SUPPORTED)?;
-    let gpc_khz = snapped_gpc_mhz.saturating_mul(1000);
-    if snapped_gpc_mhz == 0 || gpc_khz > baseline.clocks.gpc_khz {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
-
-    let memory = p8.clocks[usize::from(MEMORY_DOMAIN)];
     let video = p8.clocks[usize::from(VIDEO_DOMAIN)];
-    let memory_point = point_at_or_above(
+    let target = derive_pstate_operating_point(
         &domains,
         &programs,
+        &p8,
+        fll,
         status,
-        Some(regulator),
-        MEMORY_DOMAIN,
-        memory.nominal_mhz,
-    )?;
-    if memory_point.1.frequency_mhz > memory.max_mhz {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
-    let video_point = point_at_or_above(
-        &domains,
-        &programs,
-        status,
-        Some(regulator),
-        VIDEO_DOMAIN,
+        regulator,
+        gpc.min_mhz,
         video.min_mhz,
+        true,
     )?;
-    if video_point.1.frequency_mhz > video.max_mhz {
+    if target.clocks.gpc_khz > baseline.clocks.gpc_khz
+        || target.clocks.xbar_khz > baseline.clocks.xbar_khz
+        || target.clocks.sys_khz > baseline.clocks.sys_khz
+        || target.rail.target_uv > baseline.rail.target_uv
+        || target.rail.minimum_uv > baseline.rail.minimum_uv
+        || target == baseline
+    {
         return Err(NvStatus::NOT_SUPPORTED);
     }
-
-    let slave = |domain, mask, baseline_khz| {
-        let master_index = domains
-            .domains()
-            .find(|entry| entry.index == domain)
-            .and_then(|entry| entry.master_index)
-            .ok_or(NvStatus::NOT_SUPPORTED)?;
-        let (master, master_mhz) = match master_index {
-            GPC_DOMAIN => (gpc_point.0, snapped_gpc_u16),
-            MEMORY_DOMAIN => (memory_point.0, memory_point.1.frequency_mhz),
-            VIDEO_DOMAIN => (video_point.0, video_point.1.frequency_mhz),
-            _ => return Err(NvStatus::NOT_SUPPORTED),
-        };
-        let ratio = programs
-            .slave_ratio(master, domain)
-            .ok_or(NvStatus::NOT_SUPPORTED)?;
-        let khz = slave_frequency(fll, mask, master_mhz, ratio, p8.clocks[usize::from(domain)])?;
-        if khz > baseline_khz || (master_index == GPC_DOMAIN && khz > gpc_khz) {
-            return Err(NvStatus::NOT_SUPPORTED);
-        }
-        Ok(khz)
-    };
-
-    let clocks = FllClocks {
-        gpc_khz,
-        xbar_khz: slave(XBAR_DOMAIN, XBAR2CLK, baseline.clocks.xbar_khz)?,
-        sys_khz: slave(SYS_DOMAIN, SYS2CLK, baseline.clocks.sys_khz)?,
-    };
-
-    for uv in [
-        gpc_point.1.voltage_uv,
-        memory_point.1.voltage_uv,
-        video_point.1.voltage_uv,
-    ] {
-        let _ = regulator.expected_duty(uv)?;
-    }
-
-    let raw_min_uv = memory_point
-        .1
-        .voltage_uv
-        .max(video_point.1.voltage_uv)
-        .max(MIN_SAFE_IDLE_UV);
-    let minimum_uv = regulator.round_up_uv(raw_min_uv)?;
-    let target_uv = regulator.round_up_uv(gpc_point.1.voltage_uv.max(minimum_uv))?;
-    if target_uv > baseline.rail.target_uv {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
-    if clocks == baseline.clocks && target_uv == baseline.rail.target_uv {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
-
-    let rail = LogicRail {
-        target_uv,
-        minimum_uv,
-    };
-    rail.validate_for(regulator)?;
-    Ok(OperatingPoint { clocks, rail })
+    Ok(target)
 }
 
 /// Restore the FLL clocks, then the logic-rail voltage. Clocks come first and gate the
@@ -1220,7 +1111,7 @@ mod tests {
     }
 
     #[test]
-    fn p8_idle_operating_point_quantizes_and_fails_closed() {
+    fn p8_idle_operating_point_derives_within_p8_bounds_and_fails_closed() {
         let mut rom =
             super::super::gp107_voltage::test_rom::synthetic_pascal_clock_and_perf_rom(0x40);
 
@@ -1250,26 +1141,32 @@ mod tests {
         // P-state 5.0 table @ 0x4a0 with two rows: P0 (id=15) and P8 (id=7).
         rom[0x240..0x244].copy_from_slice(&0x04a0u32.to_le_bytes());
         rom[0x4a0..0x4aa].copy_from_slice(&[0x50, 10, 3, 2, 6, 9, 0, 15, 0, 5]);
-        let write_pstate =
-            |rom: &mut [u8], row: usize, raw_id: u8, gpc_min: u16, mem_nom: u16, vid_min: u16| {
-                let base = 0x4aa + row * (3 + 9 * 6);
-                rom[base] = raw_id;
-                for d in 0..9usize {
-                    let co = base + 3 + d * 6;
-                    let (nom, min, max): (u16, u16, u16) = match d {
-                        0 => (gpc_min, gpc_min, 2000),
-                        1 | 3 => (gpc_min / 2, 100, 1200),
-                        2 => (mem_nom, 405, 3615),
-                        7 => (vid_min, vid_min, 1600),
-                        _ => (500, 100, 1500),
-                    };
-                    rom[co..co + 2].copy_from_slice(&nom.to_le_bytes());
-                    let lim = u32::from(min) | (u32::from(max) << 14);
-                    rom[co + 2..co + 6].copy_from_slice(&lim.to_le_bytes());
-                }
-            };
-        write_pstate(&mut rom, 0, 15, 1500, 3615, 1400); // P0
-        write_pstate(&mut rom, 1, 7, 278, 405, 405); // P8 (15 - 8 = 7)
+        let write_pstate = |rom: &mut [u8],
+                            row: usize,
+                            raw_id: u8,
+                            gpc_bounds: (u16, u16, u16),
+                            xbar_min: u16,
+                            mem_nom: u16,
+                            vid_min: u16| {
+            let base = 0x4aa + row * (3 + 9 * 6);
+            rom[base] = raw_id;
+            for d in 0..9usize {
+                let co = base + 3 + d * 6;
+                let (nom, min, max): (u16, u16, u16) = match d {
+                    0 => gpc_bounds,
+                    1 => (xbar_min.max(gpc_bounds.1 / 2), xbar_min, 1200),
+                    3 => (gpc_bounds.1 / 2, 100, 1200),
+                    2 => (mem_nom, 405, 3615),
+                    7 => (vid_min, vid_min, 1600),
+                    _ => (500, 100, 1500),
+                };
+                rom[co..co + 2].copy_from_slice(&nom.to_le_bytes());
+                let lim = u32::from(min) | (u32::from(max) << 14);
+                rom[co + 2..co + 6].copy_from_slice(&lim.to_le_bytes());
+            }
+        };
+        write_pstate(&mut rom, 0, 15, (1500, 1500, 2000), 100, 3615, 1400); // P0
+        write_pstate(&mut rom, 1, 7, (275, 275, 2000), 100, 405, 405); // P8 (15 - 8 = 7)
 
         // VPState 2.0 table @ 0x580 (1 row at P0 level 15).
         rom[0x240 + 0x38..0x240 + 0x3c].copy_from_slice(&0x0580u32.to_le_bytes());
@@ -1312,25 +1209,23 @@ mod tests {
         let regulator = super::super::gp107_voltage::test_rom::synthetic_thermal_vid(
             160, 450_000, 1_250_000, 450_000, 800_000,
         );
-        // Include slower points below P8 min (20 MHz sub-step, 180 MHz, 250 MHz, duplicate 260 MHz)
-        // so HighestAtOrBelow must pick the highest point <= 278 MHz (260 MHz) at lowest voltage.
+        // LUT index 12 -> 570 mV at 275 MHz (exact 25 MHz FLL step, at P8 min).
+        // Earlier indices sit below P8 min (250 MHz) and must not be chosen.
         for i in 0..usize::from(LUT_POINTS) {
             let off = 0x110 + i * 0xa0;
             status[off] = 3;
-            let mhz = match i {
-                0 => 20u16,
-                1 => 180u16,
-                2 => 250u16,
-                3 | 4 => 260u16,
-                _ => 260u16 + ((i - 4) as u16) * 20,
+            let mhz = if i < 12 {
+                250u16
+            } else {
+                275u16 + ((i - 12) as u16) * 25
             };
             let raw_uv = gp107_clock_fll::LUT_MIN_UV + (i as u32) * gp107_clock_fll::LUT_STEP_UV;
             let uv = regulator.round_up_uv(raw_uv).unwrap();
             status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
             status[off + 16..off + 20].copy_from_slice(&uv.to_le_bytes());
         }
-        // Memory & video P8 points sit at 550 mV (below MIN_SAFE_IDLE_UV = 600 mV).
-        for (idx, mhz, uv) in [(80usize, 405u16, 550_000u32), (81, 405, 550_000)] {
+        // Memory P8 point at 550 mV, video P8 point at 560 mV -> rail floor 560 mV.
+        for (idx, mhz, uv) in [(80usize, 405u16, 550_000u32), (81, 405, 560_000)] {
             let off = 0x110 + idx * 0xa0;
             status[off] = 2;
             status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
@@ -1349,33 +1244,14 @@ mod tests {
             },
         };
 
-        // Highest VF point <= 278 MHz is 260 MHz (ignoring 20/180 MHz and picking the lower-voltage 260 MHz row) -> snapped down onto 25 MHz FLL step -> 250 MHz;
-        // slaves at 50% of 260 -> 130 -> snapped to 125 MHz; rail floor clamped to MIN_SAFE_IDLE_UV.
+        // Lowest certified V/F point >= 275 MHz is 275 MHz @ 570 mV; slaves at 50% -> 137 -> 125 MHz.
         let idle =
             p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, baseline).unwrap();
-        assert_eq!(idle.clocks.gpc_khz, 250_000);
+        assert_eq!(idle.clocks.gpc_khz, 275_000);
         assert_eq!(idle.clocks.xbar_khz, 125_000);
         assert_eq!(idle.clocks.sys_khz, 125_000);
-        assert_eq!(idle.rail.minimum_uv, MIN_SAFE_IDLE_UV);
-        assert_eq!(idle.rail.target_uv, MIN_SAFE_IDLE_UV);
-        assert!(idle.rail.target_uv <= baseline.rail.target_uv);
-
-        // Tie-break on duplicate 260 MHz rows above MIN_SAFE_IDLE_UV picks the lower voltage (650 mV vs 660 mV).
-        let mut tie_status = status.clone();
-        for i in 0..usize::from(LUT_POINTS) {
-            let off = 0x110 + i * 0xa0;
-            let mhz = match i {
-                0..=19 => 20u16 + (i as u16) * 10,
-                20 | 21 => 260u16,
-                _ => 260u16 + ((i - 21) as u16) * 20,
-            };
-            tie_status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
-        }
-        let tie_idle =
-            p8_idle_operating_point(&rom, &fll, &tie_status, &vfe, &regulator, baseline).unwrap();
-        assert_eq!(tie_idle.clocks.gpc_khz, 250_000);
-        assert_eq!(tie_idle.rail.target_uv, 650_000);
-        assert_eq!(tie_idle.rail.minimum_uv, MIN_SAFE_IDLE_UV);
+        assert_eq!(idle.rail.minimum_uv, 560_000);
+        assert_eq!(idle.rail.target_uv, 570_000);
 
         // No-op when baseline already equals the derived idle point fails closed.
         assert_eq!(
@@ -1383,20 +1259,57 @@ mod tests {
             Err(NvStatus::NOT_SUPPORTED)
         );
 
-        // Reject when P8 target voltage would exceed baseline voltage.
-        let low_v_baseline = OperatingPoint {
-            clocks: baseline.clocks,
-            rail: LogicRail {
-                target_uv: MIN_SAFE_IDLE_UV - 50_000,
-                minimum_uv: MIN_SAFE_IDLE_UV - 50_000,
-            },
-        };
+        // Reject when the lowest V/F point >= P8 min is not representable on the FLL grid
+        // (280 MHz on a 25 MHz grid would snap to 250 MHz < 275 MHz).
+        let mut off_grid_status = status.clone();
+        let p12 = 0x110 + 12 * 0xa0;
+        off_grid_status[p12 + 12..p12 + 14].copy_from_slice(&280u16.to_le_bytes());
         assert_eq!(
-            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, low_v_baseline),
+            p8_idle_operating_point(&rom, &fll, &off_grid_status, &vfe, &regulator, baseline),
             Err(NvStatus::NOT_SUPPORTED)
         );
 
-        // Reject when a slave clock would exceed baseline.
+        // Reject when the selected V/F point exceeds P8 gpc.max_mhz.
+        let mut tight_max_rom = rom.clone();
+        write_pstate(&mut tight_max_rom, 1, 7, (280, 280, 290), 100, 405, 405);
+        assert_eq!(
+            p8_idle_operating_point(&tight_max_rom, &fll, &status, &vfe, &regulator, baseline),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+
+        // Reject when P8 slave min_mhz forces a GPC-mastered slave faster than GPC (300 > 275 MHz).
+        let mut high_xbar_rom = rom.clone();
+        write_pstate(&mut high_xbar_rom, 1, 7, (275, 275, 2000), 300, 405, 405);
+        assert_eq!(
+            p8_idle_operating_point(&high_xbar_rom, &fll, &status, &vfe, &regulator, baseline),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+
+        // Reject when P8 target voltage or minimum rail voltage would exceed baseline.
+        let low_target_v = OperatingPoint {
+            clocks: baseline.clocks,
+            rail: LogicRail {
+                target_uv: 560_000,
+                minimum_uv: 560_000,
+            },
+        };
+        assert_eq!(
+            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, low_target_v),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        let low_min_v = OperatingPoint {
+            clocks: baseline.clocks,
+            rail: LogicRail {
+                target_uv: 800_000,
+                minimum_uv: 550_000,
+            },
+        };
+        assert_eq!(
+            p8_idle_operating_point(&rom, &fll, &status, &vfe, &regulator, low_min_v),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+
+        // Reject when a clock would exceed baseline.
         let low_slave_baseline = OperatingPoint {
             clocks: FllClocks {
                 gpc_khz: baseline.clocks.gpc_khz,
@@ -1410,35 +1323,7 @@ mod tests {
             Err(NvStatus::NOT_SUPPORTED)
         );
 
-        // Reject when ROM has no P8 row (change row count from 2 to 1).
-        let mut no_p8_rom = rom.clone();
-        no_p8_rom[0x4a3] = 1;
-        assert_eq!(
-            p8_idle_operating_point(&no_p8_rom, &fll, &status, &vfe, &regulator, baseline),
-            Err(NvStatus::NOT_SUPPORTED)
-        );
-
-        // Fallback to point_at_or_above when P8 GPC min (250 MHz) sits below every VF point (>= 260 MHz).
-        let mut floor_260_status = status.clone();
-        for i in 0..usize::from(LUT_POINTS) {
-            let off = 0x110 + i * 0xa0;
-            let mhz = 260u16 + (i as u16) * 20;
-            floor_260_status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
-        }
-        let mut low_min_rom = rom.clone();
-        write_pstate(&mut low_min_rom, 1, 7, 250, 405, 405);
-        let fallback_idle = p8_idle_operating_point(
-            &low_min_rom,
-            &fll,
-            &floor_260_status,
-            &vfe,
-            &regulator,
-            baseline,
-        )
-        .unwrap();
-        assert_eq!(fallback_idle, idle);
-
-        // Reject off-grid / invalid evaluated memory-point voltage rather than masking it with MIN_SAFE_IDLE_UV.
+        // Reject off-grid evaluated domain voltage.
         let mut bad_mem_v_status = status.clone();
         let mem_off = 0x110 + 80 * 0xa0;
         bad_mem_v_status[mem_off + 16..mem_off + 20].copy_from_slice(&551_000u32.to_le_bytes());
@@ -1447,42 +1332,11 @@ mod tests {
             Err(NvStatus::INVALID_ARGUMENT)
         );
 
-        // Split FLL grids (GPC 100 MHz step, XBAR/SYS 50 MHz step) with 100% slave ratio:
-        // GPC V/F point 260 MHz snaps to 200 MHz; slaves must derive from snapped 200 MHz
-        // (returning 200 MHz, not 250 MHz from the pre-snap 260 MHz point).
-        let mut split_rom = rom.clone();
-        split_rom[0x408 + 14] = 100; // XBAR ratio 100%
-        split_rom[0x408 + 17] = 100; // SYS ratio 100%
-        split_rom[0x606 + 7] = 1; // GPC divisor 1 -> 100 MHz step
-        split_rom[0x606 + 15 + 7] = 2; // XBAR divisor 2 -> 50 MHz step
-        split_rom[0x606 + 30 + 7] = 2; // SYS divisor 2 -> 50 MHz step
-        let split_domains = ClockDomains::from_rom(&split_rom).unwrap();
-        let mut split_fll = std::vec![0u8; gp107_clock_fll::GROUP_BYTES];
-        gp107_clock_fll::serialize_group(&split_rom, &split_domains, &vfe, &mut split_fll).unwrap();
-        let split_idle =
-            p8_idle_operating_point(&split_rom, &split_fll, &status, &vfe, &regulator, baseline)
-                .unwrap();
-        assert_eq!(split_idle.clocks.gpc_khz, 200_000);
-        assert_eq!(split_idle.clocks.xbar_khz, 200_000);
-        assert_eq!(split_idle.clocks.sys_khz, 200_000);
-
-        // If P8 slave min_mhz clamps XBAR above the snapped GPC clock (250 MHz > 200 MHz),
-        // fail closed rather than returning a slave faster than its programmed GPC master.
-        let mut high_xbar_min_rom = split_rom.clone();
-        let p8_xbar_off = 0x4aa + (3 + 9 * 6) + 3 + 6;
-        high_xbar_min_rom[p8_xbar_off..p8_xbar_off + 2].copy_from_slice(&250u16.to_le_bytes());
-        let high_lim = 250u32 | (1200u32 << 14);
-        high_xbar_min_rom[p8_xbar_off + 2..p8_xbar_off + 6]
-            .copy_from_slice(&high_lim.to_le_bytes());
+        // Reject when ROM has no P8 row (change row count from 2 to 1).
+        let mut no_p8_rom = rom.clone();
+        no_p8_rom[0x4a3] = 1;
         assert_eq!(
-            p8_idle_operating_point(
-                &high_xbar_min_rom,
-                &split_fll,
-                &status,
-                &vfe,
-                &regulator,
-                baseline
-            ),
+            p8_idle_operating_point(&no_p8_rom, &fll, &status, &vfe, &regulator, baseline),
             Err(NvStatus::NOT_SUPPORTED)
         );
 
