@@ -32,6 +32,16 @@ COMMENT = (
 )
 
 
+def non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a non-negative integer") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+    return parsed
+
+
 def select_targets(prs: list[dict], cap: int) -> list[tuple[str, int, int]]:
     """Return all `(author, count, newest_pr_number)` for authors strictly over `cap`."""
     by_author: dict[str, list[dict]] = defaultdict(list)
@@ -154,8 +164,8 @@ def run(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", default=os.environ.get("REPO", "nvdriver/nvdriver"))
-    parser.add_argument("--cap", type=int, default=int(os.environ.get("WIP_CAP", "20")))
-    parser.add_argument("--limit", type=int, default=int(os.environ.get("WIP_LIMIT", "10")))
+    parser.add_argument("--cap", type=non_negative_int, default=os.environ.get("WIP_CAP", "20"))
+    parser.add_argument("--limit", type=non_negative_int, default=os.environ.get("WIP_LIMIT", "10"))
     parser.add_argument("--dry", action="store_true", default=os.environ.get("DRY") == "1")
     args = parser.parse_args(argv)
     run(args.repo, cap=args.cap, limit=args.limit, dry=args.dry)

@@ -1,7 +1,12 @@
 """Offline unit tests for tools/wip_cap_nudge.py (#4365)."""
 import json
+import os
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
+from unittest.mock import patch
 
+from tools import wip_cap_nudge
 from tools.wip_cap_nudge import (
     BOT_LOGIN,
     MARKER,
@@ -13,6 +18,39 @@ from tools.wip_cap_nudge import (
 
 
 class WipCapNudgeTests(unittest.TestCase):
+    def test_negative_cap_is_rejected_before_run(self):
+        stderr = StringIO()
+        with patch.object(wip_cap_nudge, "run") as run_mock, redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as raised:
+                wip_cap_nudge.main(["--cap", "-1", "--dry"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("non-negative integer", stderr.getvalue())
+        run_mock.assert_not_called()
+
+    def test_invalid_cap_and_limit_environment_values_are_clean_errors(self):
+        for key, value in (("WIP_CAP", "abc"), ("WIP_CAP", "-1"),
+                           ("WIP_LIMIT", "abc"), ("WIP_LIMIT", "-1")):
+            with self.subTest(key=key, value=value):
+                stderr = StringIO()
+                with patch.dict(os.environ, {key: value}), patch.object(
+                    wip_cap_nudge, "run"
+                ) as run_mock, redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as raised:
+                        wip_cap_nudge.main(["--dry"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("non-negative integer", stderr.getvalue())
+                self.assertNotIn("Traceback", stderr.getvalue())
+                run_mock.assert_not_called()
+
+    def test_zero_cap_is_valid(self):
+        with patch.object(wip_cap_nudge, "run", return_value=0) as run_mock:
+            self.assertEqual(wip_cap_nudge.main(["--cap", "0", "--dry"]), 0)
+        self.assertEqual(run_mock.call_args.kwargs["cap"], 0)
+        self.assertEqual(
+            select_targets([{"number": 1, "author": "alice", "isDraft": False}], cap=0),
+            [("alice", 1, 1)],
+        )
+
     def test_select_targets_ignores_drafts_and_at_or_below_cap(self):
         prs = [
             {"number": 1, "author": "alice", "isDraft": False, "createdAt": "2026-12-28T01:00:00Z"},
