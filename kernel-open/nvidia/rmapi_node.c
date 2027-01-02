@@ -3826,6 +3826,10 @@ static int nv_rs_wb_ho_pool_cap_set(const char *val, const struct kernel_param *
         return rc;
     if (new_mb < -1)
         return -EINVAL;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0) && defined(KBUILD_MODNAME) && !defined(NV_RS_GPL_SHRINKER)
+    if (new_mb > 0)
+        return -EOPNOTSUPP;
+#endif
     if (smp_load_acquire(&nv_rs_wb_ho_pool.inited)) {
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         spin_lock(&nv_rs_wb_ho_pool.lock);
@@ -3976,6 +3980,9 @@ static void nv_rs_ho_pool_init(struct nv_rs_ho_pool *pool)
     /* shrinker_alloc/register/free are EXPORT_SYMBOL_GPL on Linux 6.7+; leave the
      * optional high-order page pool disabled in non-GPL builds. */
     pool->shrinker = NULL;
+    if (pool->cfg->cap_mb_fn() > 0)
+        pr_info("nvidia_rs: %s pool unavailable on Linux 6.7+ non-GPL builds (shrinker API is GPL-only); leaving pool disabled\n",
+                pool->cfg->label);
 #endif
 #else
     {

@@ -601,14 +601,12 @@ the CUDA smoke test passed after the bridge and device access were in place.
 
 Stock `libcuda.so` probes `/sys/module/nvidia_uvm/initstate` during `cuInit`; when the access fails it
 asks `nvidia-modprobe -u` to load stock UVM, and if that cannot load (the usual VFIO guest with stock
-modules unloaded or masked) `cuInit` aborts with 999. When `nvidia_rs.ko` owns the major-195 nodes
-(through the standard registration or `compat_chardev_major=1`), it presents
-`/sys/module/nvidia_uvm` as a link to `/sys/module/nvidia_rs` so the probe sees `live` and uses the
-built-in UVM. The link is a GPL-symbol opt-in: it exists only in a build with `NV_RS_GPL_SYSFS` defined.
-The default build creates no link, whatever `uvm_sysfs_compat` is set to, so the probe above needs that
-opt-in or stock `nvidia_uvm`. With the opt-in, `uvm_sysfs_compat` is on by default; load the module with
-`uvm_sysfs_compat=0` to turn the link off on a host where stock `nvidia_uvm` owns that name. Check with `cat /sys/module/nvidia_uvm/initstate`
-(prints `live`).
+modules unloaded or masked) `cuInit` aborts with 999. Because `nvidia_rs.ko` is licensed under
+`LicenseRef-MITNC-1.1`, Linux `modpost` rejects `EXPORT_SYMBOL_GPL` sysfs calls, so the legacy
+`NV_RS_GPL_SYSFS` symlink path (`/sys/module/nvidia_uvm -> /sys/module/nvidia_rs`) is unavailable in
+`LicenseRef-MITNC-1.1` builds regardless of `uvm_sysfs_compat`. For stock `libcuda.so` workloads that
+probe `/sys/module/nvidia_uvm/initstate`, use stock `nvidia_uvm` paired with `uvm_bridge.ko` (next
+section).
 
 **Built-in UVM only.** The `/dev/nvidia-uvm` node must also reach nvdriver's UVM device
 (`/dev/nvidia-rs-uvm`, `tools/bind_dev_nodes.sh` / `tools/vm/run_vfio_guest.py` bind it). A stale

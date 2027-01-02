@@ -2809,10 +2809,12 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
     if (!owner)
         return;
     nv_rs_pci_set_aer_recovering(owner->pci, recovering);
-    if (recovering)
+    if (recovering) {
         nv_rs_hwmon_worker_stop(nv_rs_pci_device(owner->pci));
-    else
+    } else if (owner->aer_quarantine_queued) {
+        wait_for_completion(&owner->aer_quarantine_done);
         owner->aer_quarantine_queued = false;
+    }
 }
 
 static void nv_rs_gpu_owner_aer_quarantine_work(struct work_struct *work)
@@ -3295,7 +3297,10 @@ void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner)
         owner->open_registered = false;
     }
 #ifdef KBUILD_MODNAME
-    flush_workqueue(NV_RS_SYSTEM_PERCPU_WQ);
+    if (owner->aer_quarantine_queued) {
+        wait_for_completion(&owner->aer_quarantine_done);
+        owner->aer_quarantine_queued = false;
+    }
 #else
     flush_work(&owner->aer_quarantine_work);
 #endif
