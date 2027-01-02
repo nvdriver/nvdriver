@@ -33,6 +33,10 @@ mod alloc {
    if n>SCRATCH_BYTES{return Err(EINVAL)}
    Ok(unsafe{core::slice::from_raw_parts_mut(self.scratch,n)})
   }
+  fn rpc_reply(&self,n:usize)->&[u8]{
+   assert_eq!(n,SCRATCH_BYTES);
+   unsafe{core::slice::from_raw_parts(self.scratch,n)}
+  }
   fn rpc_scratch_staged(&mut self,_:u32,_:usize)->Result<(u32,usize),(i32,bool)>{self.reply}
  """ + function('ga10x.rs','pub fn rm_alloc_staged(') + r"""}
  #[test] fn alloc_publication(){
@@ -138,6 +142,7 @@ mod gsp_route {
  const ST_BUSY_RETRY:u32=3;
  const ST_INVALID_OBJECT_HANDLE:u32=0x22;
  const ST_INVALID_STATE:u32=0x40;
+ const ST_INVALID_CLIENT:u32=0x23;
  #[derive(Clone,Copy)]pub struct Mirror{pub owner:u64,pub gpu:u32,pub client:u32,pub parent:u32,pub object:u32,pub class:u32,pub used:bool,pub free_reply_lost:bool,pub firmware_absent:bool,pub detached_device:u32,pub retired:Option<u32>}
  fn add(_:Mirror)->bool{false}
  const CLASS_ROOT:u32=0;
@@ -295,7 +300,7 @@ mod gsp_route {
    assert!(close_native_channels(&mut nv_rs_core::gpu_nice::GpuNiceTable,g,1,None));
    table().iter().filter(|m|m.used).count()<before
  }
-""" + function(route,'fn free_retryable(') + function(route,'fn release_detached_device(') + function(route,'fn close_native_channels(') + function(route,'fn err(') + latch + r"""
+""" + function('gsp_retire.rs','fn pending_root_free_confirmed(') + function(route,'fn free_retryable(') + function(route,'fn release_detached_device(') + function(route,'fn close_native_channels(') + function(route,'fn err(') + latch + r"""
  fn clear_pending_root_for(_:u32,_:u32){}
  fn mirrors()->&'static [Mirror;6]{table()}
  fn mirrors_of(c:u32,h:u32)->impl Iterator<Item=(usize,Mirror)> {
@@ -442,7 +447,7 @@ fn check(g:u32,good:bool){
  gsp_route::table()[0]=channel;
  assert!(gsp_route::note_bulk_free(&g,1,true,Ok(0)));
  assert_eq!(std::mem::take(&mut *HELD_SPACES.lock().unwrap()),vec![(gpu,0)]);
- for r in [Err((-110,true)),Ok(0x65),Ok(0x57)] {
+ for r in [Err((-110,true)),Ok(0x65),Ok(0x57),Ok(0x23)] {
     assert!(!gsp_route::note_bulk_free(&g,1,true,r));
     assert!(!gsp_route::note_bulk_free(&g,1,true,Ok(0)));
     gsp_route::retire_client_mirrors(gpu,1,true);

@@ -1244,8 +1244,10 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                 &mut params[0x90..0x90 + P2P_CAPS_STATUS_SIZE],
                 &NO_P2P_STATUS,
             );
-            params[0x90] = pcie_status as u8;
-            params[0x91] = pcie_status as u8;
+            if pcie_status != PcieP2pStatus::Allowed {
+                params[0x90] = pcie_status as u8;
+                params[0x91] = pcie_status as u8;
+            }
         }
     }
     status::OK
@@ -3019,7 +3021,7 @@ pub(crate) mod tests {
             put(&mut buf, 4, 0x0200);
             put(&mut buf, 0x80, count);
             assert_eq!(
-                p2p_get_caps_v2(&TwoGpusNoPcie { nvlink }, &mut buf),
+                p2p_get_caps_v2(&TwoGpusNoPcie { nvlink, force: 0 }, &mut buf),
                 status::OK
             );
             assert!(buf[0x90..0x99].iter().all(|&byte| byte != 0xa5));

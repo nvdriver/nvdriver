@@ -2545,7 +2545,8 @@ fn drop_tree(
 ) {
     let mut g = g;
     each_deepest_first(top, |i, e| {
-        if is_gsp_channel_class(e.class) && (!release_fw || g.is_none()) {
+        // A parent acknowledgement cannot prove an individual channel FREE.
+        if is_gsp_channel_class(e.class) && (!release_fw || g.is_none() || e.object != top.object) {
             channel_uncertain(top.gpu);
         }
         drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, top.client, e);
@@ -2781,7 +2782,7 @@ fn note_bulk_free(
     // A definite refusal or pre-publication failure leaves the root and
     // channel records intact for retry. Absence alone is not a successful
     // acknowledgement, and a published timeout may have taken effect.
-    if !free_retryable(staged) {
+    if is_ga10x_ambiguous_staged(staged) || pending_root_free_confirmed(staged.map_err(|(err, _)| err)) {
         channel_uncertain(gpu);
     }
     false
@@ -13459,6 +13460,7 @@ fn has_live_root_of(gpu: u32, client: u32) -> bool {
 /// Stock divergence SD-5166: retained client roots (pending and retired) are retried by later `free_client` calls.
 fn retry_retained_client_free(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    gpus: &nv_rs_core::rmapi::system::GpuTable,
     gpu: u32,
     client: u32,
     drop_all: bool,
@@ -13474,7 +13476,9 @@ fn retry_retained_client_free(
     }
     if let Some(g) = ga10x::get(gpu) {
         drain_pending_cuda_limit_disables(g, gpu);
-        let r = g.rm_free(client, 0, client);
+        let staged = g.rm_free_staged(client, 0, client);
+        let held = note_bulk_free(g, client, gpus.native_teardown(gpu), staged);
+        let r = staged.map_err(|(err, _)| err);
         trace(
             b"free retained client (client, gpu, status)\0",
             client,
@@ -13486,9 +13490,10 @@ fn retry_retained_client_free(
             g.purge_gsp_posted_events(client, None);
             objs::client_free(g, client);
             if drop_all {
-                drop_client(gpu, client);
+                retire_client_mirrors(gpu, client, true);
                 gpu_nice.remove_client_scoped(client, Some(&[gpu]));
             }
+            if held { retry_native_drain(); }
             return true;
         }
         if *status == 0 {
@@ -13645,7 +13650,7 @@ fn free_client(
             }
             continue;
         }
-        if retry_retained_client_free(gpu_nice, pr.gpu, client, pr.from_free, &mut status)
+        if retry_retained_client_free(gpu_nice, gpus, pr.gpu, client, pr.from_free, &mut status)
             && !pr.from_free
         {
             pending_roots().clear(idx);
@@ -13659,7 +13664,7 @@ fn free_client(
         if authorized.contains(&rr.gpu) {
             continue;
         }
-        if !retry_retained_client_free(gpu_nice, rr.gpu, client, true, &mut status)
+        if !retry_retained_client_free(gpu_nice, gpus, rr.gpu, client, true, &mut status)
             && record_pending_root(rr.gpu, client, owner, true)
         {
             clear_mirror_slot(i);
@@ -22800,6 +22805,25 @@ mod tests {
             run(&mut node, gpu, client, owner);
             drop_client(gpu, client);
             peer_session_published(gpu);
+        });
+    }
+
+    #[test]
+    fn confirmed_device_free_cannot_replace_refused_channel_free() {
+        let mut busy = [0; 16];
+        wr(&mut busy, 12, ST_BUSY_RETRY);
+        crate::ga10x_gsp::with_test_rm_replies(&[
+            (fw::function::FREE, &busy), (fw::function::FREE, &[0; 16]),
+        ], |gsp| {
+            with_peer_close_gpu(gsp, true, |node, gpu, client, _| {
+                assert_eq!(native_channel_free(&mut node.gpu_nice, find(client, 42).unwrap(), false),
+                    Some(Ok(ST_BUSY_RETRY)));
+                assert!(channel_evidence_intact(gpu));
+                assert_eq!(rm_free_object(&mut node.gpu_nice, &node.gpus, client, client, 5, true, false),
+                    Some(Ok(0)));
+                assert!(find(client, 42).is_none());
+                assert!(!peer_space_idle(gpu, 7));
+            });
         });
     }
 
@@ -38977,7 +39001,7 @@ mod tests {
                     }
                     // Unconfirmed timeout retires the device subtree without blocking handle reuse.
                     assert_eq!(
-                        rm_free_object(&mut node.gpu_nice, client, client, dev, true),
+                        rm_free_object(&mut node.gpu_nice, &node.gpus, client, client, dev, true, false),
                         Some(Ok(ST_TIMEOUT))
                     );
                     assert!(find(client, dev).is_none() && find(client, sub).is_none());
@@ -38995,7 +39019,7 @@ mod tests {
 
                     // Definite non-gone refusal drops the live device tree instead of retiring it.
                     assert_eq!(
-                        rm_free_object(&mut node.gpu_nice, client, client, dev, true),
+                        rm_free_object(&mut node.gpu_nice, &node.gpus, client, client, dev, true, false),
                         Some(Ok(ST_BUSY_RETRY))
                     );
                     assert!(find(client, dev).is_none() && find(client, sub).is_none());

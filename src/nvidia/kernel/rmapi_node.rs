@@ -25975,7 +25975,7 @@ pub(crate) unsafe fn pin_peer_extent<const PROBE_ONLY: bool>(client: u32, handle
     }).ok()?;
     let addr = phys?;
     if !table.pin_export(gpu,obj.backing) { return None; }
-    Some((DmabufPin { gpu, scatter_id, offset, bytes, dyn_bar1_cookie: 0, bar1_deferred: 0 }, addr))
+    Some((DmabufPin { gpu, scatter_id, offset, bytes, dyn_bar1_cookie: 0, bar1_deferred: 0, runtime_bar1: 0 }, addr))
 }
 
 pub(crate) unsafe fn release_peer_pin(pin: DmabufPin) {

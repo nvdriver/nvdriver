@@ -973,7 +973,7 @@ static const struct dma_buf_ops nv_peer_ops = {
 };
 static const struct dma_buf_attach_ops nv_peer_import = {
     .allow_peer2peer = true,
-#ifdef NV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS
+#ifdef NV_RS_HAVE_DMABUF_OPS_INVALIDATE_MAPPINGS
     .invalidate_mappings = nv_peer_moved,
 #else
     .move_notify = nv_peer_moved,

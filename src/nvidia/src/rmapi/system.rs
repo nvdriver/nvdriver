@@ -411,7 +411,7 @@ impl GpuTable {
 
     /// Whether raw physical BAR0/BAR1 PCIe P2P is permitted for this pair.
     pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        self.pcie_p2p_status(gpu_a, gpu_b) == PcieP2pStatus::Allowed
+        !self.tu116_pair(gpu_a, gpu_b) && self.pcie_p2p_status(gpu_a, gpu_b) == PcieP2pStatus::Allowed
     }
 
     /// Whether the opt-in `v100_bar1_p2p` routes peer video memory between `gpu_a` and `gpu_b` through

@@ -26541,7 +26541,7 @@ mod tests {
                 let (dir, slot) = tree.pde0_of(peer_va + w * PAGE_2M).unwrap();
                 let want = mmu_v2::make_pte_sys_non_coherent_4k_kind(
                     peer_bus + w * PAGE_2M,
-                    prot,
+                    mmu_v2::peer_protection(prot, false),
                     false,
                     mmu_v2::PTE_KIND_PITCH,
                 );

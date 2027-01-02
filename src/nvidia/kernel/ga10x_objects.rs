@@ -9433,7 +9433,7 @@ pub(crate) mod tests {
                     assert_eq!(g.objs.tsg_error_context(1, 3), 0);
                     assert_eq!(ctxshare_alloc(g, 1, 3, 0x20, &mut [0; 12]), Err(EBUSY));
                     assert_eq!(
-                        channel_alloc(g, 1, 3, 0x30, 0xc56f, &mut [0; 0x170], 0, false, 0, 0, 0, 0, false, 0, 0, 0, 0),
+                        channel_alloc(g, 1, 3, 0x30, 0xc56f, &mut [0; 0x170], 0, false, 0, 0, 0, 0, false, 0, 0, 0, 0, |_| 0),
                         Err(EBUSY)
                     );
                     assert_eq!(gr_object_alloc(g, 1, 0, 0x10, 0x40, 0xc797, &mut [0; 16]), Err(EBUSY));
@@ -9564,7 +9564,7 @@ pub(crate) mod tests {
                 let mut ch = [0u8; 0x170];
                 fw::wr32(&mut ch, 0x1c, 1).unwrap();
                 assert_eq!(
-                    channel_alloc(g, 1, 3, 0x30, 0xc56f, &mut ch, 0, false, 0, 0, 0, 0, false, 0, 0, 0, 0),
+                    channel_alloc(g, 1, 3, 0x30, 0xc56f, &mut ch, 0, false, 0, 0, 0, 0, false, 0, 0, 0, 0, |_| 0),
                     Err(EINVAL)
                 );
             });

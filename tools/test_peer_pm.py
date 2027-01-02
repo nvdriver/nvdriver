@@ -449,6 +449,7 @@ set_recovering = body(owner_source, "void nv_rs_gpu_owner_set_aer_recovering(")
 closed = body(pci, "static bool nv_rs_aer_access_closed(")
 close_access = body(pci, "static void nv_rs_aer_close_access(")
 aer_model = r"""
+#include <stdio.h>
 #define NV_RS_PCI_HOST_FIXTURE
 #include "pci_adapter.c"
 
@@ -458,12 +459,12 @@ enum { pci_channel_io_perm_failure = 1, PCI_ERS_RESULT_DISCONNECT,
        PCI_ERS_RESULT_NEED_RESET, PCI_ERS_RESULT_RECOVERED };
 enum { NV_RS_PM_QUARANTINE_NONE, NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS,
        NV_RS_PM_QUARANTINE_PERMANENT };
-struct nv_rs_gpu_owner { struct nv_rs_pci *pci; bool drained; };
+struct nv_rs_gpu_owner { struct nv_rs_pci *pci; bool drained, aer_quarantine_queued; };
 static struct nv_rs_gpu_owner *attached;
-static bool diagnostic_busy, fixture_diagnostic_only, skipped, live, stopped, permanent;
+static bool fixture_busy, fixture_diagnostic_only, skipped, live, stopped, permanent;
 
-#define dev_err(...) ((void)0)
-#define jiffies 10UL
+#undef dev_err
+#define dev_err(d, ...) do { (void)(d); if (0) printf(__VA_ARGS__); } while (0)
 #define HZ 100UL
 static bool blocked, bar1_blocked, lost, invalidated, resuming;
 static unsigned failure;
@@ -472,7 +473,7 @@ enum { OK, RETIRING, USERD, DMABUF, COMMIT_BAR1, COMMIT_DMA };
 #define nv_rs_gpu_owner_aer_drain_ok(o) ((o)->drained)
 #define nv_rs_dmabuf_block_pdev_reason(d, reason, v) (blocked = (v))
 #define nv_rs_rmapi_block_pm_bar1_admission(id) (bar1_blocked = true)
-#define nv_rs_rmapi_runtime_retirement_pending(id, defer) (failure == RETIRING)
+#define nv_rs_rmapi_runtime_retirement_pending(id, defer) ((void)(defer), failure == RETIRING)
 #define nv_rs_rmapi_schedule_revoke_lost(id) (lost = true)
 #define nv_rs_dmabuf_invalidate_pdev_nowait(d) (invalidated = true)
 #define nv_rs_rmapi_revoke_runtime_userd_bounded(id, fatal, end) ((void)(end), failure == USERD)
@@ -484,8 +485,8 @@ enum { OK, RETIRING, USERD, DMABUF, COMMIT_BAR1, COMMIT_DMA };
 #define nv_rs_rmapi_restore_bar1_suspend(id) (bar1_blocked = false)
 #define pci_get_drvdata(dev) attached
 #define nv_rs_hwmon_worker_stop(d) assert(d)
-#define nv_rs_gpu_owner_trylock_diagnostic_open(o) (!diagnostic_busy)
-#define nv_rs_gpu_owner_unlock_diagnostic_open(o) assert(!diagnostic_busy)
+#define nv_rs_gpu_owner_trylock_diagnostic_open(o) (!fixture_busy)
+#define nv_rs_gpu_owner_unlock_diagnostic_open(o) assert(!fixture_busy)
 #define nv_rs_gpu_pm_mark_suspend_teardown_skipped(id) (skipped = true)
 static u64 session_gen;
 static bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsigned ms)
@@ -496,18 +497,18 @@ static bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsi
         return stopped;
     assert(!o->pci->pdev->master);
     assert(nv_rs_pci_bus_master(o->pci, true) == (permanent ? -ENODEV : -EACCES));
-    if (ms && !diagnostic_busy && !live && !permanent) {
+    if (ms && !fixture_busy && !live && !permanent) {
         /* A live GSP must be able to finish teardown with its boot generation.
          * A stale generation forces retention even when there are no peers. */
         assert(!nv_rs_pci_is_suspend_dma_revoked(o->pci));
         assert(nv_rs_pci_suspend_dma_gen(o->pci) == session_gen);
         assert(!nv_rs_pci_bus_master_disable_for_gen(o->pci, session_gen));
     }
-    if (ms && (diagnostic_busy || live || permanent))
+    if (ms && (fixture_busy || live || permanent))
         assert(nv_rs_pci_is_suspend_dma_revoked(o->pci));
     return stopped;
 }
-#define nv_rs_gpu_owner_wait_diagnostic_open(o, ms) (!diagnostic_busy)
+#define nv_rs_gpu_owner_wait_diagnostic_open(o, ms) ((void)(ms), !fixture_busy)
 #define nv_rs_gpu_owner_state(o) (o)
 #define nv_rs_gpu_is_diagnostic_only(o) fixture_diagnostic_only
 #define nv_rs_gpu_pm_verify_alive(g) ((g) ? 0 : -ENODEV)
@@ -541,10 +542,10 @@ static bool nv_rs_peer_block_endpoint(struct pci_dev *d)
 #define msecs_to_jiffies(ms) (ms)
 #define jiffies_to_msecs(j) (j)
 #define time_before(a,b) ((a)<(b))
-#define nv_rs_gpu_owner_aer_quarantine_diagnostic(o,d) (skipped = true)
-#define nv_rs_aer_quarantine_state(id,p,d) NV_RS_PM_QUARANTINE_NONE
+#define nv_rs_gpu_owner_aer_quarantine_diagnostic(o,d) ((void)(d), skipped = true)
+#define nv_rs_aer_quarantine_state(id,p,d) ((void)(d), NV_RS_PM_QUARANTINE_NONE)
 #define nv_rs_aer_bus_master_disabled(p) (!(p)->master)
-#define nv_rs_rmapi_aer_finish_retirement(p,id,ms) true
+#define nv_rs_rmapi_aer_finish_retirement(p,id,ms) ((void)(ms), true)
 """ + "\n".join((set_recovering, closed, close_access,
     body(pci, "static pci_ers_result_t nv_rs_aer_disconnect("), aer, reset, resume)) + r"""
 int main(void)
@@ -562,7 +563,7 @@ int main(void)
         };
         struct nv_rs_gpu_owner owner = {0};
         permanent = i & 1;
-        diagnostic_busy = i & 2;
+        fixture_busy = i & 2;
         live = i & 4;
         stopped = i & 8;
         attached = (i & 16) ? &owner : NULL;
@@ -606,11 +607,11 @@ int main(void)
             }
         }
         assert(result == (disconnect ? PCI_ERS_RESULT_DISCONNECT : PCI_ERS_RESULT_NEED_RESET));
-        assert(!gpu.master && skipped == (attached && diagnostic_busy));
+        assert(!gpu.master && skipped == (attached && fixture_busy));
         if (!disconnect && attached) {
             /* The worker must still be stopped at reset. Exercise failed
              * readback and successful restoration after it retires. */
-            diagnostic_busy = false;
+            fixture_busy = false;
             /* Each failed reset closes the binding permanently. */
             unsigned fault = i >> 7;
             if (fault) {
@@ -717,7 +718,7 @@ int main(void) {
                 flags = [f"-DCONFIG_PCI_P2PDMA={enabled}", f"-DEXPECT_PEER_DMA={int(active)}",
                          f"-DCALLBACK={callback}"]
                 if callback == "invalidate_mappings":
-                    flags.append("-DNV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS")
+                    flags.append("-DNV_RS_HAVE_DMABUF_OPS_INVALIDATE_MAPPINGS")
                 subprocess.run(["cc", "-Wall", "-Werror", "-Wundef", *flags, "-I", t,
                                 "-x", "c", "-", "-o", exe], input=src, text=True, check=True)
                 subprocess.run([exe], check=True)
