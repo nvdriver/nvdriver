@@ -75,6 +75,7 @@ fn min_rail(a: LogicRail, b: LogicRail) -> LogicRail {
 pub struct TrackedOperatingPoint {
     pub upper_bound: OperatingPoint,
     pub confirmed_min_rail: LogicRail,
+    pub confirmed: bool,
 }
 
 const UNVERIFIED_MIN_RAIL: LogicRail = LogicRail {
@@ -87,16 +88,23 @@ impl TrackedOperatingPoint {
         Self {
             upper_bound: point,
             confirmed_min_rail: point.rail,
+            confirmed: true,
         }
+    }
+
+    pub const fn is_confirmed(&self) -> bool {
+        self.confirmed
     }
 
     pub fn record_partial_transition(&mut self, target: OperatingPoint) {
         self.upper_bound = unverified_point(self.upper_bound, target);
         self.confirmed_min_rail = min_rail(self.confirmed_min_rail, target.rail);
+        self.confirmed = false;
     }
 
     pub fn invalidate_confirmed_rail(&mut self) {
         self.confirmed_min_rail = UNVERIFIED_MIN_RAIL;
+        self.confirmed = false;
     }
 
     pub const fn confirmed_rail_supports(&self, required: LogicRail) -> bool {
@@ -105,11 +113,14 @@ impl TrackedOperatingPoint {
     }
 }
 
-/// Runs the requests of one transition (`apply(ctx, from, to)`) and keeps the cached
-/// operating point honest: confirmed `target` on success; on any failure, updates
-/// `upper_bound` and `confirmed_min_rail` via `record_partial_transition` so a later
-/// fail-closed step-down neither understates possible hardware clocks nor overstates
-/// guaranteed hardware voltage.
+/// Runs the requests of one transition (`apply(ctx, from, to)`) from a confirmed hardware
+/// state and keeps the cache honest:
+/// - Refuses to start a normal transition (`Err(NvStatus::INVALID_LOCK_STATE)`) when
+///   `!current.is_confirmed()`, so an unverified upper bound after a prior partial failure
+///   is never mistaken for the live hardware starting point (caller must recover via
+///   [`execute_fail_closed_step_down`] first).
+/// - On `Ok(())`, marks `target` confirmed; on `Err(err)`, marks the cache unconfirmed via
+///   `record_partial_transition`.
 pub fn track_transition<C, A>(
     ctx: &mut C,
     current: &mut TrackedOperatingPoint,
@@ -119,6 +130,9 @@ pub fn track_transition<C, A>(
 where
     A: FnOnce(&mut C, OperatingPoint, OperatingPoint) -> Result<(), NvStatus>,
 {
+    if !current.is_confirmed() {
+        return Err(NvStatus::INVALID_LOCK_STATE);
+    }
     let from = current.upper_bound;
     match apply(ctx, from, target) {
         Ok(()) => {
@@ -163,7 +177,7 @@ where
     V: FnMut(&mut C, LogicRail) -> Result<(), NvStatus>,
     R: FnMut(&mut C) -> Result<OperatingPoint, NvStatus>,
 {
-    if !above_rated(current.upper_bound, rated) {
+    if current.is_confirmed() && !above_rated(current.upper_bound, rated) {
         return FailClosedOutcome::AlreadyAtRated;
     }
     if is_transport_failed(ctx) {
@@ -201,8 +215,7 @@ where
                 clocks_lowered = true;
                 if !is_transport_failed(ctx) {
                     if set_rated_voltage(ctx, rated.rail).is_ok() {
-                        current.upper_bound.rail = rated.rail;
-                        current.confirmed_min_rail = rated.rail;
+                        *current = TrackedOperatingPoint::confirmed(rated);
                         return FailClosedOutcome::SteppedToRatedTwoPhase(err);
                     }
                     current.confirmed_min_rail = min_rail(current.confirmed_min_rail, rated.rail);
@@ -1193,8 +1206,24 @@ mod tests {
             )),
             Err(NvStatus::NOT_SUPPORTED)
         );
+        assert!(!chained.is_confirmed());
         assert_eq!(chained.upper_bound.rail.target_uv, 1_050_000);
         assert_eq!(chained.confirmed_min_rail.target_uv, 800_000);
+        // Any subsequent normal `track_transition` (intermediate target or retry of the same
+        // upper bound) must fail closed without calling `apply` until recovery re-confirms state.
+        let mid_point = test_point(3_400_000, 950_000);
+        assert_eq!(
+            track_transition(&mut (), &mut chained, mid_point, |_, _, _| {
+                unreachable!("must not run normal transition from unconfirmed cache")
+            }),
+            Err(NvStatus::INVALID_LOCK_STATE)
+        );
+        assert_eq!(
+            track_transition(&mut (), &mut chained, boosted, |_, _, _| {
+                unreachable!("must not treat retry to upper bound as a confirmed no-op")
+            }),
+            Err(NvStatus::INVALID_LOCK_STATE)
+        );
         let mut log = std::vec::Vec::new();
         let out = execute_fail_closed_step_down(
             &mut log,
@@ -1401,6 +1430,54 @@ mod tests {
         );
         assert_eq!(cur, TrackedOperatingPoint::confirmed(baseline));
         assert_eq!(log2, std::vec!["baseline"]);
+
+        // 3d-bis. Same-voltage boosted point (clocks above rated, rail equal to rated):
+        // direct transition fails, FLL fallback lowers clocks to rated, voltage call fails,
+        // and baseline restore partially fails. `upper_bound == rated` now, but `confirmed` is
+        // false and `confirmed_min_rail` is invalidated, so the next recovery MUST NOT return
+        // `AlreadyAtRated` and must run `restore_baseline`.
+        let same_volt_boosted = test_point(3_400_000, rated.rail.target_uv);
+        let mut sv = TrackedOperatingPoint::confirmed(same_volt_boosted);
+        let sv_out1 = execute_fail_closed_step_down(
+            &mut (),
+            &mut sv,
+            rated,
+            |_| false,
+            |_, _| Err(NvStatus::NOT_SUPPORTED),
+            |_, _| Ok(()),
+            |_, _| Err(NvStatus::INVALID_LOCK_STATE),
+            |_| Err(NvStatus(0x40)),
+        );
+        assert_eq!(
+            sv_out1,
+            FailClosedOutcome::Failed {
+                err: NvStatus::NOT_SUPPORTED,
+                clocks_lowered: true,
+            }
+        );
+        assert_eq!(sv.upper_bound, rated);
+        assert!(!sv.is_confirmed());
+        assert_eq!(sv.confirmed_min_rail, UNVERIFIED_MIN_RAIL);
+        let mut sv_log = std::vec::Vec::new();
+        let sv_out2 = execute_fail_closed_step_down(
+            &mut sv_log,
+            &mut sv,
+            rated,
+            |_| false,
+            |_, _| unreachable!("must not run clocks-first transition with invalidated rail"),
+            |_, _| unreachable!("must not run clocks-first fallback with invalidated rail"),
+            |_, _| unreachable!(),
+            |log| {
+                log.push("baseline");
+                Ok(baseline)
+            },
+        );
+        assert_eq!(
+            sv_out2,
+            FailClosedOutcome::RestoredToBaseline(NvStatus::INVALID_LOCK_STATE)
+        );
+        assert_eq!(sv, TrackedOperatingPoint::confirmed(baseline));
+        assert_eq!(sv_log, std::vec!["baseline"]);
 
         // 3e. Transport failure mid-recovery suppresses all subsequent fallback callbacks.
         let mut cur = TrackedOperatingPoint::confirmed(boosted);
