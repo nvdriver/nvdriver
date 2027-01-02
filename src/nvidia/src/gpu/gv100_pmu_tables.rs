@@ -3306,7 +3306,7 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
         }
         let sample = vb.b(v + 41)?;
         o.u8(e + 7, if extended { sample.max(1) } else { sample })?;
-        let limits = pwr_policy_limits_at(vb, v)?;
+        let limits = pwr_policy_limits_at(vb.rom, v)?;
         let (min, rated, max) = if wire_type == 0 {
             validate_tgp_limits(limits)?
         } else {
