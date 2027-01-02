@@ -265,6 +265,7 @@ extern bool nv_rs_ga10x_gsp_enabled(void);
 #define NV_RS_PROFILE_GB20X_NAMED 0x4 /* the profile names GB20x FMC and bootloader files */
 #define NV_RS_PROFILE_GB20X       0x8 /* both installed */
 #define NV_RS_PROFILE_TU10X       0x10 /* nvidia/<release>/gsp_tu10x.bin and ucodes_tu10x.bin installed */
+#define NV_RS_PROFILE_PROBE_FAILED 0x20 /* a firmware file could not be checked (the probe failed): not known absent */
 extern const char *nv_rs_ga10x_gsp_rm(void);
 #endif
 /* the release of the selected driver profile (ga10x_gsp_rm), empty on the 580.178.04 path */
@@ -19457,6 +19458,9 @@ int nv_rs_rmapi_node_init(void)
                 pr_warn("nvidia_rs: driver profile %s: its GB20x FMC and bootloader files (nvidia/gb202/gsp/, see "
                         "docs/DRIVER_PROFILES.md) are not installed; the first open of a GB20x GPU fails until they "
                         "are\n", nv_rs_profile_version);
+            if (sel > 0 && (sel & NV_RS_PROFILE_PROBE_FAILED))
+                pr_warn("nvidia_rs: driver profile %s: a firmware file could not be checked (kernel allocation failed); "
+                        "the firmware status above may be wrong, retry the module load\n", nv_rs_profile_version);
             if (sel > 0 && open_items)
                 pr_warn("nvidia_rs: driver profile %s: %u open item(s) not ported or reviewed yet, inherited ones "
                         "included: see reports/driver-profiles/%s.md and its base's report (the first profile has "
@@ -19467,6 +19471,10 @@ int nv_rs_rmapi_node_init(void)
                         "GSP-RM firmware 580.178.04 (580.196.07 with driver_version=580.196.07), and the reported "
                         "driver version follows driver_version (auto: the booted GSP-RM release). To add a profile, follow \"Adding a "
                         "release\" in docs/DRIVER_PROFILES.md\n", want);
+            else if (sel == -3)
+                pr_warn("nvidia_rs: ga10x_gsp_rm=auto: a firmware file could not be checked (kernel allocation failed); "
+                        "not selecting an older driver profile, GA10x keeps GSP-RM firmware 580.178.04 (580.196.07 "
+                        "with driver_version=580.196.07): load the module again\n");
             else if (sel == -2)
                 pr_warn("nvidia_rs: ga10x_gsp_rm=auto: no compiled-in driver profile has its firmware installed "
                         "(nvidia/<release>/gsp_ga10x.bin and ucodes_ga10x.bin; a TU10x pair alone needs "

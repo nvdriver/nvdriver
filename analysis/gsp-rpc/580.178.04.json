@@ -498,6 +498,164 @@
   "VGPU_PF_REG_READ32": 63
  },
  "layouts": {
+  "NVOS00_PARAMETERS_v03_00": {
+   "align": 4,
+   "bytes": 16,
+   "fields": [
+    {
+     "count": 1,
+     "name": "hRoot",
+     "offset": 0,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hObjectParent",
+     "offset": 4,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hObjectOld",
+     "offset": 8,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "status",
+     "offset": 12,
+     "size": 4,
+     "type": "NvV32"
+    }
+   ]
+  },
+  "NVOS46_PARAMETERS_v03_00": {
+   "align": 8,
+   "bytes": 56,
+   "fields": [
+    {
+     "count": 1,
+     "name": "hClient",
+     "offset": 0,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hDevice",
+     "offset": 4,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hDma",
+     "offset": 8,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hMemory",
+     "offset": 12,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "offset",
+     "offset": 16,
+     "size": 8,
+     "type": "NvU64"
+    },
+    {
+     "count": 1,
+     "name": "length",
+     "offset": 24,
+     "size": 8,
+     "type": "NvU64"
+    },
+    {
+     "count": 1,
+     "name": "flags",
+     "offset": 32,
+     "size": 4,
+     "type": "NvV32"
+    },
+    {
+     "count": 1,
+     "name": "dmaOffset",
+     "offset": 40,
+     "size": 8,
+     "type": "NvU64"
+    },
+    {
+     "count": 1,
+     "name": "status",
+     "offset": 48,
+     "size": 4,
+     "type": "NvV32"
+    }
+   ]
+  },
+  "NVOS55_PARAMETERS_v03_00": {
+   "align": 4,
+   "bytes": 28,
+   "fields": [
+    {
+     "count": 1,
+     "name": "hClient",
+     "offset": 0,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hParent",
+     "offset": 4,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hObject",
+     "offset": 8,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hClientSrc",
+     "offset": 12,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hObjectSrc",
+     "offset": 16,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "flags",
+     "offset": 20,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "status",
+     "offset": 24,
+     "size": 4,
+     "type": "NvU32"
+    }
+   ]
+  },
   "idle_channel_list_v03_00": {
    "align": 4,
    "bytes": 12,
@@ -522,6 +680,109 @@
      "offset": 8,
      "size": 4,
      "type": "NvU32"
+    }
+   ]
+  },
+  "rpc_alloc_memory_v13_01": {
+   "align": 8,
+   "bytes": 56,
+   "fields": [
+    {
+     "count": 1,
+     "name": "hClient",
+     "offset": 0,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hDevice",
+     "offset": 4,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hMemory",
+     "offset": 8,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hClass",
+     "offset": 12,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "flags",
+     "offset": 16,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "pteAdjust",
+     "offset": 20,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "format",
+     "offset": 24,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "length",
+     "offset": 32,
+     "size": 8,
+     "type": "NvU64"
+    },
+    {
+     "count": 1,
+     "name": "pageCount",
+     "offset": 40,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "pteDesc",
+     "offset": 48,
+     "size": 8,
+     "type": "pte_desc"
+    }
+   ]
+  },
+  "rpc_alloc_root_v07_00": {
+   "align": 4,
+   "bytes": 108,
+   "fields": [
+    {
+     "count": 1,
+     "name": "hClient",
+     "offset": 0,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "processID",
+     "offset": 4,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 100,
+     "name": "processName",
+     "offset": 8,
+     "size": 1,
+     "type": "char"
     }
    ]
   },
@@ -581,6 +842,19 @@
     }
    ]
   },
+  "rpc_dup_object_v03_00": {
+   "align": 4,
+   "bytes": 28,
+   "fields": [
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 0,
+     "size": 28,
+     "type": "NVOS55_PARAMETERS_v03_00"
+    }
+   ]
+  },
   "rpc_extdev_intr_service_v17_00": {
    "align": 1,
    "bytes": 4,
@@ -632,6 +906,19 @@
      "offset": 4,
      "size": 1,
      "type": "NvU8"
+    }
+   ]
+  },
+  "rpc_free_v03_00": {
+   "align": 4,
+   "bytes": 16,
+   "fields": [
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 0,
+     "size": 16,
+     "type": "NVOS00_PARAMETERS_v03_00"
     }
    ]
   },
@@ -698,6 +985,153 @@
      "offset": 0,
      "size": 4,
      "type": "NvU32"
+    }
+   ]
+  },
+  "rpc_gsp_rm_alloc_v03_00": {
+   "align": 4,
+   "bytes": 32,
+   "fields": [
+    {
+     "count": 1,
+     "name": "hClient",
+     "offset": 0,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hParent",
+     "offset": 4,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hObject",
+     "offset": 8,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hClass",
+     "offset": 12,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "status",
+     "offset": 16,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "paramsSize",
+     "offset": 20,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "flags",
+     "offset": 24,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 4,
+     "name": "reserved",
+     "offset": 28,
+     "size": 1,
+     "type": "NvU8"
+    },
+    {
+     "count": 0,
+     "flexible": true,
+     "name": "params",
+     "offset": 32,
+     "size": 1,
+     "type": "NvU8"
+    }
+   ]
+  },
+  "rpc_gsp_rm_control_v03_00": {
+   "align": 8,
+   "bytes": 40,
+   "fields": [
+    {
+     "count": 1,
+     "name": "hClient",
+     "offset": 0,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hObject",
+     "offset": 4,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "cmd",
+     "offset": 8,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "status",
+     "offset": 12,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "paramsSize",
+     "offset": 16,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "rmapiRpcFlags",
+     "offset": 20,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "rmctrlFlags",
+     "offset": 24,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "rmctrlAccessRight",
+     "offset": 28,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "reserved0",
+     "offset": 32,
+     "size": 8,
+     "type": "NvU64"
+    },
+    {
+     "count": 0,
+     "flexible": true,
+     "name": "params",
+     "offset": 40,
+     "size": 1,
+     "type": "NvU8"
     }
    ]
   },
@@ -781,6 +1215,19 @@
      "offset": 8,
      "size": 1,
      "type": "char"
+    }
+   ]
+  },
+  "rpc_map_memory_dma_v03_00": {
+   "align": 8,
+   "bytes": 56,
+   "fields": [
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 0,
+     "size": 56,
+     "type": "NVOS46_PARAMETERS_v03_00"
     }
    ]
   },
@@ -1459,6 +1906,33 @@
     }
    ]
   },
+  "rpc_unloading_guest_driver_v1F_07": {
+   "align": 4,
+   "bytes": 8,
+   "fields": [
+    {
+     "count": 1,
+     "name": "bInPMTransition",
+     "offset": 0,
+     "size": 1,
+     "type": "NvBool"
+    },
+    {
+     "count": 1,
+     "name": "bGc6Entering",
+     "offset": 1,
+     "size": 1,
+     "type": "NvBool"
+    },
+    {
+     "count": 1,
+     "name": "newLevel",
+     "offset": 4,
+     "size": 4,
+     "type": "NvU32"
+    }
+   ]
+  },
   "rpc_update_bar_pde_v15_00": {
    "align": 8,
    "bytes": 24,
@@ -1579,13 +2053,24 @@
   ]
  ],
  "sent": {
+  "NVOS00_PARAMETERS": "NVOS00_PARAMETERS_v03_00",
+  "NVOS46_PARAMETERS": "NVOS46_PARAMETERS_v03_00",
+  "NVOS55_PARAMETERS": "NVOS55_PARAMETERS_v03_00",
   "idle_channel_list": "idle_channel_list_v03_00",
+  "rpc_alloc_memory": "rpc_alloc_memory_v13_01",
+  "rpc_alloc_root": "rpc_alloc_root_v07_00",
   "rpc_dump_protobuf_component": "rpc_dump_protobuf_component_v18_12",
+  "rpc_dup_object": "rpc_dup_object_v03_00",
+  "rpc_free": "rpc_free_v03_00",
   "rpc_gpu_exec_reg_ops": "rpc_gpu_exec_reg_ops_v12_01",
+  "rpc_gsp_rm_alloc": "rpc_gsp_rm_alloc_v03_00",
+  "rpc_gsp_rm_control": "rpc_gsp_rm_control_v03_00",
   "rpc_idle_channels": "rpc_idle_channels_v03_00",
   "rpc_init_gsp_trace_crash_buffer": "rpc_init_gsp_trace_crash_buffer_v03_00",
   "rpc_log": "rpc_log_v03_00",
+  "rpc_map_memory_dma": "rpc_map_memory_dma_v03_00",
   "rpc_set_guest_system_info": "rpc_set_guest_system_info_v03_00",
+  "rpc_unloading_guest_driver": "rpc_unloading_guest_driver_v1F_07",
   "rpc_update_bar_pde": "rpc_update_bar_pde_v15_00"
  }
 }

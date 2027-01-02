@@ -146,5 +146,13 @@
  "rpc:dispatch:VGPU_CONFIG": {
   "evidence": "5dac18211cdf8fde",
   "note": "[S] `_kgspRpcGspVgpuConfig` (kernel_gsp.c 580:1245-1259 / 615:1322-1336): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:request:NVOS46_PARAMETERS": {
+  "evidence": "69345af349b9d881",
+  "note": "[S] 615 `NVOS46_PARAMETERS_v2C_05` names kindOverride at +0x24, which is padding in v03_00; the size (56) and every other offset are unchanged. It applies only with NVOS46_FLAGS_PAGE_KIND_OVERRIDE (nvos.h). The only sender is gsp_bringup::map_memory_dma; MapMemoryDmaPayload::encode zeroes the message first, so it sends 0 there (gsp_event_tests::sent_messages_have_every_releases_layout). A sender that passes that flag on must fill the member. No code change."
+ },
+ "rpc:request:rpc_map_memory_dma": {
+  "evidence": "f43b7595b0a846c1",
+  "note": "Holds only NVOS46_PARAMETERS, see rpc:request:NVOS46_PARAMETERS."
  }
 }

@@ -142,15 +142,19 @@ def trace_lines(trace: str) -> list:
             *[f'    "{line}",' for line in trace.splitlines()], "];"]
 
 
-def main(doc: str, name: str, label: str, record, render) -> int:
+def main(doc: str, name: str, label: str, record, render, *, require_explicit: bool = False) -> int:
     """The tools' command line: `record(root)` is the reference trace, `render(trace, version)` the vectors file
-    `name`.rs."""
+    `name`.rs. `require_explicit` refuses a write to the tracked vectors unless `--check`, `--print` or `--out`
+    is given (`driver_profile.py add` is what updates those files and their digest)."""
     ap = argparse.ArgumentParser(description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default=os.environ.get("OPEN_GPU_ROOT", ""))
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--out", help="vectors file (default: the release's profile vectors directory)")
     ap.add_argument("--print", action="store_true", help="print the reference trace instead of writing it")
     args = ap.parse_args()
+    if require_explicit and not (args.check or args.print or args.out):
+        print("need --check, --print, or --out: tracked vectors are updated only by tools/driver_profile.py add")
+        return 2
     root = Path(args.root).resolve() if args.root else None
     if root is None or not (root / "version.mk").is_file():
         print("need --root or OPEN_GPU_ROOT pointing at an open-gpu-kernel-modules checkout")
@@ -160,7 +164,8 @@ def main(doc: str, name: str, label: str, record, render) -> int:
     trace = record(root)
     if args.print:
         sys.stdout.write(trace)
-        return 0
+        if not args.check:
+            return 0
     text = render(trace, version)
     if args.check:
         same = out.is_file() and out.read_text() == text

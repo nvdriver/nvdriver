@@ -1182,3 +1182,24 @@ fn core_resume_status_matches_stock() {
     assert_eq!(core_resume_status(false, 0xdead, true), Err(0x65));
     assert_eq!(core_resume_status(true, 0, false), Err(0x55));
 }
+
+/// The engine masks an RTX 2080 (TU104) sends with 620.73.04 firmware, worked back from the decoded words in the log.
+/// Taken by name they are GR0, COPY0..4, COPY10, COPY18, NVDEC5 and NVENC1, which that chip does not have. Decoded they
+/// are the words 580.178.04 firmware sends for the same card: GR0, COPY0..4, NVDEC0, NVENC0, SW, SEC2 in NV2080 numbering.
+#[test]
+fn tu104_engine_masks_decode_to_the_580_words() {
+    const GR: u32 = 1;
+    const COPY: u32 = 2;
+    const NVDEC: u32 = 3;
+    const NVENC: u32 = 4;
+    let mut caps = [0; 3];
+    for (engine_type, mask) in [
+        (GR, 1),
+        (COPY, 0x1f | 1 << 10 | 1 << 18),
+        (NVDEC, 1 << 5),
+        (NVENC, 1 << 1),
+    ] {
+        engine_caps_from_gmc_mask(&mut caps, mask, engine_type);
+    }
+    assert_eq!(caps, [0x0808_3e02, 0x44, 0]);
+}

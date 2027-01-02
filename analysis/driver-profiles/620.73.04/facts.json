@@ -238,9 +238,9 @@
  "generation": {
   "data/class-db.json": "3dfd232a840e6379239bc72ef92c6576672316f829470f0f594d10e8a9472714",
   "data/keys.json": "a4e9ff5e65c54a31df138c8d426ab52dde9c479b7c6648da07428397727fbe6b",
-  "data/references.json": "7165e75596493ff1163cb12d5ae8919eff5d74d76e80ef355d5250daf4becbd5",
+  "data/references.json": "ab0bb5d425240377251079c7584f794461667862460f9d4ffc00f2b53829fce0",
   "data/rmapi-tables-open.json": "60909cefdb6604eea0eab14256d7bd4fc1bfa29a3b52417549b26dbf64e80b87",
-  "data/rpc.json": "dc7eb57e30775d16cd02c6e787dd3012bc97261f39e93f19571fdb327fc2f8bb",
+  "data/rpc.json": "7df63c76cc6de5f3f22a3cc796e6706863c7b2d25aba78cf6f514b40c4b232ae",
   "data/sources.json": "dca531de013f0b23aec57947acae17d65c49302b1c72a985f92afb4ea3c24b18",
   "data/uvm.json": "73ccc525826d94d874741a844cd1e57e70103da317c3552e1ddcb633a8c75c67",
   "vectors/generic_bl.rs": "4ad7a10ba62c5d6df38205ba60b06a34b32ca9c79e886b98909b18bdb6330c1b",

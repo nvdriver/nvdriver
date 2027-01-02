@@ -245,9 +245,11 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
     def test_the_desktop_selects_the_gb20x_release(self):
         """The GB20x FSP/FMC lookup above is reachable: the desktop scripts select a compiled-in 620 profile."""
         result = subprocess.run(
-            ["bash", "-c", '. "$1"; NV_RS_DRIVER_VERSION=620.73.04 nv_rs_desktop_release 0.0.0-x', "x",
+            ["bash", "-c", '. "$1"; NV_RS_DRIVER_VERSION=620.73.04 nv_rs_desktop_release 0.0.0-x && '
+             'printf "%s\\n" "$NV_RS_FORM"', "x",
              str(ROOT / "tools/desktop_release.sh")], capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "620")
 
 
 class EntryFirmwarePathTests(unittest.TestCase):

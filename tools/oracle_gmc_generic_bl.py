@@ -17,10 +17,12 @@ against `exec_generic_bootloader`.
 
     OPEN_GPU_ROOT=/path/to/open-gpu-kernel-modules@<release> python3 tools/oracle_gmc_generic_bl.py --check
     OPEN_GPU_ROOT=... python3 tools/oracle_gmc_generic_bl.py --out /tmp/generic_bl.rs
+    OPEN_GPU_ROOT=... python3 tools/oracle_gmc_generic_bl.py --print
 
-`--check` compares with the tracked vectors without writing; `--out` writes a scratch file. The tracked vectors are
-updated only by `tools/driver_profile.py add`, which also records their digest in the profile's `facts.json`
-(writing them here leaves that digest stale, and `driver_profile.py generate --check` refuses the profile).
+`--check` compares with the tracked vectors without writing; `--out` writes a scratch file; `--print` writes the
+trace to stdout. A run with none of those is refused. The tracked vectors are updated only by
+`tools/driver_profile.py add`, which also records their digest in the profile's `facts.json` (writing them here
+leaves that digest stale, and `driver_profile.py generate --check` refuses the profile).
 """
 from pathlib import Path
 import sys
@@ -147,4 +149,4 @@ def render(trace: str, version: str) -> str:
 
 
 if __name__ == "__main__":
-    raise SystemExit(falcon.main(__doc__, "generic_bl", "generic bootloader", record, render))
+    raise SystemExit(falcon.main(__doc__, "generic_bl", "generic bootloader", record, render, require_explicit=True))

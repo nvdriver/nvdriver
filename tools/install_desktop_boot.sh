@@ -14,6 +14,7 @@
 #   needs no stock module; its Stage 1 entry needs the 580 stock modules). A 580 install whose bridge is built for
 #   another release publishes Stage 2 alone, which does not load the bridge, and withdraws Stage 1 until a 580 bridge
 #   is installed
+# - The menu entries come from nv_rs_grub_entry (tools/desktop_release.sh), which prints an entry without installing
 # - Installs a set that loads together (each module checked against the core and the modules it imports from) and
 #   replaces it as a set: every entry that loads a module that changes is withdrawn before the first one is replaced
 # - The modules must be signed with a MOK key (MOK_KEY/MOK_CERT or the usual locations, tools/sign_modules.sh). On a
@@ -56,8 +57,10 @@ fi
 # order as grub-mkconfig, keeping their assignments inside this subshell.
 KERNEL_CMDLINE="$(
     set +u
+    # shellcheck source=/dev/null # the machine's GRUB defaults
     . /etc/default/grub >&2
     for config in /etc/default/grub.d/*.cfg; do
+        # shellcheck source=/dev/null
         if [ -f "$config" ]; then . "$config" >&2; fi
     done
     printf '%s %s' "${GRUB_CMDLINE_LINUX_DEFAULT:-}" "${GRUB_CMDLINE_LINUX:-}"
@@ -569,7 +572,8 @@ elif [ "$STAGE" = "stage2" ]; then
     if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
         ln -sf nvidia-rs-modeset /dev/nvidia-modeset
     fi
-    insmod "${MOD_DIR}/nvidia_rs_drm.ko" modeset=1 compat_drm_name=1
+    # fbdev=1: stock nvidia-drm's default (nv_drm_fbdev_module_param = true)
+    insmod "${MOD_DIR}/nvidia_rs_drm.ko" modeset=1 fbdev=1 compat_drm_name=1
 else
     echo "nvidia-rs-boot: unknown stage '$STAGE'" >&2
     exit 1
@@ -650,37 +654,9 @@ if [ "${GRUB_STYLE}" = generic ]; then
     done
     GRUB_INSMODS="${GRUB_INSMODS}	insmod $(grub-probe --target=fs /boot)"
 fi
-STAGE_CMDLINE="modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm"
-
-grub_entry() { # grub_entry N: the menu entry for Stage N
-    if [ "${GRUB_STYLE}" = generic ]; then
-        cat <<EOF
-menuentry '${GRUB_DIST} — nvidia_rs Desktop (Stage $1)' --class gnu-linux --class gnu --class os {
-	load_video
-	set gfxpayload=keep
-	insmod gzio
-${GRUB_INSMODS}
-	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
-	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${KERNEL_CMDLINE} ${STAGE_CMDLINE} nv_rs_desktop=stage$1
-	initrd	${BOOT_PREFIX}/${INITRD}
-}
-EOF
-        return
-    fi
-    cat <<EOF
-menuentry 'Ubuntu — nvidia_rs Desktop (Stage $1)' --class ubuntu --class gnu-linux --class gnu --class os {
-	recordfail
-	load_video
-	set gfxpayload=\$linux_gfx_mode
-	insmod gzio
-	if [ x\$grub_platform = xxen ]; then insmod xzio; insmod lzopio; fi
-	insmod part_gpt
-	insmod ext2
-	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
-	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${KERNEL_CMDLINE} ${STAGE_CMDLINE} nv_rs_desktop=stage$1
-	initrd	${BOOT_PREFIX}/${INITRD}
-}
-EOF
+grub_entry() { # grub_entry N: the menu entry for Stage N (nv_rs_grub_entry)
+    nv_rs_grub_entry "$1" "${GRUB_STYLE}" "${GRUB_DIST}" "${KVER}" "${BOOT_PREFIX}" "${BOOT_UUID}" "${ROOT_UUID}" \
+        "${INITRD}" "${KERNEL_CMDLINE}" "${GRUB_INSMODS:-}"
 }
 {
     cat <<'EOF'

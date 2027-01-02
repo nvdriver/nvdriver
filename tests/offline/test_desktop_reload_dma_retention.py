@@ -158,20 +158,32 @@ class ReloadHelperTests(unittest.TestCase):
                 self.assertIn(said, result.stderr)
                 self.assertEqual(self.installed, {"nvidia_rs.ko": b"old core", f"{BRIDGE_NAME}.ko": b"old bridge"})
 
-    def test_claim_of_the_teardown_or_a_refused_helper_stops_before_the_core(self):
-        for options, modules_want, said in (
-                ({"claim": True}, ["rmmod nvidia_rs", f"rmmod {HELPER}"], "stays loaded. It holds a PCI claim"),
-                ({"claim": True, "hooks": self.LEGACY, "helper": None}, ["rmmod nvidia_rs", f"rmmod {HELPER}"],
-                 "stays loaded. It holds a PCI claim"),
-                ({"refused": HELPER}, ["rmmod nvidia_rs", f"rmmod {HELPER}", f"insmod {HELPER}"], "")):
-            with self.subTest(options=options):
-                result, ops, modules = self.reload(("nvidia_rs", HELPER), **options)
-                self.assertEqual((result.returncode, modules), (2, modules_want), result.stderr)
+    OLD = {"nvidia_rs.ko": b"old core", f"{BRIDGE_NAME}.ko": b"old bridge"}
+    GONE = ["rmmod nvidia_rs", f"rmmod {HELPER}"]
+
+    def test_claim_of_the_teardown_stops_before_any_core(self):
+        # Neither the new core nor the installed one may take the GPU. The files found installed are put back; the new
+        # helper stays beside them (they were checked against it).
+        for options, installed in (({}, {**self.OLD, f"{HELPER}.ko": b"new helper"}),
+                                   ({"hooks": self.LEGACY, "helper": None}, self.OLD)):
+            with self.subTest(options=str(options)[-20:]):
+                result, ops, modules = self.reload(("nvidia_rs", HELPER), claim=True, **options)
+                self.assertEqual((result.returncode, modules), (2, self.GONE), result.stderr)
                 self.assertFalse([op for op in ops if op.startswith("systemctl start")])
-                self.assertIn(said, result.stderr)
+                self.assertIn("stays loaded. It holds a PCI claim", result.stderr)
                 self.assertIn("the stack is incomplete", result.stderr)
-                self.assertEqual(self.installed, self.NEW if "helper" not in options else
-                                 {name: text for name, text in self.NEW.items() if HELPER not in name})
+                self.assertEqual(self.installed, installed)
+
+    def test_refused_helper_gets_the_installed_core_and_its_helper_back(self):
+        old_helper = {f"{HELPER}.ko": b"old helper"}
+        for installed, helper_back in ((self.OLD, []), ({**self.OLD, **old_helper}, [f"insmod installed-{HELPER}"])):
+            with self.subTest(helper_back=helper_back):
+                result, ops, modules = self.reload(("nvidia_rs", HELPER), refused=HELPER, installed=installed)
+                self.assertEqual((result.returncode, modules),
+                                 (1, [*self.GONE, f"insmod {HELPER}", *helper_back, "insmod installed-nvidia_rs"]), result.stderr)
+                self.assertTrue([op for op in ops if op.startswith("systemctl start")])
+                # the refused helper is not left for the next boot
+                self.assertEqual(self.installed, installed)
 
     def test_failed_publication_leaves_a_core_beside_a_helper_it_goes_with(self):
         result, _, modules = self.reload(no_rename=f"{self.MOD_DIR}/{BRIDGE_NAME}.ko")
