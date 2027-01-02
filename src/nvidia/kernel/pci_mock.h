@@ -170,6 +170,7 @@ bool mrrs_fail_readback;
 bool mrrs_devctl_all_ones;
 unsigned int mrrs_reads;
 unsigned int mrrs_read_fail_at;
+unsigned int mrrs_read_fail_from;
 unsigned int mrrs_all_ones_at;
 unsigned int mrrs_sets;
 #endif
@@ -495,7 +496,8 @@ static int pcie_capability_read_word(struct pci_dev *p, int where, u16 *value)
     if (where == PCI_EXP_DEVCTL) {
         p->mrrs_reads++;
         if (p->mrrs_fail_readback ||
-            (p->mrrs_read_fail_at && p->mrrs_reads == p->mrrs_read_fail_at)) {
+            (p->mrrs_read_fail_at && p->mrrs_reads == p->mrrs_read_fail_at) ||
+            (p->mrrs_read_fail_from && p->mrrs_reads >= p->mrrs_read_fail_from)) {
             *value = 0;
             return -EIO;
         }
@@ -616,6 +618,19 @@ static u32 readl(const void *address)
     return *(const u32 *)address;
 #endif
 }
+static u8 readb(const void *address)
+{
+    mmio_reads++;
+    assert(address >= (void *)mmio && (const char *)address < (const char *)mmio + sizeof mmio);
+    return *(const u8 *)address;
+}
+static void writeb(u8 value, void *address)
+{
+    mmio_writes++;
+    assert(address >= (void *)mmio && (char *)address < (char *)mmio + sizeof mmio);
+    *(u8 *)address = value;
+}
+static inline void memcpy_toio(void *dst, const void *src, size_t len) { memcpy(dst, src, len); }
 static void writel(u32 value,void*address){mmio_writes++;assert(address>=(void*)mmio&&(char*)address<(char*)mmio+sizeof mmio);*(u32*)address=value;}
 static inline void writel_relaxed(u32 value, void *address) { writel(value, address); }
 static inline void iounmap(void *addr) { (void)addr; }

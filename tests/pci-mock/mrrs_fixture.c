@@ -254,16 +254,23 @@ int main(void)
     CHECK(p.mrrs_bytes == 128 && p.mrrs_sets == 2 && !lease->mrrs_changed);
     nv_rs_pci_put(lease);
 
-    /* 14. Rollback readback failure keeps applied_mrrs=0 (unknown, never requested 4096). */
+    /* 14. Reads fail from the rollback through release: the value verified after the write
+     * (256, not the requested 4096) is kept, so exit restores 512 once reads recover. */
     pcie_mrrs = 4096;
     p = base_pcie_gpu();
     p.mrrs_mps = 256;
     p.mrrs_write_mismatch_once = 256;
-    p.mrrs_read_fail_at = 6;
+    p.mrrs_read_fail_from = 4; /* #1 baseline, #2 pre-write, #3 verification succeed */
     CHECK(!nv_rs_pci_open(&p, &lease));
-    CHECK(lease->mrrs_changed && lease->saved_mrrs == 512 && lease->applied_mrrs == 0);
+    CHECK(p.mrrs_sets == 1 && p.mrrs_bytes == 256);
+    CHECK(lease->mrrs_changed && lease->saved_mrrs == 512 && lease->applied_mrrs == 256);
     nv_rs_pci_put(lease);
-    CHECK(p.mrrs_bytes == 512);
+    CHECK(mrrs_pending_head != NULL && mrrs_pending_head->saved_mrrs == 512 &&
+          mrrs_pending_head->left_mrrs == 256);
+    p.mrrs_read_fail_from = 0;
+    p.driver = NULL;
+    nv_rs_pci_mrrs_exit();
+    CHECK(p.mrrs_bytes == 512 && mrrs_pending_head == NULL);
 
     /* 15. Deferred entry with left_mrrs == 0 never overwrites current MRRS. */
     pcie_mrrs = 0;
@@ -307,11 +314,11 @@ int main(void)
      * a deferred entry, so nv_rs_pci_mrrs_exit() leaves later owner's 1024 untouched. */
     pcie_mrrs = 4096;
     p = base_pcie_gpu();
-    p.mrrs_mps = 256;
-    p.mrrs_write_mismatch_once = 256;
-    p.mrrs_read_fail_at = 6;
+    p.mrrs_set_error = -5;
+    p.mrrs_read_fail_at = 5; /* both writes error; the readback after the failed rollback fails */
     CHECK(!nv_rs_pci_open(&p, &lease));
     CHECK(lease->mrrs_changed && lease->saved_mrrs == 512 && lease->applied_mrrs == 0);
+    p.mrrs_set_error = 0;
     p.driver = &other;
     p.mrrs_bytes = 1024;
     {
