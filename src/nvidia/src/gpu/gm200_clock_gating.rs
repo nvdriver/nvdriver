@@ -115,14 +115,17 @@ impl SavedRegs {
     }
 
     /// Writes the teardown values in reverse order and goes on after a failure. Returns
-    /// `(writes, failed)`. Unlike `restore_gm107_cg` it does not compare a read-back: the SLCG
-    /// teardown values come from the stock table, not from the register.
-    fn restore<I: RegisterIo>(&self, io: &mut I) -> (u32, bool) {
+    /// `(writes, failed)`. Verify saved BLCG originals. The SLCG table supplies write
+    /// values but no readback masks, so a full comparison could pin the module indefinitely.
+    fn restore<I: RegisterIo>(&self, io: &mut I, verify: bool) -> (u32, bool) {
         let mut writes = 0u32;
         let mut failed = false;
         for &(reg, value) in self.entries.iter().take(self.count).rev() {
             if io.write32(reg, value).is_ok() {
                 writes += 1;
+                if verify && !matches!(io.read32(reg), Ok(actual) if actual == value) {
+                    failed = true;
+                }
             } else {
                 failed = true;
             }
@@ -188,8 +191,8 @@ pub fn apply_blcg_slcg<I: RegisterIo>(io: &mut I, mode: CgMode, saved: &mut CgSa
 /// Restores the recorded SLCG registers to their `second` (disabled) values, then the recorded
 /// BLCG originals, each in reverse write order. Returns `(writes, failed)`.
 pub fn restore_blcg_slcg<I: RegisterIo>(io: &mut I, saved: &CgSaved) -> (u32, bool) {
-    let (slcg_writes, slcg_failed) = saved.slcg.restore(io);
-    let (blcg_writes, blcg_failed) = saved.blcg.restore(io);
+    let (slcg_writes, slcg_failed) = saved.slcg.restore(io, false);
+    let (blcg_writes, blcg_failed) = saved.blcg.restore(io, true);
     (slcg_writes + blcg_writes, slcg_failed || blcg_failed)
 }
 
@@ -206,6 +209,8 @@ mod tests {
         writes: Vec<(u32, u32)>,
         reads: Vec<u32>,
         fail_writes: BTreeSet<u32>,
+        ignore_write: Option<u32>,
+        fail_read: Option<u32>,
     }
 
     impl MockIo {
@@ -215,6 +220,8 @@ mod tests {
                 writes: Vec::new(),
                 reads: Vec::new(),
                 fail_writes: BTreeSet::new(),
+                ignore_write: None,
+                fail_read: None,
             }
         }
     }
@@ -222,6 +229,9 @@ mod tests {
     impl RegisterIo for MockIo {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             self.reads.push(offset);
+            if self.fail_read == Some(offset) {
+                return Err(NvStatus(0x40));
+            }
             Ok(*self.regs.get(&offset).unwrap_or(&baseline(offset)))
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
@@ -229,7 +239,9 @@ mod tests {
                 return Err(NvStatus(0x40));
             }
             self.writes.push((offset, value));
-            self.regs.insert(offset, value);
+            if self.ignore_write != Some(offset) {
+                self.regs.insert(offset, value);
+            }
             Ok(())
         }
     }
@@ -262,7 +274,11 @@ mod tests {
                 }
             }
         }
-        let restore = slcg.into_iter().rev().chain(blcg.into_iter().rev()).collect();
+        let restore = slcg
+            .into_iter()
+            .rev()
+            .chain(blcg.into_iter().rev())
+            .collect();
         (apply, restore)
     }
 
@@ -345,6 +361,25 @@ mod tests {
         let result = restore_blcg_slcg(&mut io, &saved);
         assert_eq!(result, (restore.len() as u32, false));
         assert_eq!(io.writes, restore);
+    }
+
+    #[test]
+    fn blcg_readback_failures_do_not_stop_the_remaining_restores() {
+        let mut saved = CgSaved::zeroed();
+        saved.blcg.count = 2;
+        saved.blcg.entries[0] = (0x1c00, 0x77);
+        saved.blcg.entries[1] = (0x104f24, 0x88);
+
+        for dropped in [true, false] {
+            let mut io = MockIo::new();
+            if dropped {
+                io.ignore_write = Some(0x104f24);
+            } else {
+                io.fail_read = Some(0x104f24);
+            }
+            assert_eq!(restore_blcg_slcg(&mut io, &saved), (2, true));
+            assert_eq!(io.regs[&0x1c00], 0x77);
+        }
     }
 
     #[test]
