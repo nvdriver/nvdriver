@@ -674,6 +674,12 @@ mod pmu_pmgr {
 
 mod rmapi_node {
     use super::*;
+    thread_local! {
+        pub static HBM: Cell<u8> = const { Cell::new(0) };
+    }
+    pub fn publish_hbm_temperature(_: u32, celsius: u8) {
+        HBM.set(celsius);
+    }
     pub fn vbios_memory_power_policy(rom: &[u8]) -> Option<nv_rs_core::gpu::thermal_power::ThermalPowerPolicy> {
         use nv_rs_core::rmapi::nvml_ctrl::{VbiosThermalPolicy, read_prom_vbios_thermal_policy_into};
         let mut policy = VbiosThermalPolicy::EMPTY;
@@ -904,6 +910,7 @@ struct PmuIo<'a, 'b> {
     rail_set_posts: Vec<u8>,
     rail_set_mode: Option<(usize, Mode)>,
     /// The reply mode of one THERM or FAN command, by class. FAN_LOAD has its load byte there.
+    hbm_reading: u8,
     therm_set_mode: Option<(u8, Mode)>,
     /// The reply mode of one PERF command, by its class and copy-out bytes.
     perf_mode: Option<([u8; 2], Mode)>,
@@ -1039,6 +1046,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             posts: Vec::new(),
             rail_set_posts: Vec::new(),
             rail_set_mode: None,
+            hbm_reading: 0,
             therm_set_mode: None,
             perf_mode: None,
             interrupt_passes: 0,
@@ -1165,6 +1173,13 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             self.rail_reads.push((off, out.len()));
         }
         out.copy_from_slice(&self.surface[off as usize..][..out.len()]);
+        use nv_rs_core::gpu::gv100_hbm_therm as h;
+        if off >= h::STATUS_START && off < h::STATUS_OFFSET + h::STATUS_BYTES
+            && out.len() == h::STATUS_ENTRY
+        {
+            out[0] = 1;
+            out[13] = self.hbm_reading;
+        }
         Ok(())
     }
 
@@ -3969,6 +3984,49 @@ fn a_therm_group_that_cannot_be_staged_ends_the_fan_start() {
         assert_eq!(pmu_fan_start_commands(io, 0), (3, 0x86));
         assert!(io.posts.is_empty() && !*io.state.therm_loaded.borrow());
     });
+}
+
+#[test]
+fn hbm_poll_retries_malformed_records_but_stops_on_rpc_failure() {
+    reset_logs();
+    let state = State::default();
+    let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let io = &mut PmuIo::started(&state, &rpc);
+    let mut reader = HbmTherm { running: true };
+    for (reading, expected) in [(55, 55), (126, 0), (57, 57)] {
+        assert!(reader.running);
+        io.hbm_reading = reading;
+        reader.poll(io, 0);
+        assert_eq!(rmapi_node::HBM.get(), expected);
+    }
+    io.mode = Mode::Fw(1);
+    reader.poll(io, 0);
+    assert!(!reader.running);
+    assert_eq!(rmapi_node::HBM.get(), 0);
+}
+
+/// Only a load that reached the PMU takes the memory temperature from the direct reader.
+#[test]
+fn an_hbm_therm_load_reports_whether_the_pmu_was_sent_a_group() {
+    for (name, loaded, staged, mode, want, want_sent, posts) in [
+        ("already loaded", true, true, None, pmu_fbq::INVALID_STATE.0, false, 0),
+        ("not staged", false, false, None, 0x86, false, 0),
+        ("refused", false, true, Some(Mode::Fw(1)), 0x56, true, 1),
+        ("accepted", false, true, None, 0, true, 2),
+    ] {
+        reset_logs();
+        let state = State::default();
+        let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let io = &mut PmuIo::started(&state, &rpc);
+        state.therm_loaded.replace(loaded);
+        if !staged {
+            io.surface.truncate(pmu_volt::SS_OFF_THERM_DEVICE_SET as usize + 4);
+        }
+        io.therm_set_mode = mode.map(|mode| (pmu_volt::CLASS_THERM_DEVICE, mode));
+        let mut sent = false;
+        assert_eq!(runtime_pmu_therm_load(io, 0, Some(&mut sent)).0, want, "{name}");
+        assert_eq!((sent, io.posts.len()), (want_sent, posts), "{name}");
+    }
 }
 
 #[test]

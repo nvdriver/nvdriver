@@ -163,8 +163,19 @@ def extract_tick(source: str) -> str:
         "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, FIXED_UV.get(), 0, *ina3221_loc);\n"
         "let nvlink_ready = NVLINK_READY.get();\n"
         "let gpu_id = nv_rs_pci_gpu_id(io.registers.pci_token());\n"
+        # The HBM2 reader is off by default, so the tick must not poll it here.
+        "struct HbmTherm { running: bool }\n"
+        "impl HbmTherm { fn poll(&mut self, _: &mut PmuIo<'_, '_>, _: u32) { unreachable!() } }\n"
+        "let mut hbm_therm = HbmTherm { running: false };\n"
         + on_host_io(body) + "\n*raised = volt_raised;\n}"
     )
+
+
+def use_host_stubs(body: str) -> str:
+    """The host nv_rs_* stubs are safe functions."""
+    body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?);\s*\};", r"\1;", body, flags=re.S)
+    body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?)\s*\}", r"\1", body, flags=re.S)
+    return body
 
 
 def extract_production(bringup_path: Path) -> str:
@@ -187,8 +198,7 @@ def extract_production(bringup_path: Path) -> str:
         )
         for pacing in ("volt_pacing", "power_pacing"):
             body = body.replace(f"field!(io, {pacing}).due(", f"io.state.{pacing}.borrow().due(")
-        body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?);\s*\};", r"\1;", body, flags=re.S)
-        body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?)\s*\}", r"\1", body, flags=re.S)
+        body = use_host_stubs(body)
         body = body.replace("parts_ptr: *mut Parts<'_>", "parts_ptr: &State")
         if name == "retry_pending_idle_volt_drop":
             body = body.replace("regs: &mut LockedGpuRegisters", "io: &mut PmuIo<'_, '_>")
@@ -281,11 +291,15 @@ def extract_production(bringup_path: Path) -> str:
     start = source.index("impl RuntimeP0State {")
     chunks.append(source[start:source.index("\n}", start) + 2])
     chunks.append(extract_tick(source))
+    start = source.index("    fn sample(", source.index("impl HbmTherm {"))
+    chunks.append("struct HbmTherm { running: bool }\nimpl HbmTherm {\n"
+                  + use_host_stubs(source[start:source.index("\n}", start) + 2]))
     start = source.index("fn runtime_init_tick_aux(")
     startup = source[start:source.index("    let init_power_mw", start)]
     assert startup.index("runtime_hbm_startup(") < startup.index("runtime_clock_notice(io,")
     no_fan = "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum NoFanSession {"
-    for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {", "#[derive(Clone, Copy)]\nstruct ClockNotice {", no_fan):
+    for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {", "#[derive(Clone, Copy)]\nstruct ClockNotice {", no_fan,
+                   "fn stage_therm_entries<"):
         start = source.index(marker)
         chunks.append(source[start:source.index("\n}", start) + 2])
     start = source.index("    if field!(io, fan).is_none() {")

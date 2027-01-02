@@ -3598,6 +3598,12 @@ impl Default for GpuProps {
 }
 
 impl GpuFacts {
+    /// Only a usable stack temperature can back GV100's memory channel.
+    pub(crate) fn gv100_memory_celsius(&self) -> Option<u8> {
+        self.hbm_celsius
+            .filter(|&c| crate::gpu::gv100_hbm_therm::valid(c))
+    }
+
     /// Architecture-appropriate baseline `(base_gpc_khz, boost_gpc_khz, mclk_khz)` defaults
     /// for Pre-GSP families when no live PMU/PLL reading has overridden them (#141).
     /// A zero `mclk_khz` means the memory clock is unknown until a live reading arrives.
@@ -20525,6 +20531,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 gpu.vbios_thermal_device,
                 params,
             ),
+            CMD_THERMAL_CHANNEL_GET_INFO
+                if gpu.is_gv100() && gpu.gv100_memory_celsius().is_none() =>
+            {
+                crate::rmapi::nvml_ctrl::thermal_channel_info_gv100_without_memory(gpu, params)
+            }
             CMD_THERMAL_CHANNEL_GET_INFO => {
                 crate::rmapi::nvml_ctrl::thermal_channel_info_for_gpu(gpu, params)
             }

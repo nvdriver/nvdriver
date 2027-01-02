@@ -5345,6 +5345,31 @@ pub fn thermal_channel_control_for_gpu(
     }
 }
 
+/// 0x2080853a on GV100 without a usable HBM sample: the GV100 answer keeps its GPU channels
+/// and records, and only the memory channel (28) leaves the mask, the primary indices and its record.
+#[inline(never)]
+pub fn thermal_channel_info_gv100_without_memory(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    let rc = thermal_channel_info_for_gpu(gpu, params);
+    if rc != status::OK {
+        return rc;
+    }
+    const MEMORY: u32 = 28;
+    let mask = crate::le::idx::u32(params, 0x004) & !(1 << MEMORY);
+    put(params, 0x004, mask);
+    for primary in &mut params[0x024..0x029] {
+        if *primary == MEMORY as u8 {
+            *primary = 0xff;
+        }
+    }
+    for offset in (0x500..0x528).step_by(4) {
+        put(params, offset, 0);
+    }
+    status::OK
+}
+
 /// 0x2080853a on GP100 (Tesla P100): the GPU_AVG and GPU_MAX channels of the GV100 answer
 /// without its memory channel. Stock 580.178.04 shows "Memory Current Temp" N/A on a Tesla
 /// P100, whose VBIOS thermal channel table names no memory channel (header byte 7 = 0xff)
@@ -5782,7 +5807,9 @@ pub fn thermal_channel_status_gv100(
     // stock divergence SD-5059: the worker samples hotspot and HBM2 independently of the die.
     let die = gpu.known_temp_celsius().map(NvTemp::from_celsius);
     let hotspot = if qualified { gpu.gv100_hotspot } else { die };
-    let memory = gpu.hbm_celsius.map(|t| NvTemp::from_celsius(i32::from(t)));
+    let memory = gpu
+        .gv100_memory_celsius()
+        .map(|t| NvTemp::from_celsius(i32::from(t)));
     let die_channels = !((1 << HOTSPOT) | (1 << MEMORY));
     let available = (if die.is_some() { die_channels } else { 0 })
         | (u32::from(hotspot.is_some()) << HOTSPOT)

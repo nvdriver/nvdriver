@@ -1647,6 +1647,10 @@ static LIVE_POWER_CAP_NS: [core::sync::atomic::AtomicU64; 32] =
 #[cfg(not(nv_rs_edu_guest))]
 static LIVE_HBM_CELSIUS: [core::sync::atomic::AtomicU32; 32] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 32];
+/// Packed PMU sample by clock-state slot. Zero selects the direct reader.
+#[cfg(not(nv_rs_edu_guest))]
+static LIVE_PMU_HBM: [core::sync::atomic::AtomicU64; 32] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 32];
 #[cfg(not(nv_rs_edu_guest))]
 static LIVE_GV100_HOTSPOT: [core::sync::atomic::AtomicU64; 32] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 32];
@@ -2050,6 +2054,20 @@ pub(crate) fn set_live_hbm_celsius(gpu_id: u32, celsius: Option<u8>) {
     });
 }
 
+/// A failed PMU reading still owns the channel until the worker ends.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn publish_hbm_temperature(gpu_id: u32, celsius: u8) {
+    publish_live_state(gpu_id, |index| {
+        let sample = if celsius == 0 {
+            // Reserve zero for an inactive PMU reader, even at clock origin.
+            0x100
+        } else {
+            nv_rs_core::gpu::gv100_hbm_therm::pack(celsius, crate::clock::LinuxClock.monotonic_ns())
+        };
+        LIVE_PMU_HBM[index].store(sample, core::sync::atomic::Ordering::Release);
+    });
+}
+
 /// Publish provider 6 with its deadline and signed SFXP24.8 sample in one atomic word.
 /// The TSENSE range fits in the low 24 bits. A zero word means no sample.
 #[cfg(not(nv_rs_edu_guest))]
@@ -2068,6 +2086,25 @@ pub(crate) fn set_live_gv100_hotspot(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn sync_hbm_temperature(node: &mut Node) {
+    use core::sync::atomic::Ordering;
+    for (index, key) in LIVE_CLOCK_STATE_GPU_IDS.iter().enumerate() {
+        let gpu_id = key.load();
+        if gpu_id == u32::MAX {
+            continue;
+        }
+        // Load the sample before reading the clock: a sample published after the
+        // clock read would otherwise look like it lies in the future.
+        let sample = LIVE_PMU_HBM[index].load(Ordering::Acquire);
+        if sample != 0 && let Some(f) = node.gpus.facts_mut(gpu_id) {
+            let now = crate::clock::LinuxClock.monotonic_ns();
+            let celsius = nv_rs_core::gpu::gv100_hbm_therm::fresh(sample, now);
+            f.hbm_celsius = (celsius != 0).then_some(celsius);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 fn live_gv100_hotspot(gpu_id: u32) -> Option<nv_rs_core::gpu::thermal_power::NvTemp> {
     let index = nv_rs_core::gpu::telemetry_validity::find_gpu_slot(&LIVE_CLOCK_STATE_GPU_IDS, gpu_id)?;
     let word = LIVE_GV100_HOTSPOT[index].load(core::sync::atomic::Ordering::Acquire);
@@ -2079,6 +2116,9 @@ fn live_gv100_hotspot(gpu_id: u32) -> Option<nv_rs_core::gpu::thermal_power::NvT
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn end_live_state(gpu_id: u32) {
     set_live_clock_state(gpu_id, false, 0);
+    publish_live_state(gpu_id, |index| {
+        LIVE_PMU_HBM[index].store(0, core::sync::atomic::Ordering::Release);
+    });
     set_live_hbm_celsius(gpu_id, None);
     set_live_gv100_hotspot(gpu_id, 0, None);
 }
@@ -2095,6 +2135,7 @@ fn release_live_state(gpu_id: u32) {
         LIVE_CLOCK_STATE_VALUES[index].store(0, Ordering::Release);
         LIVE_POWER_CAP_NS[index].store(0, Ordering::Release);
         LIVE_HBM_CELSIUS[index].store(0, Ordering::Release);
+        LIVE_PMU_HBM[index].store(0, Ordering::Release);
         LIVE_GV100_HOTSPOT[index].store(0, Ordering::Release);
         LIVE_ENERGY_MJ[index].store(0, Ordering::Release);
         LIVE_CLOCK_STATE_GPU_IDS[index].clear();
@@ -2273,6 +2314,7 @@ fn no_request_sees_an_old_memory_temperature() {
         // SAFETY: the test owns the node.
         let node = unsafe { &mut *test_node.node };
         sync_live_clock_state(node);
+        sync_hbm_temperature(node);
         [a, b].map(|gpu_id| node.gpus.facts(gpu_id).unwrap().hbm_celsius)
     };
     assert_eq!(seen(), [None, None]);
@@ -2284,6 +2326,10 @@ fn no_request_sees_an_old_memory_temperature() {
     set_live_hbm_celsius(a, None);
     assert_eq!(seen(), [None, Some(0)]);
     set_live_hbm_celsius(a, Some(64));
+    publish_hbm_temperature(a, 55);
+    assert_eq!(seen(), [Some(55), Some(0)]);
+    publish_hbm_temperature(a, 0);
+    assert_eq!(seen(), [None, Some(0)]);
     end_live_state(a);
     assert_eq!(seen(), [None, Some(0)]);
     end_live_state(b);
@@ -23441,6 +23487,17 @@ unsafe fn execute(
         sync_live_fan_state(&mut *node);
         ptr::write(build_major, 0);
         let top = block(top, top_length);
+        #[cfg(not(nv_rs_edu_guest))]
+        if escape == nv_rs_core::rmapi::escape::RM_CONTROL
+            && top.len() >= 32
+            && matches!(
+                nv_rs_core::le::idx::u32(top, 8),
+                nv_rs_core::rmapi::gpu::CMD_THERMAL_CHANNEL_GET_INFO
+                    | nv_rs_core::rmapi::gpu::CMD_THERMAL_CHANNEL_GET_STATUS
+            )
+        {
+            sync_hbm_temperature(&mut *node);
+        }
         #[cfg(not(nv_rs_edu_guest))]
         let caller_pid = nv_rs_os_tgid();
         #[cfg(nv_rs_edu_guest)]

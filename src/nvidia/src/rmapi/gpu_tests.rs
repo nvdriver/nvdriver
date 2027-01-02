@@ -11119,7 +11119,7 @@ fn gv100_pcie_thermal_channel_one_uses_the_signed_provider_sample() {
         (0, fractional, None, 2, 2),
         (0, fractional, None, 3, 2),
         (-1, Some(NvTemp(0)), Some(55), HBM | 7, HBM | 2),
-        (0, None, Some(0), HBM | 3, HBM),
+        (0, None, Some(0), HBM | 3, 0),
         (0, None, None, 3, 0),
         (0, fractional, Some(55), 1, 0),
         (0, None, Some(55), 2, 0),
@@ -23491,10 +23491,6 @@ fn gp100_thermal_event_temp_uses_captured_registers_and_falls_back() {
     }
 }
 
-/// GP100: stock 580.178.04 shows "GPU Max Operating Temp", "Memory Max Operating Temp" and
-/// "Memory Current Temp" N/A on a Tesla P100 [O]. The thermal policy controls (0x2080852a,
-/// 0x2080852c) are not supported and the channel info (0x2080853a) lists GPU_AVG and GPU_MAX
-/// only. GV100 keeps its tables and its memory channel.
 /// Stock 580.196.11 on a Tesla M10 (GM107, `10de:13bd`) answers `0x2080853a` with these words.
 #[test]
 fn gm107_thermal_channels_cover_the_range_of_stocks_maxwell_sensor() {
@@ -23575,8 +23571,12 @@ fn gm107_thermal_channels_cover_the_range_of_stocks_maxwell_sensor() {
     assert_eq!([word(&p4, 0x038), word(&p4, 0x03c)], [0xffff_d800, 0x8700]);
 }
 
+/// GP100: stock 580.178.04 shows "GPU Max Operating Temp", "Memory Max Operating Temp" and
+/// "Memory Current Temp" N/A on a Tesla P100 [O]. The thermal policy controls (0x2080852a,
+/// 0x2080852c) are not supported and the channel info (0x2080853a) lists GPU_AVG and GPU_MAX
+/// only. GV100 keeps the thermal policy and reports HBM only with a sample.
 #[test]
-fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
+fn gp100_thermal_has_no_policy_and_gv100_requires_hbm_sample() {
     let mut p100 = Gp100Subdevice::new();
     let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
     for (cmd, size) in [(0x2080_852a, 1784), (0x2080_852c, 1440)] {
@@ -23617,8 +23617,44 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert_eq!(word(&p100_status, 0x02c), 37 << 8);
     let mut params = std::vec![0u8; 1456];
     assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x004), 0x3);
+    assert_eq!(params[0x027], 0xff);
+    assert_eq!(word(&params, 0x038), 0xffff_d800);
+    assert_eq!(word(&params, 0x500), 0);
+    v100.facts().set_temp_celsius(Some(52));
+    let mut values = std::vec![0u8; 1832];
+    crate::le::set::u32(&mut values, 4, 0x1000_0000);
+    assert_eq!(
+        v100.control(0x2080_853b, &mut values),
+        status::NOT_SUPPORTED.0
+    );
+    v100.facts().hbm_celsius = Some(57);
+    assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
     assert_eq!(word(&params, 0x004), 0x1000_0003);
     assert_eq!(params[0x027], 0x1c);
+    crate::le::set::u32(&mut values, 4, 0x1000_0003);
+    assert_eq!(v100.control(0x2080_853b, &mut values), status::OK.0);
+    assert_eq!(word(&values, 0x2c), 52 << 8);
+    assert_eq!(word(&values, 0x64c), 57 << 8);
+    v100.facts().hbm_celsius = None;
+    assert_eq!(v100.control(0x2080_853b, &mut values), status::OK.0);
+    assert_eq!(word(&values, 4), 3);
+    assert_eq!(word(&values, 0x64c), 0);
+    // A missing core sample must not make a valid HBM-only query fail.
+    v100.facts().set_temp_celsius(None);
+    v100.facts().hbm_celsius = Some(61);
+    crate::le::set::u32(&mut values, 4, 0x1000_0000);
+    assert_eq!(v100.control(0x2080_853b, &mut values), status::OK.0);
+    assert_eq!(word(&values, 4), 0x1000_0000);
+    assert_eq!(word(&values, 0x2c), 0);
+    assert_eq!(word(&values, 0x64c), 61 << 8);
+    v100.facts().hbm_celsius = Some(126);
+    assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(params[0x027], 0xff);
+    assert_eq!(
+        v100.control(0x2080_853b, &mut values),
+        status::NOT_SUPPORTED.0
+    );
 
     // GV100 keeps the 13-device fallback on 0x20808536, while Tesla P4 (GP104) with
     // a decoded VBIOS thermal device table reports device_mask = 0x1 (GPU_SCI).

@@ -778,6 +778,12 @@ static bool v100_pmu_volt = true;
 module_param(v100_pmu_volt, bool, 0444);
 MODULE_PARM_DESC(v100_pmu_volt, "GV100: enable automatic PMU VOLT dynamic V/F scaling from VBIOS tables (default 1; 0 disables automatic V/F selection, keeping boot rail & 1290 MHz cap unless explicit v100_p0_volt_uv override is set, #543/#853)");
 bool nv_rs_v100_pmu_volt(void) { return v100_pmu_volt; }
+
+static bool v100_hbm_temperature;
+module_param(v100_hbm_temperature, bool, 0444);
+MODULE_PARM_DESC(v100_hbm_temperature, "GV100: sample V100-SXM2-16GB HBM2 via PMU THERM (default off, requires PMU board power and v100_pmu_volt=0, no voltage override)");
+bool nv_rs_v100_hbm_temperature(void) { return v100_hbm_temperature; }
+
 static bool v100_fan_control = true;
 module_param(v100_fan_control, bool, 0444);
 MODULE_PARM_DESC(v100_fan_control, "GV100 with a fan: let the PMU drive the fan by the card's own VBIOS curve (default 1; 0 sends no fan command: the fan keeps the speed it had at the first open until the driver gives it back)");

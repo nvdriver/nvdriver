@@ -76,6 +76,29 @@ options nvidia_rs pci_target=* runtime_engines=1 v100_hbm_ndiv=82
 
 ---
 
+## HBM2 temperature on V100-SXM2-16GB
+
+GV100 normally uses the direct stack readings collected for memory power
+limiting. The experimental PMU reader defaults to off. When active, it
+supplies channel 28 only while a verified PMU sample is fresh. It was
+tested on one `10de:1db1` with 16 active FB partitions and a working PMU
+board power path, using the 580.178.04 firmware.
+
+Use `v100_hbm_temperature=1` with `v100_pmu_volt=0`, `v100_power_balance=0`
+and no `v100_p0_volt_uv` override. This leaves the voltage rail at boot
+settings and keeps the voltage controller from owning the THERM groups.
+The PMU reader also requires that fan setup has left the THERM groups free.
+Otherwise the direct stack readings stay in use.
+It does not require any HBM clock override. Check with
+`nvidia-smi --query-gpu=temperature.gpu,temperature.memory --format=csv`.
+
+The runtime worker polls four stacks and the firmware maximum at about
+1 Hz. Channel 28 reports the maximum only when all five readings validate
+and agree. A mismatch suppresses the sample. A failed command stops
+polling for this session. Missing samples expire after three seconds.
+Software that caches the channel list may need to reopen NVML.
+The value is for monitoring and does not add a thermal shutdown policy.
+
 ## Sibling `GV100` Cards & Remaining Items
 
 **Diagnosing newer CUDA on Volta ([#129](https://github.com/nvdriver/nvdriver/issues/129)):**
