@@ -28,6 +28,53 @@ import tempfile
 STEADY = 0.005   # readings within 0.5 % of each other count as one clock
 
 
+def csv_rows(path, stream, header):
+    at_boundary = True
+    physical_line = 0
+
+    def data_lines():
+        nonlocal at_boundary, physical_line
+        for physical_line, line in enumerate(stream, 1):
+            if at_boundary:
+                if not line.strip("\r\n"):
+                    continue
+                if line.startswith("#"):
+                    line = line.rstrip("\r\n")
+                    if line.startswith("# label="):
+                        header.setdefault("label", line[8:])
+                        continue
+                    if line.startswith("# gpu="):      # the GPU name has spaces
+                        header.setdefault("gpu", line[6:].split(" compute_capability=")[0])
+                    if line.startswith("# "):
+                        for item in line[2:].split():
+                            key, sep, value = item.partition("=")
+                            if key == "reps" and sep and key not in header:
+                                try:
+                                    repetitions = int(value)
+                                except ValueError as exc:
+                                    raise ValueError(
+                                        f"{path}: invalid reps={value!r}; expected a positive integer") from exc
+                                if repetitions < 1:
+                                    raise ValueError(f"{path}: invalid reps={value!r}; expected a positive integer")
+                            if sep:
+                                header.setdefault(key, value)
+                    continue
+            at_boundary = False
+            yield line
+
+    lines = data_lines()
+    try:
+        fields = next(csv.reader(lines, strict=True), [])  # Read the header as its own record.
+        if len(fields) != len(set(fields)):
+            raise ValueError(f"{path}: duplicate CSV column names")
+        at_boundary = True
+        for row in csv.DictReader(lines, fieldnames=fields, strict=True):
+            at_boundary = True
+            yield row
+    except csv.Error as error:
+        raise csv.Error(f"{path}:{physical_line}: {error}") from error
+
+
 def positive_midpoint(a, b):
     # Split only on overflow so tiny inputs retain normal rounding.
     total = a + b
@@ -43,33 +90,14 @@ def positive_median(values):
 def load(path):
     """(header, {(span, stride): median}, {(span, stride): spread}) for the sweep section."""
     header, samples = {}, {}
-    repetitions = None
     seen = {}
-    with open(path, newline="") as stream:
-        lines = [line.rstrip("\r\n") for line in stream]
-    for line in lines:
-        if line.startswith("# label="):
-            header.setdefault("label", line[8:])
-            continue
-        if line.startswith("# gpu="):      # the GPU name has spaces
-            header.setdefault("gpu", line[6:].split(" compute_capability=")[0])
-        if line.startswith("# "):
-            for item in line[2:].split():
-                key, sep, value = item.partition("=")
-                if key == "reps" and sep and key not in header:
-                    try:
-                        repetitions = int(value)
-                    except ValueError as exc:
-                        raise ValueError(f"{path}: invalid reps={value!r}; expected a positive integer") from exc
-                    if repetitions < 1:
-                        raise ValueError(f"{path}: invalid reps={value!r}; expected a positive integer")
-                if sep:
-                    header.setdefault(key, value)
-    fields = next(csv.reader(line for line in lines if line and not line.startswith("#")), [])
-    if len(fields) != len(set(fields)):
-        raise ValueError(f"{path}: duplicate CSV column names")
-    data = [line for line in lines if line and not line.startswith("#")]
-    for row in csv.DictReader(data):
+    try:
+        with open(path, encoding="utf-8", newline="") as stream:
+            rows = list(csv_rows(path, stream, header))
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: invalid UTF-8: {error}") from error
+    repetitions = int(header["reps"]) if "reps" in header else None   # checked by csv_rows()
+    for row in rows:
         if row.get("section") != "sweep":
             continue
         span_field = (row.get("span_bytes") or "").strip()
@@ -197,7 +225,7 @@ def main(argv=None):
             return 2
     try:
         (ha, ma, sa), (hb, mb, sb) = load(args.a), load(args.b)
-    except (OSError, ValueError, KeyError, TypeError) as error:   # unreadable, or not a sweep CSV
+    except (OSError, ValueError, KeyError, TypeError, csv.Error) as error:   # unreadable, or not a sweep CSV
         print(f"error: {error}", file=sys.stderr)
         return 2
     if set(ma) != set(mb):
