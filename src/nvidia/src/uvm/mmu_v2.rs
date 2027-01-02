@@ -480,8 +480,8 @@ mod tests {
             .0;
         assert!(map.contains("backing.gpu_cacheable"));
         assert!(ptes.contains("backing.gpu_cacheable"));
-        assert!(map.contains("cached &= backing.allows_cache_on(tree.gpu_id)"));
-        assert!(ptes.contains("cached &= backing.allows_cache_on(vas_gpu_id)"));
+        assert!(map.contains("cached = cached && backing.allows_cache_on(tree.gpu_id)"));
+        assert!(ptes.contains("cached = cached && backing.allows_cache_on(vas_gpu_id)"));
     }
 
     #[test]
@@ -498,11 +498,7 @@ mod tests {
                         eligible && (policy == 2 || (default && policy != 1)),
                     );
                     assert!(!user_page_cache_allowed(
-                        owner,
-                        target,
-                        default,
-                        3,
-                        &mut NoOs,
+                        owner, target, default, 3, &mut NoOs,
                     ));
                 }
             }

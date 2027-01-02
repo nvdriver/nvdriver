@@ -8276,6 +8276,15 @@ pub struct SemaphoreSurfaceEntry {
     pub is_64bit: bool,
 }
 
+impl SemaphoreSurfaceEntry {
+    pub(super) fn has_pending_pages(&self, pending: &mut impl FnMut(u32, Backing) -> bool) -> bool {
+        pending(self.sem_gpu, self.sem_backing)
+            || self
+                .max_backing
+                .is_some_and(|backing| pending(self.max_gpu, backing))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CapSession {
     client: u32,
@@ -15455,6 +15464,29 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 && (dma_record_matches_space(rec, gpu, space_pdb, space_id)
                     || (rec.client != 0 && rec.client == client && rec.dma == dma))
         })
+    }
+
+    pub(super) fn has_pending_client_pages(
+        &self,
+        owns: impl Fn(u32) -> bool,
+        pending: &mut impl FnMut(u32, Backing) -> bool,
+    ) -> bool {
+        self.memory
+            .objects
+            .iter()
+            .flatten()
+            .any(|obj| owns(obj.client) && pending(obj.gpu, obj.backing))
+            || self
+                .sem_surfs
+                .iter()
+                .flatten()
+                .any(|sem| owns(sem.client) && sem.has_pending_pages(pending))
+            || self.dma_maps.iter().flatten().any(|rec| {
+                owns(rec.client)
+                    && rec
+                        .phys_backing
+                        .is_some_and(|backing| pending(rec.phys_gpu, backing))
+            })
     }
 
     pub(super) fn retire_user_page_cache<'a>(

@@ -7543,23 +7543,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         os: &mut dyn OsMemory,
         pending: impl Fn(u32) -> bool,
     ) -> bool {
-        self.exports.slots.iter().flatten().any(|slot| {
-            if slot.fd_owner != owner {
-                return false;
-            }
-            let Some(obj) = slot.mem.as_ref() else {
-                return false;
-            };
+        let mut needs_writeback = |gpu, backing| {
             let Backing::UserPages {
                 pages,
                 gpu_cacheable,
                 ..
-            } = obj.backing
+            } = backing
             else {
                 return false;
             };
-            pending(obj.gpu) && (gpu_cacheable || os.user_page_cache_override(pages, None))
-        })
+            pending(gpu) && (gpu_cacheable || os.user_page_cache_override(pages, None))
+        };
+        let exports_pending = self.exports.slots.iter().flatten().any(|slot| {
+            slot.fd_owner == owner
+                && (slot.mem.is_some_and(|obj| needs_writeback(obj.gpu, obj.backing))
+                    || slot
+                        .sem_surf
+                        .is_some_and(|sem| sem.has_pending_pages(&mut needs_writeback)))
+        });
+        exports_pending
+            || self.classes.has_pending_client_pages(
+                |client| self.server.client_owner(client) == Some(owner),
+                &mut needs_writeback,
+            )
     }
 
     /// The file `owner` (of either node kind) was closed: its clients are freed.
@@ -10254,6 +10260,9 @@ mod version_negotiation_tests {
             panic!()
         };
         assert!(gpu_cacheable);
+        let owner = node.server.client_owner(obj.client).unwrap();
+        assert!(node.has_pending_user_page_export(owner, &mut os, |id| id == obj.gpu));
+        assert!(!node.has_pending_user_page_export(owner, &mut os, |_| false));
         // MAP_MEMORY_DMA 0x110 inherits the allocation default.
         for (flags, volatile) in [(0x110, false), (0x40110, true), (0x20110, false)] {
             let mut attrs = |gpu| {
@@ -10636,6 +10645,26 @@ mod version_negotiation_tests {
         let owner = os.export_owner;
         assert!(node.has_pending_user_page_export(owner, &mut os, |id| id == gpu));
         assert!(!node.has_pending_user_page_export(owner, &mut os, |_| false));
+        let mut surface = node.exports.slots[slot].unwrap();
+        let max = surface.mem.take().unwrap();
+        surface.sem_surf = Some(crate::rmapi::gpu::SemaphoreSurfaceEntry {
+            client: max.client,
+            handle: max.handle,
+            semsurf_id: 1,
+            sem_gpu: gpu + 1,
+            sem_size: max.size,
+            sem_backing: max.backing,
+            max_gpu: gpu,
+            max_size: max.size,
+            max_backing: Some(max.backing),
+            same_as_sem: false,
+            is_64bit: true,
+        });
+        let saved = node.exports.slots[slot].replace(surface);
+        assert!(node.has_pending_user_page_export(owner, &mut os, |id| id == gpu));
+        assert!(!node.has_pending_user_page_export(owner + 1, &mut os, |id| id == gpu));
+        node.exports.slots[slot] = saved;
+
         let mut attempts = 0;
         for success in [false, true] {
             node.retire_user_page_cache(gpu, &mut os, || {
