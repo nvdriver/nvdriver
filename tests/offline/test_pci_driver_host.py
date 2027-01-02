@@ -43,6 +43,7 @@ from pci_driver_param_mocks import (
     MOCK_KERNEL_H,
     MOCK_PARAM_CB,
     MOCK_SYSFS_H,
+    parse_mode_param_source,
 )
 
 NVIDIA_DIR = ROOT / "kernel-open/nvidia"
@@ -328,6 +329,7 @@ HARNESS_C = r"""
 #include <stdlib.h>
 #include <string.h>
 
+#include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/list.h>
@@ -1658,7 +1660,7 @@ class PciDriverHostTests(unittest.TestCase):
             )
             (td / "binding_status.h").write_text(MOCK_BINDING_STATUS_H, encoding="utf-8")
             harness = td / "harness.c"
-            harness.write_text(HARNESS_C, encoding="utf-8")
+            harness.write_text(HARNESS_C + "\n" + parse_mode_param_source(), encoding="utf-8")
             binary = td / "pci_driver_host_test"
             cmd = [
                 *compiler,
