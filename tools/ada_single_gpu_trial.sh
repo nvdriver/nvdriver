@@ -46,6 +46,13 @@
 # draw on the GPU, no image on the screen. It needs the system's Vulkan loader and a few X client libraries (`prepare` names a missing one); the NVIDIA Vulkan
 # libraries come from the extracted 580 package. nvidia_rs_drm is loaded with modeset=0, so nothing drives the display.
 #
+# OVERCLOCK=1 (driver profiles only; set it for both `prepare` and `run`) then raises the clock offsets in the steps of
+# OC_STEPS (CORE:MEMORY in the units of NVML, where a memory offset of 1000 is +500 MHz), through the module's
+# gpc_clk_offset_mhz and mem_clk_offset_mhz. At every step tools/clock_offset_check.py reads the offsets back through
+# NVML and compares results and video memory with the reference `prepare` made on the installed driver. The first
+# difference ends the series. The offsets go back to 0 at the end. tools/vm/tensor_fp32_bench.py runs before it and
+# tools/nvenc_sessions.sh (simultaneous encodes) after it.
+#
 # result=pass in summary.txt means every step completed; it is no parity verdict (the stock reference results
 # are kept beside the run, in RUN/reference, for comparing afterwards).
 # The kernel log is streamed to disk the whole time. After every step: taint and stuck-task check; a
@@ -178,7 +185,11 @@ FWPROF_DIR=$FW_ROOT/nvidia/$TRIAL_REL
 FWPROF_NAMES="gsp_ga10x.bin ucodes_ga10x.bin"
 # Step budgets in seconds (the watchdog adds 60 s of grace to each).
 B_INSMOD=180 B_NODES=60 B_FIRST_OPEN=240 B_SMI=120 B_FB_STATS=60 B_CUDA_BASIC=180 B_PARITY=900 B_PERF=600 PERF_RUNS=3 B_VULKAN=120 B_MODPROBE=60
+B_TENSOR=60 B_OC_SET=30 B_OC=150 B_NVENC=150 NVENC_STREAMS=16
 VULKAN=${VULKAN:-0}
+OVERCLOCK=${OVERCLOCK:-0}
+OC_STEPS=${OC_STEPS:-60:0 120:0 120:500 120:1000}
+OC_ACTIVE=0   # 1 from the first raised clock offset until 0:0 was read back
 VULKAN_MODULES="nvidia_rs_modeset nvidia_rs_drm"
 VULKAN_LIBS="libGLX_nvidia libnvidia-glcore libnvidia-glsi libnvidia-glvkspirv libnvidia-gpucomp libnvidia-tls libEGL_nvidia libnvidia-eglcore"
 # the system libraries the NVIDIA Vulkan ICD needs even without a display; a server install lacks some of them
@@ -192,6 +203,18 @@ BASE=${NVRS_BASE:-$OWNER_HOME/nvdriver-baseline}
 export NVRS_BASE=$BASE   # children (__ns, __watchdog) must resolve the same paths
 PREP=$BASE/nvrs-ada
 CONF=$PREP/config
+
+# OC_STEPS: words of CORE:MEMORY, no more than +200 core and +2000 memory (+1000 MHz). A typo must not become a large offset.
+oc_steps_valid() { # oc_steps_valid STEPS
+    local s n=0
+    IFS=$' \t\n' read -r -d '' -a OC_LIST < <(printf '%s\0' "$1") || return 1
+    for s in "${OC_LIST[@]}"; do
+        [[ "$s" =~ ^(0|[1-9][0-9]{0,3}):(0|[1-9][0-9]{0,3})$ ]] || return 1
+        [ "${BASH_REMATCH[1]}" -le 200 ] && [ "${BASH_REMATCH[2]}" -le 2000 ] || return 1
+        n=$((n + 1))
+    done
+    [ "$n" -gt 0 ]
+}
 
 log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { printf 'ABORT: %s\n' "$*" >&2; exit 1; }
@@ -209,7 +232,8 @@ sha_of() { # sha_of FILE: its SHA-256; fails, and prints nothing, unless sha256s
 ref_release() { head -n 1 /proc/driver/nvidia/version 2>/dev/null | grep -oE '[[:space:]][0-9]+\.[0-9]+(\.[0-9]+)?([[:space:]]|$)' | head -n 1 | tr -d '[:space:]'; }
 REF_FILES="reference-parity.json reference-parity.err reference-perf.jsonl reference-perf.err reference-fb-stats.json
     reference-fb-stats.err reference-capture-cuda-basic.jsonl reference-cuda-basic.out reference-capture-smi-q.jsonl
-    reference-smi-q.out"
+    reference-smi-q.out reference-clock-check.json reference-clock-check.err reference-tensor.json reference-tensor.err
+    reference-nvenc.out"
 sha_ok() { local sum; [ -f "$1" ] && sum=$(sha_of "$1") && [ "$sum" = "$2" ]; }
 module_sums() { # the config lines with the SHA-256 of each module in PREP; fails when one cannot be hashed
     local m key sum
@@ -496,6 +520,7 @@ worst_case_minutes() {
     [ "${SKIP_PERF:-0}" = 1 ] || s=$(( s + PERF_RUNS * (B_PERF + 70) ))
     if [ "$TRIAL_FORM" != 580 ]; then
         s=$(( s + B_FB_STATS + 70 ))
+        [ "${OVERCLOCK:-0}" != 1 ] || s=$(( s + B_TENSOR + B_NVENC + 2 * 70 + (${#OC_LIST[@]} + 2) * (B_OC_SET + B_OC + 2 * 70) ))
     elif [ "$VULKAN" = 1 ]; then
         s=$(( s + $(vulkan_deps "$PREP" | wc -l) * (B_MODPROBE + 70) + 2 * (B_INSMOD + 70) + B_VULKAN + 70 ))
     fi
@@ -533,6 +558,12 @@ ref_check() { # ref_check WHAT RC
 }
 
 # ---------------------------------------------------------------------------------------------
+# One prepare per directory (fd 8, held until it exits): the config must not record another one's files.
+prepare_lock() {
+    command -v flock > /dev/null || die "flock (util-linux) is required"
+    exec 8> "$PREP/.prepare.lock" && flock -n 8 || die "another prepare is running in $PREP"
+}
+
 prepare() {
     [ "$(id -u)" != 0 ] || die "run prepare as your normal user; it calls sudo only to add firmware files"
     local t
@@ -541,6 +572,10 @@ prepare() {
         command -v "$t" >/dev/null 2>&1 || die "missing tool: $t"
     done
     mkdir -p "$PREP" || die "cannot create $PREP"
+    prepare_lock
+    if [ "$OVERCLOCK" = 1 ]; then
+        oc_steps_valid "$OC_STEPS" || die "OC_STEPS='$OC_STEPS' is not a list of CORE:MEMORY offsets up to 200:2000"
+    fi
     # the config is what `run` trusts: none of an earlier prepare may stay valid for this one's module or references
     rm -f "$CONF"
 
@@ -627,7 +662,7 @@ prepare() {
             nvidia-cusparse-cu12 nvidia-nvjitlink-cu12 nvidia-cuda-nvrtc-cu12 || die "pip install of the CUDA 12 libraries failed"
         mv "$PREP/cu12libs.tmp" "$PREP/cu12libs" && touch "$PREP/cu12libs/.ok"
     fi
-    if [ "${SKIP_PERF:-0}" != 1 ] && [ ! -f "$PREP/venv-cu128/.ok" ]; then
+    if { [ "${SKIP_PERF:-0}" != 1 ] || [ "$OVERCLOCK" = 1 ]; } && [ ! -f "$PREP/venv-cu128/.ok" ]; then
         # 580.178.04 supports CUDA <= 13.0, so the benchmark needs a CUDA 12.8 build of PyTorch.
         # Only the cu128 index (it also hosts torch's dependencies): a second index could win
         # with a newer non-cu128 build.
@@ -717,15 +752,37 @@ prepare() {
         done
     fi
 
+    if [ "$OVERCLOCK" = 1 ]; then
+        # the results every clock offset step is compared with, so they have to be right: at offset 0, no failure
+        timeout -k 10 "$B_OC" "$PREP/venv-cu128/bin/python" -W ignore "$REPO/tools/clock_offset_check.py" --core 0 --mem 0 \
+            > "$PREP/reference-clock-check.json" 2> "$PREP/reference-clock-check.err"
+        rc=$?
+        ref_check "clock offset check" "$rc"
+        [ "$rc" -eq 0 ] || die "the clock offset check failed on the installed driver (rc $rc, see $PREP/reference-clock-check.json): it needs offsets of 0 and correct results"
+        timeout -k 10 "$B_TENSOR" python3 "$REPO/tools/vm/tensor_fp32_bench.py" > "$PREP/reference-tensor.json" 2> "$PREP/reference-tensor.err"
+        rc=$?; [ "$rc" -eq 0 ] || log "WARN: reference tensor benchmark failed (rc $rc)"
+        ref_check "tensor benchmark" "$rc"
+        rm -rf "${PREP:?}/nvenc"
+        timeout -k 10 "$B_NVENC" bash "$REPO/tools/nvenc_sessions.sh" "$NVENC_STREAMS" "$PREP/nvenc" > "$PREP/reference-nvenc.out" 2>&1
+        rc=$?; [ "$rc" -eq 0 ] || log "WARN: reference encodes failed (rc $rc)"
+        ref_check "simultaneous encodes" "$rc"
+        log "$(tail -n 1 "$PREP/reference-nvenc.out")"
+    fi
+
     local prepared_key
     prepared_key=$(gate_key) || die "cannot identify the prepared source tree"
-    local sums
+    local sums clock_sum
     sums=$(module_sums) || die "cannot hash the modules in $PREP"
+    if [ "$OVERCLOCK" = 1 ]; then
+        clock_sum=$(sha_of "$PREP/reference-clock-check.json") || die "cannot hash $PREP/reference-clock-check.json"
+    fi
     {
         echo "KREL=$krel"
         echo "BDF=$bdf"
         echo "DEVID=$devid"
         echo "$sums"
+        # only a check that passed gets here
+        [ "$OVERCLOCK" != 1 ] || echo "SHA256_reference_clock_check=$clock_sum"
         echo "GIT_REV=$(git -C "$REPO" describe --always --dirty --abbrev=12)"
         echo "PREPARED=$(date -Iseconds)"
         # the driver the reference results were recorded on: a run is compared only with its own release's
@@ -747,7 +804,9 @@ boot with Ctrl-X, do not start X, log in on a text console and run ONE of:
 
 $([ "$VULKAN" != 1 ] || echo "  sudo VULKAN=1 bash $SELF run       (580 run with the Vulkan test)")
 $(for r in $(nv_rs_profile_releases); do
-    printf '  sudo GSP_RM=%s bash %s run     (GSP-RM %s with the installed %s userspace)\n' "$r" "$SELF" "$r" "$r"
+    printf '  sudo '
+    if [ "$OVERCLOCK" = 1 ]; then printf 'OVERCLOCK=1 OC_STEPS=%q ' "$OC_STEPS"; fi
+    printf 'GSP_RM=%s bash %s run     (GSP-RM %s with the installed %s userspace)\n' "$r" "$SELF" "$r" "$r"
 done)
   sudo bash $SELF run                (GSP-RM 580.178.04 with the 580 userspace prepared here)
 
@@ -832,9 +891,15 @@ sysrq_reboot() {
     sleep 60
 }
 
+oc_warning() {
+    if [ -e "$1/offsets-active" ]; then
+        echo "CLOCK OFFSETS MAY STILL BE RAISED until the restart"
+    fi
+}
 emergency() { # emergency RUNDIR MESSAGE
     {
         echo "$(date -Iseconds) $2"
+        oc_warning "$1"
         echo "tainted: $(cat /proc/sys/kernel/tainted)"
         echo "--- tasks in uninterruptible sleep"
         # shellcheck disable=SC2046
@@ -981,6 +1046,8 @@ step() { # step NAME BUDGET_SECONDS CMD... (CMD must be a program, not a shell f
         return "$STEP_RC"
     fi
     log "== $name (budget ${budget}s)"
+    # an interrupt runs its trap before the status below is stored: until then the step counts as timed out
+    STEP_RC=124
     timeout -k 10 "$budget" "$@" > "$RUN/$name.out" 2>&1
     STEP_RC=$?
     dmesg > "$RUN/dmesg-after-$name.txt" 2>&1
@@ -1025,6 +1092,11 @@ finish() { # finish REASON [PASSED]; never returns. PASSED=1 only when every ste
         set -- "$1 (required steps failed: $REQUIRED_FAILED)"
     fi
     trap - INT TERM
+    # a restart clears the clock offsets; without one they have to be taken back here
+    if [ "${NO_REBOOT:-0}" = 1 ] && [ "$OC_ACTIVE" = 1 ]; then
+        oc_cleanup
+        set -- "$1; $OC_CLEANUP"
+    fi
     write_atomic "$RUN/step" finish
     write_atomic "$RUN/deadline" "$(( $(now) + 180 ))"
     dmesg > "$RUN/dmesg-final.txt" 2>&1
@@ -1077,6 +1149,12 @@ run() {
             sha_ok "$stage/$vm.ko" "$(cfg "SHA256_$vm")" || die "$PREP/$vm.ko does not match the prepared config; rerun prepare with VULKAN=1"
         done
         [ -x "$PREP/vulkan-smoke" ] && [ -f "$PREP/vklib/nvidia_icd.json" ] || die "the Vulkan test is not prepared; rerun prepare with VULKAN=1"
+    fi
+    if [ "$OVERCLOCK" = 1 ]; then
+        [ "$TRIAL_FORM" != 580 ] || die "OVERCLOCK=1 is for a driver profile (set GSP_RM to its release)"
+        oc_steps_valid "$OC_STEPS" || die "OC_STEPS='$OC_STEPS' is not a list of CORE:MEMORY offsets up to 200:2000"
+        [ -f "$PREP/venv-cu128/.ok" ] || die "the clock offset check is not prepared; rerun prepare with OVERCLOCK=1"
+        oc_stage_reference "$stage"
     fi
     local krel ko_sha m tok list b f holders
     krel=$(cfg KREL); BDF=$(cfg BDF); ko_sha=$(cfg KO_SHA256)
@@ -1181,6 +1259,7 @@ EOF
         echo "tainted before: $TAINT0"; echo "device: $BDF $(cfg DEVID)"
         echo "ko sha256: $ko_sha"; echo "helper ko sha256: $(cfg HELPER_SHA256)"; echo "insmod: ${EXTRA_ARGS[*]} $INSMOD_ARGS pci_target=$BDF"; echo "extra insmod: ${EXTRA_INSMOD:-none}"
         echo "gsp_rm: $TRIAL_REL"
+        [ "$OVERCLOCK" != 1 ] || echo "clock offset steps: $OC_STEPS"
         echo "reference driver: $(cfg REF_DRIVER)"
         echo "offline gate: $(cfg OFFLINE_GATE)"
         if [ "$TRIAL_FORM" != 580 ]; then
@@ -1196,6 +1275,7 @@ EOF
     for f in $REF_FILES; do
         [ ! -f "$PREP/$f" ] || cp -p "$PREP/$f" "$RUN/reference/" || die_disarmed "cannot snapshot $PREP/$f into $RUN"
     done
+    [ "$OVERCLOCK" != 1 ] || oc_snapshot_reference "$stage"
     command -v lspci > /dev/null && timeout -k 10 30 lspci -vv -s "$BDF" > "$RUN/lspci-before.txt" 2>&1
     dmesg > "$RUN/dmesg-before.txt" 2>&1
 
@@ -1298,6 +1378,11 @@ EOF
         else
             cuda_verdict="$cuda_verdict, round trip NOT confirmed"
         fi
+        if [ "$OVERCLOCK" = 1 ]; then
+            if [ "$passed" = 1 ]; then overclock_stage; else OC_OK=0; OC_VERDICT="clock offsets not run"; fi
+            [ "$OC_OK" = 1 ] || passed=0
+            cuda_verdict="$cuda_verdict; $OC_VERDICT"
+        fi
         [ "$fb_rc" -eq 0 ] || { passed=0; cuda_verdict="$cuda_verdict; FB probe rc $fb_rc"; }
         dmesg > "$RUN/dmesg-$TRIAL_FORM.txt" 2>&1
         grep -E 'ga10x: |nvidia_rs' "$RUN/dmesg-$TRIAL_FORM.txt" > "$RUN/r$TRIAL_FORM.txt"
@@ -1341,6 +1426,111 @@ EOF
     fi
     if [ "$VULKAN" = 1 ] && [ "$passed" = 1 ] && [ -z "$REQUIRED_FAILED" ]; then vulkan_stage "$stage"; fi
     finish "all steps ran${failed:+$failed)}" "$passed"
+}
+
+# The results every offset step is compared with, copied like the module and only as this preparation recorded them.
+oc_stage_reference() { # oc_stage_reference STAGEDIR
+    cp "$PREP/reference-clock-check.json" "$1/" \
+        && sha_ok "$1/reference-clock-check.json" "$(cfg SHA256_reference_clock_check)" \
+        || die "$PREP/reference-clock-check.json does not match the prepared config; rerun prepare with OVERCLOCK=1"
+}
+oc_snapshot_reference() { # oc_snapshot_reference STAGEDIR: over the copy made from the user's directory
+    cp "$1/reference-clock-check.json" "$RUN/reference/" || die_disarmed "cannot copy the checked reference results into $RUN"
+}
+oc_write() { # oc_write STEP CORE MEMORY (from the host side: the namespace shows a /sys/module of its own)
+    # shellcheck disable=SC2016
+    step "$1" "$B_OC_SET" bash -c 'echo "$2" > "$1/gpc_clk_offset_mhz" && echo "$3" > "$1/mem_clk_offset_mhz"' \
+        _ /sys/module/nvidia_rs/parameters "$2" "$3"
+}
+oc_read_zero() { # oc_read_zero STEP: a successful write only queues the change, so NVML has to report 0:0
+    step "$1" "$B_OC_SET" "${NS[@]}" python3 "$REPO/tools/clock_offset_check.py" --offsets-only --core 0 --mem 0
+}
+oc_set() { # oc_set STEP CORE MEMORY [FOUND]: FOUND, what the series found so far, goes into the reason of a stop here
+    local found=${4:+$4; }
+    if [ "$2:$3" != 0:0 ] && [ "$OC_ACTIVE" = 0 ]; then
+        : > "$RUN/offsets-active" || finish "cannot record active clock offsets"
+        OC_ACTIVE=1
+    fi
+    oc_write "$1" "$2" "$3"
+    gate "${found}setting the clock offsets $2:$3"
+    [ "$STEP_RC" -eq 0 ] || finish "${found}the clock offsets $2:$3 could not be set (rc $STEP_RC)"
+}
+# For finish, so it never calls gate. Sets OC_CLEANUP. An unhealthy kernel is left alone, and nothing opens the GPU
+# again after a step that timed out or was interrupted.
+oc_cleanup() {
+    local before=$STEP_RC
+    OC_CLEANUP="CLOCK OFFSETS MAY STILL BE RAISED until the restart"
+    if ! health; then
+        OC_CLEANUP="$OC_CLEANUP (kernel unhealthy, not touched)"
+    elif ! oc_write oc_cleanup_set 0 0; then
+        OC_CLEANUP="$OC_CLEANUP (writing 0:0 failed, rc $STEP_RC)"
+    elif [ "$before" -eq 124 ] || [ "$before" -eq 137 ]; then
+        OC_CLEANUP="$OC_CLEANUP (0:0 written, not read back after a timeout or an interrupt)"
+    elif ! health; then
+        OC_CLEANUP="$OC_CLEANUP (0:0 written, not read back: kernel unhealthy)"
+    elif ! oc_read_zero oc_cleanup_read; then
+        OC_CLEANUP="$OC_CLEANUP (0:0 written, but not read back, rc $STEP_RC)"
+    else
+        oc_clear
+        OC_CLEANUP="clock offsets back at 0:0"
+    fi
+}
+oc_clear() {
+    OC_ACTIVE=0
+    rm -f "$RUN/offsets-active"
+}
+oc_check() { # oc_check STEP CORE MEMORY
+    step "$1" "$B_OC" "${NS[@]}" "$PREP/venv-cu128/bin/python" -W ignore "$REPO/tools/clock_offset_check.py" \
+        --core "$2" --mem "$3" --reference "$RUN/reference/reference-clock-check.json"
+    gate "the check at clock offsets $2:$3"
+}
+# OVERCLOCK=1, once the parity suite passed. Sets OC_OK and OC_VERDICT.
+overclock_stage() {
+    local s i=1 good=0:0
+    OC_OK=0
+    step tensor "$B_TENSOR" "${NS[@]}" python3 "$REPO/tools/vm/tensor_fp32_bench.py"
+    gate "the tensor benchmark"
+    required "tensor benchmark"
+    if [ "$STEP_RC" -ne 0 ]; then
+        OC_VERDICT="tensor benchmark failed (rc $STEP_RC), clock offsets not raised"
+        return
+    fi
+    oc_check oc0 0 0
+    if [ "$STEP_RC" -ne 0 ]; then
+        OC_VERDICT="results wrong or not checked before any clock offset (rc $STEP_RC)"
+        return
+    fi
+    for s in "${OC_LIST[@]}"; do
+        oc_set "oc${i}_set" "${s%:*}" "${s#*:}"
+        oc_check "oc$i" "${s%:*}" "${s#*:}"
+        if [ "$STEP_RC" -ne 0 ]; then
+            OC_VERDICT="clock offsets $s failed (rc $STEP_RC), last good $good"
+            oc_set oc_reset 0 0 "$OC_VERDICT"
+            oc_read_zero oc_reset_read
+            gate "$OC_VERDICT; reading the clock offsets back"
+            if [ "$STEP_RC" -eq 0 ]; then
+                oc_clear
+                OC_VERDICT="$OC_VERDICT; back at 0:0"
+            else
+                OC_VERDICT="$OC_VERDICT; NOT back at 0:0 (rc $STEP_RC)"
+            fi
+            return
+        fi
+        good=$s; i=$((i + 1))
+    done
+    oc_set oc_reset 0 0 "clock offsets good up to $good"
+    oc_check oc_final 0 0
+    if [ "$STEP_RC" -ne 0 ]; then
+        OC_VERDICT="clock offsets good up to $good, final check failed (rc $STEP_RC), reset unconfirmed"
+        return
+    fi
+    OC_VERDICT="clock offsets good up to $good, back at 0:0 rc $STEP_RC"
+    oc_clear
+    OC_OK=1
+    step nvenc "$B_NVENC" "${NS[@]}" bash "$REPO/tools/nvenc_sessions.sh" "$NVENC_STREAMS" "$RUN/nvenc"
+    gate "the simultaneous encodes"
+    required "simultaneous encodes"
+    OC_VERDICT="$OC_VERDICT; $(grep '^nvenc: ' "$RUN/nvenc.out" | tail -n 1)"
 }
 
 # VULKAN=1: the modeset and DRM modules on the loaded core, then the offscreen test. Never returns on a failure.
@@ -1396,7 +1586,7 @@ report() {
         echo "--- ${r%.txt}; driver profile $(sed -n 's/^gsp_rm: //p' "$run/info.txt" 2>/dev/null) ($run/$r)"
         grep -E 'ga10x: (615|gmc|GSP-RM|RUSD|gsp|ucodes|booter|fwsec|WPR2|boot failed|unload|static info|heap|BAR1|GR0|runlists|events|internal control|kernel-side)|nvidia_rs: ga10x_gsp_rm' "$run/$r" | tail -n 80
     done
-    for f in first_open smi_L capture_cuda_basic parity perf1 vulkan; do
+    for f in first_open smi_L capture_cuda_basic parity perf1 vulkan tensor oc0 oc1 oc2 oc3 oc4 oc5 oc6 oc_final nvenc; do
         [ -f "$run/$f.out" ] && { echo "--- $f"; tail -c 2000 "$run/$f.out"; echo; }
     done
     local tarball
