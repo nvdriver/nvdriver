@@ -1422,7 +1422,7 @@ def generate_locked(check: bool) -> int:
                   f"{p.stem} --base {saved_base}")
             continue
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(rendered[p])
+        write_whole(p, rendered[p], create_mode=0o666)
         print(f"  wrote {p.relative_to(ROOT)}")
     print(f"driver profiles: {', '.join(versions)}")
     return 0
@@ -1463,16 +1463,16 @@ def write_report_locked(version: str, base: str) -> None:
         raise
 
 
-def write_whole(dst: Path, text: str):
+def write_whole(dst: Path, text: str, *, create_mode: int = 0o600):
     """`dst` becomes `text` in one step (a copy beside it, renamed over it)."""
-    fd, name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=dst.parent)
-    try:
+    with tempfile.TemporaryDirectory(prefix=f".{dst.name}.", dir=dst.parent) as directory:
+        name = Path(directory) / dst.name
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, create_mode)
         with os.fdopen(fd, "w") as f:
             f.write(text)
+        if dst.exists():
+            shutil.copymode(dst, name)
         os.replace(name, dst)
-    except BaseException:
-        Path(name).unlink(missing_ok=True)
-        raise
 
 
 def evidence_digest(data) -> str:
