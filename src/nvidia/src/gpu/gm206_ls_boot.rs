@@ -345,9 +345,9 @@ pub fn wait_graphics_scrub(
             if reg == DMACTL && !include_pmu {
                 break;
             }
-            idle &= io.read32(reg).is_ok_and(|word| {
-                valid_bar0(word) && word & FALCON_DMACTL_SCRUBBING == 0
-            });
+            idle &= io
+                .read32(reg)
+                .is_ok_and(|word| valid_bar0(word) && word & FALCON_DMACTL_SCRUBBING == 0);
         }
         if idle {
             return Ok(());

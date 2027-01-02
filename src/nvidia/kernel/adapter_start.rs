@@ -3032,7 +3032,8 @@ fn prepare_gm206_wpr(
         &mut McRegisters(guard),
         true,
         &mut busy_us,
-    ).ok()?;
+    )
+    .ok()?;
 
     let pmu_hwcfg = match guard.read(0x0010_a108) {
         Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => v,
@@ -3523,6 +3524,9 @@ fn run_hs_falcon_bundle(
     guard.write(falcon_base + 0x100, 0x2)?;
     for _ in 0..200_000 {
         let cpuctl = guard.read(falcon_base + 0x100)?;
+        if reset_pmu && nv_rs_core::gpu::bar0_poll::is_pri_fault_word(cpuctl) {
+            return Err(-5);
+        }
         if (cpuctl & 0x10) != 0 {
             return guard.read(falcon_base + 0x040);
         }
@@ -3661,6 +3665,8 @@ fn unload_gm206_acr_verified(
     legacy_fw: &Result<LoadedPack, firmware_pack::Error>,
     primary: u64,
 ) -> Result<(), i32> {
+    // A timed-out HS image may still lock WPR1. Stop it before trusting the bounds.
+    reset_maxwell_pmu_falcon(guard)?;
     // WPR1 may already be unlocked (for example, the ACR load failed before locking it), so there
     // is nothing to unload. A failed bounds read is not treated as unlocked and falls through.
     if let Ok((start12, limit12)) = read_wpr1_bounds(guard) {
@@ -4966,7 +4972,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let mut fault_intr_on = false;
     let init_res: Result<(u64, bool), i32> = (|| {
         // A teardown that could not unload GM206 WPR1 left it locked: retry before preparing a new one.
-        if let Some(primary) = lease.refresh_gm206_pending_wpr()? {
+        if profile.id == ChipId::Gm206
+            && let Some(primary) = lease.refresh_gm206_pending_wpr()?
+        {
             if primary & GM206_PRAMIN_RESTORE != 0 {
                 let mut window = nv_rs_core::mmu::pramin::Window::new();
                 window.set_pending_restore(Some(primary & !GM206_PRAMIN_RESTORE));
@@ -5028,6 +5036,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
                         }
                         if let Some(setup) = wpr_setup {
+                            if result.is_err() {
+                                if let Err(err) = reset_maxwell_pmu_falcon(&mut guard) {
+                                    lease.set_gm206_pending_wpr(setup.wpr.primary);
+                                    return Err(err);
+                                }
+                            }
                             let wpr_bounds = read_wpr1_bounds(&mut guard);
                             if let Ok((start12, limit12)) = wpr_bounds {
                                 let packed = ((start12 >> 4) << 16) | ((limit12 >> 4) & 0xffff);
