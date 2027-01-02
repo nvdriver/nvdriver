@@ -4857,6 +4857,7 @@ pub(crate) fn pre_for_file(
     // the queried GPUs (`p2pGetCapsStatus`, `p2p_caps.c` 580.178.04 :843) before nvdriver's own answer, which does
     // not report NVLink P2P (stock divergence SD-304)
     if client == object
+        && rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED == 0
         && matches!(
             cmd,
             P2P_CAPS_V2 | P2P_CAPS_V2_EXT | P2P_CAPS_MATRIX
@@ -28488,6 +28489,22 @@ mod tests {
                 // stateload: the status query sends no library control
                 assert_eq!(ga10x::nvlink_status_train(gpu, &|id| node.gpus.instance_of(id), &mut []), None);
                 param.to(c"train");
+                // Native admission refuses serialized controls. Check the hook before discovery spends the budget.
+                let mut serialized = std::vec![0u8; 176];
+                wr(&mut serialized, 0, gpu);
+                wr(&mut serialized, 0x80, 1);
+                let r = control_through_pre_with_flags(
+                    &mut node,
+                    (client, owner),
+                    client,
+                    P2P_CAPS_V2,
+                    nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED,
+                    &mut serialized,
+                    &mut [],
+                );
+                assert_eq!(r.0, None);
+                assert!(!TEST_P2P_CAPS_QUERIES.lock().unwrap().contains(&gpu));
+
                 let mut status = std::vec![0u8; 27_704];
                 let r = control_through_pre(&mut node, (client, owner), subdev, 0x2080_3002, &mut status, &mut []);
                 assert_eq!(r.0, Some(0));
