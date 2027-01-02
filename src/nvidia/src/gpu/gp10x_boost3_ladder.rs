@@ -1230,17 +1230,20 @@ pub fn select_refreshed_rated_point(
             recovery: None,
         };
     }
-    let invalidated = |live_rail: Option<LogicRail>, vid_valid: &mut dyn FnMut(u32) -> bool| {
-        // Only treat `live` as overlapping the P8 baseline region when the whole clock tuple
-        // sits at or below `baseline.clocks` (a single slow slave clock on an otherwise above-peak
-        // candidate must not inflate the baseline rail and block real P8 restoration).
-        // - If `live.clocks == baseline.clocks` and `live_rail` is valid, merge its rail into
-        //   `required_baseline` / `recovery_rated` so an undervolted stale baseline is rejected
-        //   while a live-validated baseline rail can still confirm.
-        // - If `live` sits strictly below `baseline.clocks` (e.g. 1139 MHz < 1215 MHz) or is
-        //   malformed in the baseline region, a lower-frequency sample cannot prove sufficiency
-        //   at the higher P8 clocks -> return `recovery: None`.
-        let in_baseline_region = clocks_at_or_below(live.clocks, baseline.clocks);
+    let invalidated = |live_rail: Option<LogicRail>,
+                       baseline_rejected: bool,
+                       vid_valid: &mut dyn FnMut(u32) -> bool| {
+        // - For candidates failing basic validity/peak/VID checks (`baseline_rejected == false`),
+        //   only treat `live` as overlapping the P8 baseline region when the whole clock tuple
+        //   sits at or below `baseline.clocks` (a single slow slave clock on an above-peak
+        //   candidate must not block real P8 restoration).
+        // - For valid in-peak candidates whose live merged point failed `is_safe_baseline`
+        //   (`baseline_rejected == true`, e.g. equal P8 clocks, below P8 clocks, or single-domain
+        //   baseline touch): only an exact P8 evaluation (`live.clocks == baseline.clocks`) with
+        //   a valid VID-representable `live_rail` can synthesize updated recovery bounds; any
+        //   other rejection of `baseline` returns `recovery: None`.
+        let in_baseline_region =
+            baseline_rejected || clocks_at_or_below(live.clocks, baseline.clocks);
         let (required_baseline, recovery_rated) = if in_baseline_region {
             let Some(rail) = live_rail else {
                 return RatedRefreshOutcome::Invalidated {
@@ -1281,14 +1284,15 @@ pub fn select_refreshed_rated_point(
             }),
         }
     };
+    let live_vid_ok = vid_valid(live.rail.target_uv) && vid_valid(live.rail.minimum_uv);
     if !validate_operating_point(live)
         || slaves_exceed_gpc(live.clocks)
         || !clocks_at_or_below(live.clocks, peak_clocks)
-        || !vid_valid(live.rail.target_uv)
-        || !vid_valid(live.rail.minimum_uv)
+        || !live_vid_ok
     {
         return invalidated(
-            validate_operating_point(live).then_some(live.rail),
+            (validate_operating_point(live) && live_vid_ok).then_some(live.rail),
+            false,
             &mut vid_valid,
         );
     }
@@ -1299,14 +1303,15 @@ pub fn select_refreshed_rated_point(
         clocks: live.clocks,
         rail: merge_rails(live.rail, current_rated.rail),
     };
+    let baseline_ok = is_safe_baseline(baseline, baseline, merged);
     if !validate_operating_point(merged)
-        || !is_safe_baseline(baseline, baseline, merged)
+        || !baseline_ok
         || !rail_supports(merged.rail, baseline.rail)
         || merged.rail.target_uv > MAX_BOOST3_VOLTAGE_UV
         || !vid_valid(merged.rail.target_uv)
         || !vid_valid(merged.rail.minimum_uv)
     {
-        return invalidated(Some(merged.rail), &mut vid_valid);
+        return invalidated(Some(merged.rail), !baseline_ok, &mut vid_valid);
     }
     RatedRefreshOutcome::Accepted(merged)
 }
@@ -3446,6 +3451,57 @@ mod tests {
                 Some(warmer),
                 peak.clocks,
                 off_grid_base,
+                test_vid_grid_ok,
+            ),
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                recovery: None,
+            }
+        );
+        // Off-grid live `minimum_uv` (775_001 < baseline 781_250) at P8 clocks with valid
+        // `target_uv` (862_500): `merge_rails` MUST NOT mask the off-grid `minimum_uv` and
+        // return `recovery: Some(...)` -> MUST return `recovery: None` (Astra regression).
+        let off_grid_min_at_base = OperatingPoint {
+            clocks: baseline.clocks,
+            rail: LogicRail {
+                target_uv: 862_500,
+                minimum_uv: 775_001,
+            },
+        };
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(off_grid_min_at_base),
+                peak.clocks,
+                baseline,
+                test_vid_grid_ok,
+            ),
+            RatedRefreshOutcome::Invalidated {
+                err: NvStatus::INVALID_ARGUMENT,
+                recovery: None,
+            }
+        );
+        // Single-domain baseline touch on an otherwise valid in-peak candidate (GPC=2000 MHz,
+        // XBAR == baseline.xbar 1178 MHz, SYS=2000 MHz @ 862.5 mV): `is_safe_baseline` rejects
+        // the old 781.25 mV baseline, and because `live.clocks != baseline.clocks`, refresh MUST
+        // return `recovery: None` rather than returning the rejected baseline (Astra regression).
+        let single_domain_touch = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 2_000_000,
+                xbar_khz: baseline.clocks.xbar_khz,
+                sys_khz: 2_000_000,
+            },
+            rail: LogicRail {
+                target_uv: 862_500,
+                minimum_uv: 781_250,
+            },
+        };
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(single_domain_touch),
+                peak.clocks,
+                baseline,
                 test_vid_grid_ok,
             ),
             RatedRefreshOutcome::Invalidated {
