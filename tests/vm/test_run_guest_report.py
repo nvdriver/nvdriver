@@ -43,6 +43,7 @@ class GuestReportTests(unittest.TestCase):
         self.runner = self.root / "tools/vm/run_guest.py"
         self.runner.parent.mkdir(parents=True)
         shutil.copyfile(MODULE, self.runner)
+        shutil.copyfile(ROOT / "tools/evidence_json.py", self.root / "tools/evidence_json.py")
         for name in ("vm/vmlinuz", "vm/initramfs.cpio.gz", "vm-module/nv_rs_edu_test.ko"):
             artifact = self.root / "target" / name
             artifact.parent.mkdir(parents=True, exist_ok=True)

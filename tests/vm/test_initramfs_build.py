@@ -818,6 +818,7 @@ class ArchiveBuildTests(unittest.TestCase):
     def test_interrupted_publication_rejects_launch_until_an_archive_is_committed(self):
         runner = self.script.with_name("run_guest.py")
         shutil.copyfile(SCRIPT.with_name("run_guest.py"), runner)
+        shutil.copyfile(SCRIPT.parents[1] / "evidence_json.py", self.script.parents[1] / "evidence_json.py")
         self.stub("uname", "echo host-fixture")
         self.stub("cpio", "cat >/dev/null\ncat test.ko")
         self.stub("mv", 'if [ "${2##*/}" = "${STOP_BEFORE:-}" ]; then exit 73; fi\nexec /bin/mv "$@"')

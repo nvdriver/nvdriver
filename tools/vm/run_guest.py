@@ -12,6 +12,8 @@ import sys
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from evidence_json import loads as load_evidence
 from emulated_qemu import qemu_command
 from guest_results import validate_gp100_result, validate_guest_results
 
@@ -151,8 +153,8 @@ def run_guest(R, O, options, build_busy=False, standalone=False):
     results = []
     for match in re.findall(r"NV_RS_VM_PASS ([^\r\n]*)", out):
         try:
-            result = json.loads(match)
-        except json.JSONDecodeError:
+            result = load_evidence(match)
+        except ValueError:
             validation_errors.append("unreadable EDU guest result")
             continue
         if not isinstance(result, dict):
