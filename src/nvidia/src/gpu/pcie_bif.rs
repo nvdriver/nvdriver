@@ -2465,21 +2465,15 @@ pub fn restore_gen2_unlock<R: RegisterIo>(
     restore(NV_XVE_PRIV_MISC_1, backup.priv_misc1, u32::MAX);
     restore(NV_VSEC_HIER, backup.vsec_hier, u32::MAX);
     restore(NV_XP_LTSSM_CONTROL, backup.ltssm, u32::MAX);
-    let link = write_xp_cfg0_rmw_idle(
-        io,
-        u32::MAX,
-        backup.link_config0 & !0x1f,
-        false,
-        delay_us,
-    )
-    .and_then(|_| read_valid_bar0(io, NV_XP_LINK_CONFIG_0))
-    .and_then(|value| {
-        if value == backup.link_config0 {
-            Ok(())
-        } else {
-            Err(NvStatus(0x56))
-        }
-    });
+    let link = write_xp_cfg0_rmw_idle(io, u32::MAX, backup.link_config0 & !0x1f, false, delay_us)
+        .and_then(|_| read_valid_bar0(io, NV_XP_LINK_CONFIG_0))
+        .and_then(|value| {
+            if value == backup.link_config0 {
+                Ok(())
+            } else {
+                Err(NvStatus(0x56))
+            }
+        });
     result.and(link)
 }
 
@@ -8215,12 +8209,18 @@ mod tests {
         assert_eq!(elapsed, 50_000);
         io.link_config0 &= !0x1f;
         io.xp3g_val3 = 0xbadf_0000;
-        assert_eq!(unlock_gen2_declaration(&mut io, &mut |_| {}), Err(NvStatus(0x56)));
+        assert_eq!(
+            unlock_gen2_declaration(&mut io, &mut |_| {}),
+            Err(NvStatus(0x56))
+        );
         assert_eq!(io.writes, 0);
         io.xp3g_val3 = 0;
         let backup = read_gen2_backup(&mut io, &mut |_| {}).unwrap().unwrap();
         io.link_config0 |= 2;
-        assert_eq!(restore_gen2_unlock(&mut io, &backup, &mut |_| {}), Err(NvStatus(0x65)));
+        assert_eq!(
+            restore_gen2_unlock(&mut io, &backup, &mut |_| {}),
+            Err(NvStatus(0x65))
+        );
         assert_eq!(io.link_config0, 0x2008_5802);
     }
 
@@ -8279,7 +8279,10 @@ mod tests {
     fn gen2_unlock_rolls_back_when_the_latch_does_not_stick() {
         let mut io = Gen2Mock::new(0xc0b4_0500, 0x2008_5800, 0x02);
         io.latch_sticks = false;
-        assert_eq!(unlock_gen2_declaration(&mut io, &mut |_| {}), Err(NvStatus(0x56)));
+        assert_eq!(
+            unlock_gen2_declaration(&mut io, &mut |_| {}),
+            Err(NvStatus(0x56))
+        );
         assert_eq!(io.priv_misc1, 0xc0b4_0500);
         assert_eq!(io.vsec_hier, 0);
         assert_eq!(io.ltssm, 0);
@@ -8296,7 +8299,10 @@ mod tests {
         // speed field must not be reported as Unlocked: roll back and fail 0x56.
         let mut io = Gen2Mock::new(0xc0b4_0500, 0x2008_5800, 0x02);
         io.stuck_offset = Some(NV_XP_LINK_CONFIG_0);
-        assert_eq!(unlock_gen2_declaration(&mut io, &mut |_| {}), Err(NvStatus(0x56)));
+        assert_eq!(
+            unlock_gen2_declaration(&mut io, &mut |_| {}),
+            Err(NvStatus(0x56))
+        );
         assert_eq!(io.priv_misc1, 0xc0b4_0500);
         assert_eq!(io.vsec_hier, 0);
         assert_eq!(io.ltssm, 0);
@@ -8353,7 +8359,10 @@ mod tests {
         };
         assert_eq!(io.priv_misc1, 0xc0b4_ad00);
         io.stuck_offset = Some(NV_XP3G_OVR0);
-        assert_eq!(restore_gen2_unlock(&mut io, &backup, &mut |_| {}), Err(NvStatus(0x56)));
+        assert_eq!(
+            restore_gen2_unlock(&mut io, &backup, &mut |_| {}),
+            Err(NvStatus(0x56))
+        );
         assert_eq!(io.xp3g_ovr0, 1);
         assert_eq!(io.writes, 16);
         assert_eq!(io.priv_misc1, backup.priv_misc1);
