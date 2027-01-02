@@ -993,7 +993,9 @@ class FedoraPackagingTests(unittest.TestCase):
             extra_status = f"nvdriver/{version}, 6.12.99-extra, x86_64: installed"
 
             # The fallback for the running kernel must not bypass the ownership check.
-            for other, owned in ((running_kver, "6.12.99-extra"), ("6.12.99-extra", running_kver)):
+            debug_kver = f"{running_kver}-debug"
+            (mods_root / debug_kver / "build").mkdir(parents=True)
+            for other, owned in ((running_kver, debug_kver), (debug_kver, running_kver)):
                 reset_state()
                 (state_dir / ".rpm_retained_versions").write_text("0.3.0\n", encoding="utf-8")
                 status = (
@@ -1005,8 +1007,14 @@ class FedoraPackagingTests(unittest.TestCase):
                     env=dict(base_env, FAKE_EXTRA_INSTALLED=status), capture_output=True, text=True,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertNotIn(f"-k {other}", log_path.read_text())
-                self.assertIn(f"install --force -m nvdriver -v 9.9.9 -k {owned}", log_path.read_text())
+                calls = [shlex.split(line) for line in log_path.read_text().splitlines()]
+                kernel_targets = []
+                for args in calls:
+                    targets = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "-k"]
+                    self.assertLessEqual(len(targets), 1, args)
+                    kernel_targets.extend(targets)
+                self.assertNotIn(other, kernel_targets)
+                self.assertIn(["install", "--force", "-m", "nvdriver", "-v", "9.9.9", "-k", owned], calls)
 
             for load_fail in ("0", "1"):
                 with self.subTest(extra_kernel_rollback_failure=load_fail):
