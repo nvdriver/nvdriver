@@ -22,9 +22,12 @@ EXPORT = {"seq": 1, "tid": 9, "dur_ns": 5, "request": "0xc018645d", "rc": 0, "er
 GET_SYNCFD = {"seq": 2, "tid": 9, "dur_ns": 5, "request": "0xc010645e", "rc": 0, "errno": 0, "in": "07000000000000000300000000000000", "out": "070000000c0000000300000000000000"}
 # The 620 ioctls are named only once nvidia_rs_drm.c implements them (or the stock 620 header is installed).
 HAVE_620 = bool(dec.abi.DRM_IOCTL_SPECS_620)
+# load_layout() reads both headers, and some hosts have a C compiler without them (docs/INSTALL.md).
+HAVE_DRM_HEADERS = all((dec.DRM_INCLUDE / name).is_file() for name in ("drm.h", "drm_mode.h"))
 RM_CTRL = {"seq": 0, "tid": 9, "dur_ns": 5, "request": "0xc020462a", "rc": 0, "errno": 0, "in": "", "out": ""}
 
 
+@unittest.skipUnless(HAVE_DRM_HEADERS, f"needs the kernel DRM headers in {dec.DRM_INCLUDE}")
 class DecodeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -135,6 +135,7 @@ check:
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_security_invariants.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
 	cd $(ROOT) && python3 tests/first-open-verdict/test_runner.py
+	cd $(ROOT) && python3 tests/attribution-policy/test_attribution.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/gp106
 	cd $(ROOT) && python3 -m unittest discover -s tests/ioctl_capture
 	cd $(ROOT) && python3 -m unittest discover -s tests/modeset
@@ -189,8 +190,15 @@ check:
 	cd $(ROOT) && python3 tests/test_native_codegen_report.py
 	cd $(ROOT) && python3 tests/test_native_shader_receipt.py
 	cd $(ROOT) && python3 tests/test_oracle_coverage.py
+	cd $(ROOT) && python3 tests/test_pascal_link_oracle.py
 	cd $(ROOT) && python3 tests/test_pytorch_training_perf.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/gpu-bench
+	cd $(ROOT) && python3 -m unittest discover -s tools/adds-bench
+	cd $(ROOT) && python3 tools/ioctl_capture/test_decode_nv_drm.py
+	cd $(ROOT) && python3 -m unittest discover -s tools -p test_generate_maxwell_mclk_oracle.py
+	cd $(ROOT) && python3 tests/p4/test_compare_cuda_guest.py
+	cd $(ROOT) && python3 tests/p4/test_matched_guest_payloads.py
+	cd $(ROOT) && python3 tests/p4/test_matched_guest_runner.py
 	cd $(ROOT) && python3 tests/p106/p106_inventory.py --self-test
 	cd $(ROOT) && python3 tests/p106/p106_hw_suite.py self-test
 	cd $(ROOT) && python3 tests/p106/p106_cuda_bench.py --self-test
