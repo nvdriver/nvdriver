@@ -738,7 +738,8 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_WIN_ARMED               0x0800U
 /* Window ring space that a commit reserves (including 16 B for Turing SW_SET_MCLK_SWITCH bookends).
  * A window-off before a detach reserves the same: a detach in the middle of a modeset must not use
- * up the space of the flip that follows it. */
+ * up the space of the flip that follows it. The value applies to every window class, so Volta and Ampere rings
+ * also reserve 144 B (was 128 B) and nvdisp_pb_make_room can return -EBUSY earlier on a tight ring. */
 #define NVDISP_WIN_COMMIT_BYTES        144U
 
 /* Standard DRM fourcc codes (inline so nvidia_rs_modeset.ko has zero DRM dependency). */
@@ -10903,6 +10904,19 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (dev->caps.window_channel_class >= 0xc97eU && !is_vid && addr == 0ULL)
 			goto out_cursor_imm;
 
+		/* Pre-C9 windows take the surface only through a ContextDma; without one the window keeps
+		 * scanning out the previous surface. Push nothing and skip the UPDATE, so hw_win_has_surface
+		 * still matches what the window shows and the next surface flip gets its MCLK bookends. */
+		if (dev->caps.window_channel_class < 0xc97eU &&
+		    (!commit->primary_mem || commit->primary_mem->rm_ctxdma_handle == 0)) {
+			const struct nv_rs_kms_memory *m = commit->primary_mem;
+
+			kms_fail(0, "head %u: flip without ContextDma (vidmem %d, no_scanout %d, pages %d, rm_mem 0x%x, dma 0x%llx): old surface stays",
+				 head, is_vid, m ? m->no_scanout : -1, m ? m->pages != NULL : -1,
+				 m ? m->rm_mem_handle : 0, (unsigned long long)commit->primary_dma_addr);
+			goto out_cursor_imm;
+		}
+
 		if (is_bl) {
 			storage = surf.log2_gobs_y & 0xfU;
 		} else {
@@ -10935,14 +10949,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_OFFSET_ISO0,
 					(u32)(commit->fb_offset >> 8));
-		} else {
-			/* Pre-C9 windows take the surface only through a ContextDma; without
-			 * one the window keeps scanning out the previous surface. */
-			const struct nv_rs_kms_memory *m = commit->primary_mem;
-
-			kms_fail(0, "head %u: flip without ContextDma (vidmem %d, no_scanout %d, pages %d, rm_mem 0x%x, dma 0x%llx): old surface stays",
-				 head, is_vid, m ? m->no_scanout : -1, m ? m->pages != NULL : -1,
-				 m ? m->rm_mem_handle : 0, (unsigned long long)commit->primary_dma_addr);
 		}
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_POINT_IN0, crop_xy);

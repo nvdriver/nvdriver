@@ -8288,8 +8288,8 @@ static void assert_plain_update(u32 start) {{
 }}
 
 int main(void) {{
-    /* 10 setup methods (80 B) + 3 bookended update methods (24 B) = 104 B. */
-    assert(NVDISP_WIN_COMMIT_BYTES >= 104U);
+    /* Pin the reservation: 144 B covers a window-off plus a flip in one commit. */
+    assert(NVDISP_WIN_COMMIT_BYTES == 144U);
     assert(NVC57E_SW_SET_MCLK_SWITCH == 0x02b4U);
 
     struct nv_rs_kms_device dev;

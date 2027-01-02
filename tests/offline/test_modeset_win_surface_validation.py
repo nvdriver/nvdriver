@@ -890,6 +890,25 @@ int main(void) {
         assert(win_off_calls == 1U);
         assert(win_kickoffs == 1U);
         assert(dev.heads[0].hw_win_off);
+
+        /* 3i. Pre-C9 flip without a ContextDma pushes no window method and kicks no UPDATE: the window
+         *     keeps its off state, and the next valid flip is the one that turns it back on. */
+        if (classes[i].win_cls < 0xc97eU) {
+            struct nv_rs_kms_mem_entry nodma_entry = fb_entry;
+
+            nodma_entry.mem.rm_ctxdma_handle = 0U;
+            c = make_commit(&nodma_entry.mem);
+            reset_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(win_kickoffs == 0U && win_off_calls == 0U);
+            assert(!win_log_find(NVDISP_WIN_SET_SIZE, &val));
+            assert(dev.heads[0].hw_win_off);
+
+            c = make_commit(&fb_entry.mem);
+            reset_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(win_kickoffs == 1U && !dev.heads[0].hw_win_off);
+        }
     }
 
     return 0;
