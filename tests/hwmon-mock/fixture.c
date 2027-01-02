@@ -2392,7 +2392,9 @@ static void test_pin_full_period_delay(void)
               "handoff beyond 2^32 ns expires voltage");
         CHECK(nv_rs_hwmon_bound_pin_source(32) == NV_RS_HWMON_PIN_SRC_NONE,
               "expired shunts never bind the pin source");
-        CHECK(read_power() == 28000000, "full-period delay keeps independent board power");
+        /* Poll receipt follows the delay, but mirror receipt precedes it. */
+        CHECK(read_power() == (active ? 28000000 : -ENODATA),
+              "board power expires independently from its receipt time");
         mock_on_poll = NULL;
         unregister_delayed_shunt();
     }
