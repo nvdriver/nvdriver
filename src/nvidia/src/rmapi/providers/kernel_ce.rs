@@ -543,9 +543,8 @@ pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvSt
     status::OK
 }
 
-/// 0x20800123 `NV2080_CTRL_CMD_GPU_GET_ENGINES` (v1 nested list):
-/// `{ u32 engineCount; u32 pad; NvP64 engineList; }`.
-#[inline(never)]
+/// 0x20800123 `NV2080_CTRL_CMD_GPU_GET_ENGINES` (v1 nested list) for one chip: the engines of
+/// [`engine_types`] through [`engines_v1`]. The caller makes the check of [`engines_v1_request`].
 pub fn engines_v1_for_arch(
     arch: [u32; 3],
     stage: Stage,
@@ -555,38 +554,12 @@ pub fn engines_v1_for_arch(
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let req_count = crate::le::idx::u32(params, 0) as usize;
-    let list_ptr = crate::le::idx::u64(params, 8);
-    if list_ptr != 0 {
-        if req_count == 0 || req_count > 256 {
-            return status::INVALID_ARGUMENT;
-        }
-        if nested.len() < 4 * req_count {
-            return status::INVALID_POINTER;
-        }
-    }
-    let mut count = 0usize;
-    for (_, descriptor, valid, reported) in ENGINE_TABLE.iter() {
-        if !valid || !class_db::stage_records(arch, stage).any(|(_, engine)| engine == *descriptor)
-        {
-            continue;
-        }
-        if list_ptr != 0 {
-            if count < req_count {
-                crate::le::idx::put_u32(nested, 4 * count, *reported);
-            } else {
-                break;
-            }
-        }
-        count += 1;
-    }
-    crate::le::idx::put_u32(params, 0, count as u32);
-    status::OK
+    engines_v1(engine_types(arch, stage), params, nested)
 }
 
-/// 0x20800124 `NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST` (v1 nested list):
-/// `{ u32 engineType; u32 numClasses; NvP64 classList; }`.
-#[inline(never)]
+/// 0x20800124 `NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST` (v1 nested list) for one chip: the classes
+/// of [`engine_descriptor`] through [`class_db::engine_class_list_for_arch`]. An unknown engine
+/// type is refused, and a list without room for every class is refused by that function.
 pub fn engine_classlist_for_arch(
     arch: [u32; 3],
     stage: Stage,
@@ -596,39 +569,18 @@ pub fn engine_classlist_for_arch(
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let eng_type = crate::le::idx::u32(params, 0);
-    if eng_type == 0 || eng_type == u32::MAX {
+    let Some(descriptor) = engine_descriptor(crate::le::idx::u32(params, 0)) else {
         return status::INVALID_ARGUMENT;
-    }
-    let req_count = crate::le::idx::u32(params, 4) as usize;
-    let list_ptr = crate::le::idx::u64(params, 8);
-    if list_ptr != 0 && (req_count == 0 || nested.len() < 4 * req_count) {
-        return status::INVALID_POINTER;
-    }
-    let descriptor = ENGINE_TABLE
-        .iter()
-        .find(|(_, _, valid, reported)| *valid && *reported == eng_type)
-        .map(|(_, d, _, _)| *d);
-    let Some(descriptor) = descriptor else {
-        crate::le::idx::put_u32(params, 4, 0);
-        return status::OK;
     };
-    let mut count = 0usize;
-    for (class, engine) in class_db::records_for_arch(arch, stage) {
-        if engine != descriptor {
-            continue;
+    let capacity = crate::le::idx::u32(params, 4);
+    let list = (crate::le::idx::u64(params, 8) != 0).then_some(nested);
+    match class_db::engine_class_list_for_arch(arch, stage, descriptor, capacity, list) {
+        Ok(count) => {
+            crate::le::idx::put_u32(params, 4, count);
+            status::OK
         }
-        if list_ptr != 0 {
-            if count < req_count {
-                crate::le::idx::put_u32(nested, 4 * count, class);
-            } else {
-                break;
-            }
-        }
-        count += 1;
+        Err(st) => st,
     }
-    crate::le::idx::put_u32(params, 4, count as u32);
-    status::OK
 }
 
 /// The engine types that 0x20800170 answers, in its order.
@@ -809,8 +761,23 @@ mod tests {
         );
         let count = crate::le::idx::u32(&params, 0) as usize;
         assert!(count > 0);
+
+        // A list with no room for any engine is refused, and nothing is written.
+        let mut short = [0u8; 16];
+        crate::le::idx::put_u64(&mut short, 8, 0x1000);
+        assert_eq!(
+            engines_v1_for_arch(gk104, stage, &mut short, &mut nested),
+            status::BUFFER_TOO_SMALL
+        );
+        assert_eq!(crate::le::idx::u32(&short, 0), 0);
+
+        // A list with room for the count but no buffer behind it is refused.
         crate::le::idx::put_u32(&mut params, 0, count as u32);
         crate::le::idx::put_u64(&mut params, 8, 0x1000);
+        assert_eq!(
+            engines_v1_for_arch(gk104, stage, &mut params, &mut []),
+            status::INVALID_POINTER
+        );
         assert_eq!(
             engines_v1_for_arch(gk104, stage, &mut params, &mut nested),
             status::OK
@@ -824,6 +791,41 @@ mod tests {
             engine_classlist_for_arch(gk104, stage, &mut cls_params, &mut []),
             status::OK
         );
-        assert!(crate::le::idx::u32(&cls_params, 4) > 0);
+        let classes = crate::le::idx::u32(&cls_params, 4);
+        assert!(classes > 0);
+
+        // With a list of the same size every class is written and counted.
+        crate::le::idx::put_u32(&mut cls_params, 4, classes);
+        crate::le::idx::put_u64(&mut cls_params, 8, 0x1000);
+        assert_eq!(
+            engine_classlist_for_arch(gk104, stage, &mut cls_params, &mut nested),
+            status::OK
+        );
+        assert_eq!(crate::le::idx::u32(&cls_params, 4), classes);
+
+        // A list with no room for a class is refused rather than cut short.
+        let mut small = [0u8; 16];
+        crate::le::idx::put_u32(&mut small, 0, 0x1);
+        crate::le::idx::put_u64(&mut small, 8, 0x1000);
+        assert_eq!(
+            engine_classlist_for_arch(gk104, stage, &mut small, &mut nested),
+            status::INVALID_PARAM_STRUCT
+        );
+
+        // An engine type the table does not know is refused.
+        let mut unknown = [0u8; 16];
+        crate::le::idx::put_u32(&mut unknown, 0, 0x1000);
+        assert_eq!(
+            engine_classlist_for_arch(gk104, stage, &mut unknown, &mut []),
+            status::INVALID_ARGUMENT
+        );
+
+        // The copy-engine alias 0x40 is a known engine type.
+        let mut alias = [0u8; 16];
+        crate::le::idx::put_u32(&mut alias, 0, 0x40);
+        assert_eq!(
+            engine_classlist_for_arch(gk104, stage, &mut alias, &mut []),
+            status::OK
+        );
     }
 }
