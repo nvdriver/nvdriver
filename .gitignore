@@ -6,6 +6,7 @@
 *.rlib
 *.mod
 *.mod.c
+*.mod.S
 *.cmd
 *.o.d
 Module.symvers
