@@ -1443,7 +1443,8 @@ pub struct StaticInfo {
     /// `MISC_FEATURES` bits 0..10 (MIG, self-hosted, ATS, GPU UEFI, EFI init, bus reset required, page
     /// retirement, split VAS, CL root port no-snoop WAR, poison fuse, sys L2 coherent).
     pub misc: [bool; 11],
-    /// `engineCaps[NVGPU_ENGINE_CAPS_MASK_ARRAY_MAX]`, bit = RM_ENGINE_TYPE (same numbering as 580.178.04).
+    /// `engineCaps[NVGPU_ENGINE_CAPS_MASK_ARRAY_MAX]`, bit = NV2080_ENGINE_TYPE as on 580.178.04
+    /// (`engine_caps_from_gmc_mask`).
     pub engine_caps: [u32; 3],
     pub vgx_version: Option<u32>,
 }
@@ -1611,6 +1612,10 @@ fn string_copy(dest: &mut [u8], src: &[u8]) {
 
 /// `gpuGetRmEngineTypeCapsFromGMCEngineIdMasks_IMPL`: mask `i` covers NVGMC engine type `start + i`, bit `j` its
 /// instance `j`; mapped RM engine types other than NULL set their caps bit.
+///
+/// The result is in NV2080 numbering all the same: stock copies it to `nv2080EngineCaps` and converts it only then
+/// (`gpuCheckEngineWithOrderList_KERNEL`, 620.73.04 gpu.c:6934). GSP-RM must have encoded its NV2080 bits as RM types,
+/// which this undoes: an RTX 2080 gives the words that 580.178.04 sends as they are.
 fn engine_caps_from_gmc_mask(caps: &mut [u32; 3], mask: u64, engine_type: u32) {
     let gmc_to_rm = crate::profile::keys().gmc_to_rm;
     for j in 0..64u32 {

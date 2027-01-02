@@ -110,6 +110,9 @@ impl Engines for EngineTopology<'_> {
     }
 
     fn in_caps(&self, engine_type: u32) -> bool {
+        // The report is in NV2080 numbering: stock's `gpuCheckEngineWithOrderList_KERNEL` copies it to
+        // `nv2080EngineCaps` and converts that with `gpuGetRmEngineTypeCapMask` (580.178.04 gpu.c:6487, 620.73.04
+        // gpu.c:6934).
         self.reported_capability(engine_type).unwrap_or(false)
     }
 }
@@ -180,6 +183,17 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The words an RTX 2080 (TU104) reports, the same with 580.178.04 and 620.73.04 firmware: GR0, COPY0..4, NVDEC0,
+    /// NVENC0, SW and SEC2 in NV2080 numbering. Read as RM engine types they would have no NVDEC, NVENC or SEC2.
+    #[test]
+    fn tu104_report_is_in_client_numbering() {
+        let t = EngineTopology::new(&[0; 64], &[false; 64], &[0x0808_3e02, 0x44, 0]);
+        let present = [1, 9, 0xa, 0xb, 0xc, 0xd, 0x13, 0x1b, 0x22, 0x26];
+        for engine in 0..=256 {
+            assert_eq!(t.in_caps(engine), present.contains(&engine), "{engine:#x}");
         }
     }
 

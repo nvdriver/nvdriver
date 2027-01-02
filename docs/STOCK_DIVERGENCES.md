@@ -7600,21 +7600,25 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 
 ## GSP-RM falcon requests (GMCAPI)
 
-### SD-1818: a failed falcon request of GSP-RM stops the transport at once
+### SD-1818: after a failed falcon request of GSP-RM no sleep saves it, and `gsp_strict=1` stops the transport
 
 - **Stock:** 620.85.02 `_kgspRpcDrainOneEvent` (`kernel_gsp.c:2116`) prints `GMCAPI event 0x%08x failed` and returns
   `NV_OK`, so RPCs are still sent. If GSP-RM stays suspended for the request, they time out, and at the latest the third
   timeout (`RmGspRpcTimeoutGpuResetThreshold`, `kernel_gsp.c:3888`, `:4075`) sets `bFatalError`.
-- **nvdriver:** the first failed or refused falcon request (`EXEC_GENERIC_BOOTLOADER`, `EXEC_HS_BINARY`) stops the
-  transport: every later RPC fails with `ENODEV` until the GPU is booted again, and a sleep does not save GSP-RM.
-- **Why:** GSP-RM may still be suspended for the request. Each RPC would then wait for its whole deadline under the RM
-  lock, and the mailbox bit that says "suspended for a sleep" would be ambiguous.
+- **nvdriver:** by default the transport stays up, as stock's does. After the first failed or refused falcon request
+  (`EXEC_GENERIC_BOOTLOADER`, `EXEC_HS_BINARY`) no sleep saves GSP-RM until the GPU is booted again, also when a resume
+  completed since: the sleep takes the full teardown, and programs on the GPU are lost. With `gsp_strict=1` the
+  transport stops at once and every later RPC fails with `ENODEV` until then.
+- **Why:** GSP-RM may still be suspended for the request. The mailbox bit that says "suspended for a sleep" would then be
+  ambiguous, and Booter must not save such a GSP-RM. Each RPC would also wait for its whole deadline under the RM lock;
+  `gsp_strict=1` avoids that.
 - **Stock's likely reason:** guess: a request can fail without leaving GSP-RM suspended, and the timeout count already
   ends the other case.
-- **Suspect it when:** the log has `GSP-RM transport stopped after a failed falcon request` and every RM call that
-  needs GSP-RM fails from there on, where stock logs one failed event and keeps working. Calls the kernel side answers
-  itself, such as `GPU_GET_ID` on an existing subdevice, still succeed.
-- **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`failed_falcon_request`).
+- **Suspect it when:** the log has `GMCAPI falcon request failed, transport kept`, and later `suspend not waited for` at
+  a sleep after which programs have lost the GPU. With `gsp_strict=1` it has `GSP-RM transport stopped after a failed
+  falcon request`, and every RM call that needs GSP-RM fails from there on. Calls the kernel side answers itself, such as
+  `GPU_GET_ID` on an existing subdevice, still succeed.
+- **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`failed_falcon_request`, `falcon_failed` in `suspend_gmc`).
 - **Status:** open.
 
 ### SD-1818b: a context buffer in register memory cannot be mapped by UVM

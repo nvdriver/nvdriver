@@ -359,7 +359,7 @@ impl Ga10xGsp {
             let meta = self.save.meta.addr();
             self.wait_gfw_boot_and_set_time()
                 .and_then(|()| self.run_ad10x_scrubber_if_needed())
-                .and_then(|()| self.booter_load(meta))
+                .and_then(|()| self.booter_load(meta, gsp_boot_dump::BooterPhase::Resume))
         } else {
             // the core is halted, so the boot firmware of the last boot is not read any more
             self.fmc.free(&mut self.dma);
@@ -514,6 +514,25 @@ mod tests {
         let mut halted = test_gmc_rpc_header(PMU_HALTED, 0);
         let length = halted.len() as u32;
         fw::wr32(&mut halted, 8, length).unwrap();
+        // default (gsp_strict=0): a refused falcon request keeps the transport up, as stock does, and the resume is answered
+        for records in [
+            [(NVDM_TYPE_GMCAPI, &done[..]), (NVDM_TYPE_GMCAPI, &refused[..])],
+            [(NVDM_TYPE_GMCAPI, &refused[..]), (NVDM_TYPE_GMCAPI, &done[..])],
+        ] {
+            with_test_gmc_pci(&records, |gsp| {
+                assert!(!gsp.strict);
+                assert_eq!(gsp.wait_resume_done_gmc(), Ok(()));
+                assert!(gsp.running);
+            });
+        }
+        // a halt stops the transport whatever gsp_strict says
+        for records in [
+            [(NVDM_TYPE_GMCAPI, &done[..]), (NVDM_TYPE_RM_RPC, &halted[..])],
+            [(NVDM_TYPE_RM_RPC, &halted[..]), (NVDM_TYPE_GMCAPI, &done[..])],
+        ] {
+            with_test_gmc_pci(&records, |gsp| assert_eq!(gsp.wait_resume_done_gmc(), Err(ENODEV)));
+        }
+        // gsp_strict=1: a refused falcon request stops the transport at once
         for records in [
             [(NVDM_TYPE_GMCAPI, &done[..]), (NVDM_TYPE_GMCAPI, &refused[..])],
             [(NVDM_TYPE_GMCAPI, &refused[..]), (NVDM_TYPE_GMCAPI, &done[..])],
@@ -537,19 +556,38 @@ mod tests {
     }
 
     #[test]
-    fn failed_falcon_command_stops_default_transport() {
+    fn failed_falcon_command_keeps_the_default_transport() {
         with_test_gmc_pci(&[], |gsp| {
             assert!(!gsp.strict);
+            assert_eq!(gsp.gmc_falcon_result(b"done\0", Err(super::super::NV_ERR_TIMEOUT)), Ok(()));
+            assert!(gsp.running);
+            assert!(gsp.falcon_failed);
+        });
+    }
+
+    #[test]
+    fn failed_falcon_command_stops_the_strict_transport() {
+        with_test_gmc_pci(&[], |gsp| {
+            gsp.strict = true;
             assert_eq!(gsp.gmc_falcon_result(b"done\0", Err(super::super::NV_ERR_TIMEOUT)), Err(ENODEV));
             assert!(!gsp.running);
         });
     }
 
-    /// GSP-RM that waits for a refused falcon request shows the mailbox bit of a suspend: Booter must not save it.
+    /// GSP-RM that waits for a refused falcon request shows the mailbox bit of a suspend: Booter must not save it,
+    /// with or without `gsp_strict`. Only strict stops the transport.
     #[test]
     fn a_615_suspend_is_not_confirmed_after_a_refused_falcon_request() {
         use nv_rs_core::gpu::gsp_rpc::{gmcapi_cmd::EXEC_HS_BINARY, NVDM_TYPE_GMCAPI};
         with_test_gmc_pci(&[(NVDM_TYPE_GMCAPI, &gmc_event(EXEC_HS_BINARY))], |gsp| {
+            assert!(!gsp.strict);
+            gsp.fwr(GSP, 0x040, 0x8000_0000);
+            assert!(!gsp.suspend_gmc(0));
+            assert!(gsp.falcon_failed);
+            assert!(gsp.running);
+        });
+        with_test_gmc_pci(&[(NVDM_TYPE_GMCAPI, &gmc_event(EXEC_HS_BINARY))], |gsp| {
+            gsp.strict = true;
             gsp.fwr(GSP, 0x040, 0x8000_0000);
             assert!(!gsp.suspend_gmc(0));
             assert!(!gsp.running);

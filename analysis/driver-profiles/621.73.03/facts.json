@@ -236,9 +236,9 @@
   "wpr.vgaWorkspaceSize": 192
  },
  "generation": {
-  "data/class-db.json": "c3e99af3ac647b4e04c1c5909f10f8d3fbf4c75937c0a89cbbb6dda2d4347a7e",
+  "data/class-db.json": "fe25926a8b45af9100d38fe29bbee35bf8076cc4b89d90b365f9291e8bb5189e",
   "data/keys.json": "a4e9ff5e65c54a31df138c8d426ab52dde9c479b7c6648da07428397727fbe6b",
-  "data/references.json": "a18fcb16ff9ab3eff05fe6938ce723f5d353e66455d9c1c1494a24e1c0e9c56e",
+  "data/references.json": "d4ebb133e6acb53e92684ace0174258dc51324dd42725db9563ecb9420d41e9d",
   "data/rmapi-tables-open.json": "06f0df6abc9bc32648f453f1b2a81f40181527a4dbd85a51029a5570e1ac4608",
   "data/rpc.json": "dc7eb57e30775d16cd02c6e787dd3012bc97261f39e93f19571fdb327fc2f8bb",
   "data/sources.json": "be6211b66c5ed1938069e583eaf141415824d3a77eb47704cb6ae540834ed450",

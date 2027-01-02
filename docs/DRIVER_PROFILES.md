@@ -240,9 +240,9 @@ predecessor and would replace a report made against another base.
 
 A report compares a release with its base only. What is still open in the base's report (and, in turn, its base's)
 is open in the release as well: `open_items` adds those items, each id once, and they are closed in the
-`reviewed.json` of the release whose report raised them (for 621.73.03's inherited items, 620.85.02's or 615.71.09's), not in the
-release's own. For example, 621.73.03 against 620.85.02 lists no blocking item of its own (4 data and 1
-informational hardware line). All four compiled-in profiles (`615.71.09`, `620.73.04`, `620.85.02`, `621.73.03`)
+`reviewed.json` of the release whose report raised them (for 621.73.03's inherited items, that of 620.85.02, 620.73.04
+or 615.71.09), not in the release's own. For example, 621.73.03 against 620.85.02 lists no blocking item of its own
+(4 data and 1 informational hardware line). All four compiled-in profiles (`615.71.09`, `620.73.04`, `620.85.02`, `621.73.03`)
 currently have `open_items: 0` offline, while bare-`master` silicon trial runs are to be recorded in
 [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md).
 
@@ -293,7 +293,8 @@ has; the module that is installed or loaded may come from another build. `genera
 `kernel-open/nvidia/nv-rs-profiles.h`, which `nvidia_rs.ko` states as `modinfo -F nv_rs_profiles` (the compiled-in
 releases, oldest first), `modinfo -F nv_rs_profile_chips` (the chip families each of them accepts; an accepted
 family need not have booted on hardware yet: `docs/PARITY_AND_UNLOCKS.md` has the runs) and
-`modinfo -F nv_rs_profile_gb20x_fw` (the GB20x bootloader and FMC each of them requests; none: 580's). Install and
+`modinfo -F nv_rs_profile_gb20x_fw` (the GB20x bootloader and FMC each of them requests; none: 580's, which are not
+known to work with a newer release: the 580 FMC failed under 620.85.02 on an RTX 5090). Install and
 reload refuse a staged `nvidia_rs.ko` that does not list the release, or not this GPU's family for it, or whose GB20x
 files are not installed, before they change anything. Set `NV_RS_PCI_TARGET` to the GPU's PCI address first: the
 default is `0000:01:00.0`, and when no device can be read there, the checks of the family and of the boot files are

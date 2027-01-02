@@ -61,219 +61,59 @@
  },
  "function:_gpushareddataGetPollDataUnion": {
   "evidence": "1056ab018322ac63",
-  "note": "[OGKM 615.71.09 / 620.85.02] kernel/gpu/gpu_user_shared_data.c: 620 walks the GPU's own RUSD object list (pGpu->userSharedData.rusdObjList, under the GPU-group lock) instead of every client's GpuUserSharedData descendants filtered by pGpu. The result is unchanged: the union of the masks and the minimum of the intervals of the RUSD objects on that GPU, starting from the default interval. rusd.rs keeps that rule (objects filtered by GPU, mask union, interval minimum; Rusd::update adds the kernel side's own mask where stock adds its permanent one); no code change."
- },
- "function:_issuePteDescRpc": {
-  "evidence": "3fc2d1625b11455c",
-  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 615.71.09/620.73.04/620.85.02 (rpc.c:2313/2542/2542); 580.178.04:2252 differs only vgpu_rpc_message_header_v -> rpcGetVgpuMessageHeader(pRpc). No wire-format change; no port."
+  "note": "615.71.09 walks every client's GpuUserSharedData descendants and keeps those of pGpu; 620.73.04 walks pGpu->userSharedData.rusdObjList under the GPU group lock. Same result: the union of polledDataMask and the minimum pollingIntervalMs (starting from defaultPollingIntervalMs) over this GPU's RUSD objects. rmapi/rusd.rs `helper` filters the objects by GPU and computes exactly that; no change."
  },
  "function:_issueRpcLarge": {
   "evidence": "7066a82f278f7f41",
-  "note": "[OGKM 615.71.09 / 620.85.02] kernel/vgpu/rpc.c: 620 adds controlCmd to the timeout prints and, for GSP_RM_CONTROL, returns NV_ERR_NO_MEMORY when the first reply is header-only with rpc_result NV_ERR_NO_MEMORY (GSP-RM could not reassemble the request). gpu/ga10x_gsp.rs rpc_large_for already ends on that short record without waiting for continuation records, hands rpc_result 0x51 to the caller and marks the outstanding continuation replies stale (test gmc_large_rpc_mctp_nvdm_tx_fragmentation_and_rx_reassembly, case 2). Only the log text differs; no code change."
- },
- "function:_kbusGetSizeOfBar2PageDir_GM107": {
-  "evidence": "abcc1577bc84945c",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (kern_bus_gm107.c:4310 in 620.73.04)."
- },
- "function:_memUtilsAllocCe_GM107": {
-  "evidence": "5655860d826a9113",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (mem_utils_gm107.c:925 in 620.73.04)."
- },
- "function:_vgpuGspSendRequest": {
-  "evidence": "373b2631f2dd1953",
-  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 (rpc.c:1248/1277/1348/1348)."
- },
- "function:_vgpuGspTeardownCommunicationWithPlugin": {
-  "evidence": "bd61596fd202028e",
-  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 (rpc.c:1288/1319/1390/1390)."
- },
- "function:ceIsCeGrce": {
-  "evidence": "b650778454df0a04",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (kernel_ce_shared.c:38 in 620.73.04)."
+  "note": "620.73.04 rpc.c: a split GSP_RM_CONTROL answered with the header alone and rpc_result NV_ERR_NO_MEMORY (GSP-RM could not reassemble it) returns NV_ERR_NO_MEMORY without waiting for the continuation records; the rest is controlCmd in log lines. gpu/ga10x_gsp.rs rpc_large_for ends a reply on a short record, returns its rpc_result and marks the continuation replies stale, so the control fails with NV_ERR_NO_MEMORY as in stock; pinned by ga10x_large_rpc_reassembly_failure_returns_no_memory (profile refresh PR)."
  },
  "function:channelAllocate": {
-  "evidence": "c73a8b3bd37644b6",
-  "note": "Differs from 615.71.09: 620 drops SLI_LOOP_START/END around hUserdMemory/userdOffset and takes the error notifier's kernel address without a subdevice index. With one subdevice both give the same values; the allocation parameters that kchan.rs cites are unchanged. (nv_gpu_ops.c:5907)"
- },
- "function:circularQueueInitCommon": {
-  "evidence": "2eadb6491db80a77",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (queue.c:30 in 620.73.04)."
- },
- "function:circularQueueInitNonManaged_IMPL": {
-  "evidence": "920db112826a5711",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (queue.c:108 in 620.73.04)."
- },
- "function:circularQueueIsEmpty_IMPL": {
-  "evidence": "221246a2435e94f8",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (queue.c:146 in 620.73.04)."
- },
- "function:circularQueuePopAndCopyNonManaged_IMPL": {
-  "evidence": "53aaefd39cf3dba9",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (queue.c:260 in 620.73.04)."
- },
- "function:ctrlparamAcquire": {
-  "evidence": "7830341407f9958d",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (rmapi_deprecated_control.c:206 in 620.73.04)."
+  "evidence": "d7850fa85163a5cb",
+  "note": "620.73.04 nv_gpu_ops.c removes SLI from channelAllocate: errorNotifier = KernelVAddr (no subdevice index), no device GPU mask to the error-notifier mapping, no SLI loop around hUserdMemory/userdOffset. Single-GPU behaviour is unchanged; gpu/kchan.rs cites only the channel-before-copy-object allocation order, which is unchanged. No change."
  },
  "function:embeddedParamCopyIn": {
   "evidence": "613819df306d95fe",
   "note": "embedded_param_copy.c (620.73.04/620.85.02 identical body_sha256): diff added PRIVILEGED_SIZE_LIMIT on 0x0000_0602 / 0x2080_2402 and added 0xa083_0103 (VIRTUAL_DISPLAY_GET_DEFAULT_EDID) and 0x2080_01f2 (GSP_CRYPTO_CONTROL). All four are already in NVP64_CONTROLS_620 (gsp_pointer_controls.rs:50,68,74,88); verified with tools/check_pointer_controls.py against ogkm-620.73.04 (53 NvP64 + 13 pointer controls: ok). (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
  },
- "function:engineAllocate": {
-  "evidence": "2de866e0e52159da",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (nv_gpu_ops.c:6339 in 620.73.04)."
- },
- "function:getGpcTpcInfo": {
-  "evidence": "7274abc92572cb32",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (nv_gpu_ops.c:7147 in 620.73.04)."
- },
  "function:gmcapiDispatch": {
   "evidence": "d158600f7155a136",
   "note": "gmcapi_impl.c:47-147 (620.73.04/620.85.02 identical body_sha256): gmcapiDispatch now passes GMCAPI_CONTEXT directly to gpuSendGmcRpc (which also enforces maxOutParamSize <= largeRpcSize - sizeof(GMCAPI_HEADER) and returns pRpcHdr->response.status). Ported max_response_size check to stage_gmc_request and added check_gmc_request in gsp_gmc.rs; gsp_gmc_tests replays every profile's full vectors/gmcapi.rs (Event, Request, Drain). (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
  },
- "function:gmcapiLoadAndExecGenericBootloader": {
-  "evidence": "48920c46a468e46d",
-  "note": "Body identical in 615.71.09/620.73.04/620.85.02 without comments and white space (kernel_gsp.c:573 in 620.73.04). 580.178.04 has no such function."
- },
- "function:kbusGetSizeOfBar2PageDirs_GM107": {
-  "evidence": "d57b38c835243049",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (kern_bus_gm107.c:4345 in 620.73.04)."
- },
- "function:kbusSetBarsApertureSize_GM107": {
-  "evidence": "510e2a1e3b7ca33c",
-  "note": "Body identical in 615.71.09/620.73.04/620.85.02 without comments and white space (kern_bus_gm107.c:4256 in 620.73.04). 580.178.04 differs."
- },
- "function:kceGetFaultMethodBufferSize_IMPL": {
-  "evidence": "4a1510b8b9dd2b01",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (kernel_ce.c:843 in 620.73.04)."
- },
- "function:kcrashcatEngineGetScratchOffsets_TU102": {
-  "evidence": "b3e7d25d07200012",
-  "note": "Master ga10x_gsp.rs dump_gmc cites this TU102 scratch layout. Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 (kernel_crashcat_engine_tu102.c:60)."
- },
- "function:kdispIntrRetrigger_v05_01": {
-  "evidence": "422643cec5f667cf",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (kern_disp_0501.c:421 in 620.73.04)."
- },
- "function:kflcnSwitchToFalcon_GA102": {
-  "evidence": "24b10c2bf8ee5310",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (kernel_falcon_ga102.c:127 in 620.73.04)."
- },
- "function:kgmmuFmtInitLevels_GP10X": {
-  "evidence": "06321c51c4e80060",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (kern_gmmu_fmt_gp10x.c:48 in 620.73.04)."
- },
- "function:kgspGetBinArchiveGspRmBoot_GA100": {
-  "evidence": "a91575c132e1815f",
-  "note": "Master gsp_ucode.rs cites g_bindata_kgspGetBinArchiveGspRmBoot_GA100.c at 580.178.04. Getter body is `return &archive` in all four releases. Compressed UCODE_IMAGE payload (811 B) is byte-identical across 580.178.04/615.71.09/620.73.04/620.85.02; 615+ only re-encodes the array as NvU64. No firmware update; no port."
- },
- "function:kheadWriteVblankIntrEnable_KERNEL_v05_02": {
-  "evidence": "726422002691189a",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (kernel_head_0502.c:42 in 620.73.04)."
- },
- "function:krcErrorSetNotifier_IMPL": {
-  "evidence": "f5e556e05d053f47",
-  "note": "Body identical in 615.71.09/620.73.04/620.85.02 without comments and white space (kernel_rc_notification.c:236 in 620.73.04). 580.178.04 differs."
- },
- "function:memmgrReserveZeroFbAddressAsRegion": {
-  "evidence": "e39c73f879145e38",
-  "note": "Body identical in 615.71.09/620.73.04/620.85.02 without comments and white space (mem_mgr.c:685 in 620.73.04). 580.178.04 has no such function."
- },
  "function:nvGpuOpsDupAddressSpace": {
-  "evidence": "9dc435df65006ed9",
-  "note": "Differs from 615.71.09: 620 holds the API and client locks over the whole lookup and refuses a parent that is no Device with NV_ERR_INVALID_OBJECT, which uvm/address_space.rs does. Status for an unknown client is NV_ERR_INVALID_CLIENT in both (615 rs_utils.c:41-43); the order of the checks is unchanged. (nv_gpu_ops.c:2739)"
+  "evidence": "2cd1680622a31958",
+  "note": "620.73.04 holds the RM API and the client lock across both lookups (unknown client still NV_ERR_INVALID_CLIENT, as serverutilGetResourceRef gave in 615), and a VA space whose parent is not a Device returns NV_ERR_INVALID_OBJECT (580/615: NV_ASSERT, then a null Device dereference). uvm/address_space.rs dup_address_space now returns NV_ERR_INVALID_OBJECT there instead of refusing the call as unavailable (profile refresh PR)."
  },
  "function:nvGpuOpsGetChannelResourcePtes": {
-  "evidence": "fff86404bf33f4b9",
-  "note": "Differs from 615.71.09: 620 also accepts ADDR_REGMEM, for the GTA work queue it adds to the context buffers (comment at nv_gpu_ops.c:361). uvm/channel.rs still answers NV_ERR_NOT_SUPPORTED for it (SD-1818b). The PTE privilege rule that mmu_v2.rs cites is unchanged. (nv_gpu_ops.c:11121)"
- },
- "function:nvGpuOpsGetNonReplayableFaults": {
-  "evidence": "de0799ab7418f1f3",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (nv_gpu_ops.c:9964 in 620.73.04)."
- },
- "function:nvGpuOpsHasPendingNonReplayableFaults": {
-  "evidence": "8f531460736b3770",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (nv_gpu_ops.c:9921 in 620.73.04)."
+  "evidence": "1f3b2a71b98d6615",
+  "note": "620.73.04 also accepts a resource in ADDR_REGMEM (was NV_ERR_NOT_SUPPORTED); SYSMEM/FBMEM handling is unchanged. nvdriver's retained-channel descriptors are system or video memory only (uvm/channel.rs, MemorySpace has no register aperture), so the branch cannot be reached; a retain path that hands out a register-aperture buffer would first need nvGpuOpsBuildExternalAllocPtes' REGMEM PTEs ported. No change."
  },
  "function:nvGpuOpsRetainChannel": {
   "evidence": "4185a9dc1a0b6879",
   "note": "nv_gpu_ops.c (620.73.04/620.85.02 identical body_sha256): diff switched to dual-client lock, populated Hopper-only pWorkSubmissionToken (NULL on Ada/Blackwell+), and replaced pRunlistPRIBaseRegister with workSubmissionOffset. Cited only in rmapi/channel.rs:4688 (channel_info for nvdriver's in-tree UVM, which does not export the external 620 KAPI struct); no behavioral gap on Ada/Volta. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
  },
- "function:nvGpuOpsVerifyChannel": {
-  "evidence": "a0b7feb6a515f939",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (nv_gpu_ops.c:10099 in 620.73.04)."
- },
  "function:nvUvmInterfaceSessionCreate": {
   "evidence": "e0ab6b58d1672f75",
   "note": "nv_uvm_interface.c (620.73.04/620.85.02 identical body_sha256): diff added READ_ONCE and nonAtsDevicePresent/cdmmEnabled/tdispEnabled fields to 620 UvmPlatformInfo. Cited in uvm/interface_dispatch.rs:511 for the 580 uvm_bridge ABI (size_of::<UvmPlatformInfo>() == 2 asserted in interface_abi.rs:250 and checked by check_uvm_symbol_conformance.py); nvdriver implements /dev/nvidia-uvm in-tree and does not link external 620 nvidia-uvm.ko. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
  },
- "function:osFlushCpuWriteCombineBuffer": {
-  "evidence": "2a453f2f3bb3d2de",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (os.c:1903 in 620.73.04)."
+ "function:osGetTimeoutParams": {
+  "evidence": "dc90d4cf6a19fcc7",
+  "note": "620.73.04 os.c osGetTimeoutParams replaces the 615 literals 1.8e6 / 4e6 / 30e6 with NV_GPU_DEFAULT_TIMEOUT_US_{VGPU,GRAPHICS_MODE,COMPUTE_MODE} (g_gpu_nvoc.h:907-912: 1800000, 4000000, 30000000). Same timeouts. nvdriver keeps GPU_TIMEOUT_DEFAULT 4 s on bare-metal graphics (kernel/ga10x_gsp.rs GPU_TIMEOUT_US, kernel/uvm_kchan.rs PUSH_TIMEOUT_US) and sends the 620 system-info timeout keys from the profile facts. No change."
  },
- "function:osGetCurrentProcessName": {
-  "evidence": "07f71eebe312e274",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (os.c:724 in 620.73.04)."
- },
- "function:osIsr": {
-  "evidence": "3e372b2709c5ee16",
-  "note": "Body identical in 615.71.09/620.73.04/620.85.02 without comments and white space (unix_intr.c:485 in 620.73.04). 580.178.04 differs."
- },
- "function:osSpinLoop": {
-  "evidence": "66da1872bc42a228",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (os.c:810 in 620.73.04)."
- },
- "function:queueGetCount": {
-  "evidence": "fe11394a6420eb6b",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (queue.c:51 in 620.73.04)."
- },
- "function:rmapiParamsCopyIn": {
-  "evidence": "a5ae32a8b474c30b",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (param_copy.c:201 in 620.73.04)."
- },
- "function:rpcGetGspStaticInfo_v14_00": {
-  "evidence": "483e08c981069133",
-  "note": "Body identical in 615.71.09/620.73.04/620.85.02 without comments and white space (rpc.c:10549 in 620.73.04). 580.178.04 differs."
- },
- "function:rpcRmApiAlloc_GSP": {
-  "evidence": "cc2b0c289b593d90",
-  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 615.71.09/620.73.04/620.85.02 (rpc.c:10941/11716/11716); vs 580.178.04:11138 the only delta is late rpc_params = &rpcGetVgpuMessageData(pRpc)->gsp_rm_alloc_v03_00 after rpcWriteCommonHeader (same cleanup as rpcRmApiControl_GSP). Zero wire-format change; no port."
+ "function:osRmInitRm": {
+  "evidence": "cb451b87c47dbea7",
+  "note": "620.73.04 osinit.c osRmInitRm writes NV_REG_ENABLE_NUMA = 0 when RmForceBarPath is set; 615 wrote NV_REG_ENABLE_USER_NUMA_MANAGEMENT. The PCIe Relaxed Ordering keys nvdriver cites (ga10x_gsp.rs, gsp_gmc.rs) are unchanged. nvdriver has no NUMA-onlining path and sends neither key. No change."
  },
  "function:rpcRmApiControl_GSP": {
   "evidence": "0573e784e00b6d0f",
   "note": "rpc.c (620.73.04/620.85.02 identical body_sha256): diff is C-side cleanup only (pCallContext = NULL, bFreeSerializeStructures, NV_ASSERT_OR_ELSE goto done, late rpc_params assignment after rpcWriteCommonHeader). Zero wire-format, FINN serialization, or routing change. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
  },
- "function:rpcRmApiDupObject_GSP": {
-  "evidence": "9a5e0c750a2bf433",
-  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 615.71.09/620.73.04/620.85.02 (rpc.c:11063/11838/11838); vs 580.178.04:11259 only late rpc_params via rpcGetVgpuMessageData. Zero wire-format change; no port."
- },
- "function:rpcRmApiFree_GSP": {
-  "evidence": "bc7a7a0e38ad4187",
-  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 615.71.09/620.73.04/620.85.02 (rpc.c:11116/11891/11891); vs 580.178.04:11311 only late rpc_params via rpcGetVgpuMessageData. Zero wire-format change; no port."
- },
- "function:rpcWriteCommonHeader": {
-  "evidence": "3c8c2112be62a870",
-  "note": "Master ga10x_gsp.rs zeros/writes rpc_message_header_v before large RPC records. Body in rmapi/rpc_common.c identical in 615.71.09/620.73.04/620.85.02 (:124); vs 580.178.04:124 only vgpu_rpc_message_header_v -> rpcGetVgpuMessageHeader(pRpc). Same header fields written; no port."
- },
- "function:scrubSubmitPages": {
-  "evidence": "27cd79fb59f1047b",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (phys_mem_allocator_util.c:42, mem_scrub.c:405 in 620.73.04)."
- },
- "function:serverFreeResourceRpcUnderLock": {
-  "evidence": "a74a3d10c46262ab",
-  "note": "Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 without comments and white space (alloc_free.c:978, rs_server.c:303 in 620.73.04)."
- },
  "function:translateAllocFlagsToVASpaceFlags": {
   "evidence": "86bd390ff013ca0d",
   "note": "vaspace_api.c:545-638 (620.73.04/620.85.02 identical body_sha256): 620 deleted NV_VASPACE_ALLOCATION_FLAGS_IS_MIRRORED (0x20) and IS_FLA and removed the IS_EXTERNALLY_OWNED && SET_MIRRORED rejection; non-test ATS checks remain unchanged. Gated FLAG_MIRRORED checks in rmapi/vaspace.rs on active profile major < 620 (mirrored_flag_supported) with unit tests across 580/615/620/621. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
  },
- "function:vgpuGspMakeBufferAddress": {
-  "evidence": "ff919274547e89d8",
-  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c:1283. Body identical in 615.71.09/620.73.04/620.85.02 (rpc.c:1212/1283/1283); vs 580.178.04:1184 adds VGPU_SHARED_MEMORY_BUFFER_SIZE_8K and early-return on invalid space/size. Our make_buffer_address follows the 615+ body; no further port."
- },
  "function:vgpuGspSetupBuffers": {
   "evidence": "674bfe9780795653",
-  "note": "[OGKM 615.71.09 / 620.85.02] kernel/vgpu/rpc.c: 620 adds the vGPU guest's MCTP RPC setup, GSP RPC path configuration and MCTP event enable. vGPU guest only. vgpu_mediator.rs is a protocol engine with no kernel-side user and cites the function for the buffer layout only; the new steps are not modelled and nvidia_rs runs no vGPU guest. No code change; to be ported with any 6xx vGPU guest support."
+  "note": "620.73.04 guest setup adds _setupGspMCTPRpc (requests MCTP_RPC and MCTP_EVENTS in requestedGspCaps), _configureGspRpcPath and _configureGspMCTPEvents, which switch to MCTP framing only when the host grants the bits in enabledGspCaps. vgpu_mediator.rs answers enabledGspCaps = 0, so a 620 guest keeps the legacy raw VRPC path and event ring (pinned by its test asserting enabled_gsp_caps == 0). No change."
  },
  "gmcapi:0x30002": {
   "evidence": "65d539dd7ac937a4",

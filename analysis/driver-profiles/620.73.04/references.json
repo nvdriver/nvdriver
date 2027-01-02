@@ -9,6 +9,11 @@
   "sha256": "d66dedcefa65b88e01a6b009018f0fc258eb1cb49e4ea56b704807f30d00c43b",
   "body_sha256": "d66dedcefa65b88e01a6b009018f0fc258eb1cb49e4ea56b704807f30d00c43b"
  },
+ "_issueRpcAsync": {
+  "file": "src/nvidia/src/kernel/vgpu/rpc.c",
+  "sha256": "7612637c7ae9fce08023475183ebe9c2bef84ae89f6996841fd075a56357013f",
+  "body_sha256": "7612637c7ae9fce08023475183ebe9c2bef84ae89f6996841fd075a56357013f"
+ },
  "_issueRpcLarge": {
   "file": "src/nvidia/src/kernel/vgpu/rpc.c",
   "sha256": "9aaf241f14c184127dc5e03b72b788d20390a4f4644e181a5113ec799bd579e8",
@@ -108,6 +113,26 @@
   "file": "src/nvidia/src/libraries/nvoc/src/event_runtime.c",
   "sha256": "d8a63ce24ca6192255ff7fbbddd027f2ba4a6ebf694563322ff4f3e56c0674e8",
   "body_sha256": "d8a63ce24ca6192255ff7fbbddd027f2ba4a6ebf694563322ff4f3e56c0674e8"
+ },
+ "finnDeserializeInternal_FINN_RM_API": {
+  "file": "src/nvidia/interface/rmapi/src/g_finn_rm_api.c",
+  "sha256": "8b8784a6696e51371027947e0df0a80033145ebbffedd239f18fa0bf1a3f6e67",
+  "body_sha256": "8b8784a6696e51371027947e0df0a80033145ebbffedd239f18fa0bf1a3f6e67"
+ },
+ "finnSerializeInternal_FINN_RM_API": {
+  "file": "src/nvidia/interface/rmapi/src/g_finn_rm_api.c",
+  "sha256": "e975b4dcb0e1868ee8bd909462a7745f1fe76827e0ce12eab1b931798879bd64",
+  "body_sha256": "e975b4dcb0e1868ee8bd909462a7745f1fe76827e0ce12eab1b931798879bd64"
+ },
+ "finnSerializeRoot_FINN_RM_API": {
+  "file": "src/nvidia/interface/rmapi/src/g_finn_rm_api.c",
+  "sha256": "1d31daaa510a3f07ebf61b1f972de28f787e9c26b8bd474b63c2978cad46b47f",
+  "body_sha256": "1d31daaa510a3f07ebf61b1f972de28f787e9c26b8bd474b63c2978cad46b47f"
+ },
+ "finnSerializeUnion_NV402C_CTRL_I2C_TRANSACTION_DATA": {
+  "file": "src/nvidia/interface/rmapi/src/g_finn_rm_api.c",
+  "sha256": "23849befeffa678326c01c5d3efd42ee680a32236b21676fd8c7ccbd352c9d9d",
+  "body_sha256": "23849befeffa678326c01c5d3efd42ee680a32236b21676fd8c7ccbd352c9d9d"
  },
  "getGpcTpcInfo": {
   "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
@@ -284,6 +309,11 @@
   "sha256": "481489ee5aac7665782e0fef295239935fece2df38e7818f8c826eac3bf721fe",
   "body_sha256": "481489ee5aac7665782e0fef295239935fece2df38e7818f8c826eac3bf721fe"
  },
+ "nvGpuOpsChannelAllocate": {
+  "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
+  "sha256": "a1ae0ff2fc5f42887abc3252e2529f6262ad9cdcca3cd9f3032fe6ada5447fd7",
+  "body_sha256": "a1ae0ff2fc5f42887abc3252e2529f6262ad9cdcca3cd9f3032fe6ada5447fd7"
+ },
  "nvGpuOpsDupAddressSpace": {
   "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
   "sha256": "4fd76396c68b4f225f0e15c1bbb379d44fd5c07d574307f854fc0c427213ca49",
@@ -303,6 +333,11 @@
   "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
   "sha256": "4a81fb2216786c3b4d6f4e319767dad61acf4e76252e420e15c5cd773d376612",
   "body_sha256": "4a81fb2216786c3b4d6f4e319767dad61acf4e76252e420e15c5cd773d376612"
+ },
+ "nvGpuOpsInitFaultInfo": {
+  "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
+  "sha256": "945a761f653d4b468c0f0087ed0c770084f7a841f53f794b2addaee367c8c4be",
+  "body_sha256": "945a761f653d4b468c0f0087ed0c770084f7a841f53f794b2addaee367c8c4be"
  },
  "nvGpuOpsRetainChannel": {
   "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
@@ -739,6 +774,11 @@
   "sha256": "439aaec9f78139f2418c38db00b2e4c55818dc4c88183b51e6c561e1edd65d5e",
   "body_sha256": "439aaec9f78139f2418c38db00b2e4c55818dc4c88183b51e6c561e1edd65d5e"
  },
+ "osGetTimeoutParams": {
+  "file": "src/nvidia/arch/nvalloc/unix/src/os.c",
+  "sha256": "af780b62acd389b0ba045d2dd79111ec29333d9fabc922f516a8061b3bdcbc88",
+  "body_sha256": "af780b62acd389b0ba045d2dd79111ec29333d9fabc922f516a8061b3bdcbc88"
+ },
  "osGpuReadReg032": {
   "file": "src/nvidia/src/kernel/os/os_init.c",
   "sha256": "872c74405f682f5ea2724bfd34c9118442dbdb172e0134858c2f3eca30b72570",
@@ -753,6 +793,11 @@
   "file": "src/nvidia/arch/nvalloc/unix/src/unix_intr.c",
   "sha256": "7697547b5e455e740fedf1e865fdc6a6f606e4dbb83a754ef86cbd85012a18ab",
   "body_sha256": "7697547b5e455e740fedf1e865fdc6a6f606e4dbb83a754ef86cbd85012a18ab"
+ },
+ "osRmInitRm": {
+  "file": "src/nvidia/arch/nvalloc/unix/src/osinit.c",
+  "sha256": "a1fa20ac98348c49b92aec5464630b967d0eff6e4b0e7728ba7c3fbd819e6c8d",
+  "body_sha256": "a1fa20ac98348c49b92aec5464630b967d0eff6e4b0e7728ba7c3fbd819e6c8d"
  },
  "osSpinLoop": {
   "file": "src/nvidia/arch/nvalloc/unix/src/os.c",
