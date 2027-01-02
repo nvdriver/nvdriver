@@ -86,6 +86,10 @@ pub const FECS_E_BAD_FWMTHD: u32 = 0x0000_0003;
 pub const FECS_ERR_VALID: u32 = 1 << 31;
 
 /// Reads a register and rejects PRI fault words (`0xbadfxxxx`, `0xffff_ffff`).
+///
+/// Kept separate from `gk104_gr::read_checked`, which is bound to `Io` and maps faults to
+/// `INVALID_STATE`; this servicer works on `RegisterIo` and reports `NvStatus(0x40)` as its
+/// own error contract, so a shared adapter would change the observable status.
 #[inline]
 fn read_checked(io: &mut impl RegisterIo, reg: u32) -> Result<u32, NvStatus> {
     let v = io.read32(reg)?;
