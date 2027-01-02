@@ -29,7 +29,7 @@ pub(super) struct Entries {
 }
 
 /// A bit field that starts in byte `at` of an entry and can go on in the next byte.
-fn field(entry: &[u8], at: usize, low: u32, width: u32) -> Option<u32> {
+pub(super) fn field(entry: &[u8], at: usize, low: u32, width: u32) -> Option<u32> {
     let first = u32::from(*entry.get(at)?);
     let next = entry.get(at + 1).map_or(0, |&byte| u32::from(byte));
     Some((first | next << 8) >> low & ((1 << width) - 1))
@@ -175,6 +175,8 @@ pub(super) struct Used {
     pub(super) set: Entries,
     /// The bits of strap bytes 0 to 3 that are not the same in all rows.
     pub(super) differs: [u8; 4],
+    /// The same for byte 15 of the clock row.
+    pub(super) row_15_differs: u8,
     pub(super) scripts: [Scripts; 2],
 }
 
@@ -182,6 +184,7 @@ impl Used {
     pub(super) const EMPTY: Self = Self {
         set: Entries::EMPTY,
         differs: [0; 4],
+        row_15_differs: 0,
         scripts: [Scripts::EMPTY; 2],
     };
 
@@ -199,6 +202,7 @@ impl Used {
     pub(super) fn clear(&mut self) {
         self.set.clear();
         idx::zero(&mut self.differs);
+        self.row_15_differs = 0;
         for scripts in &mut self.scripts {
             scripts.len = 0;
         }
@@ -234,6 +238,7 @@ impl Used {
             {
                 *differs |= a ^ b;
             }
+            self.row_15_differs |= entries.row[15] ^ own.row[15];
             for (set, from) in [
                 (&mut self.set.row[..], &entries.row[..]),
                 (&mut self.set.strap[..], &entries.strap[..]),

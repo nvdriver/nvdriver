@@ -13,6 +13,7 @@ use super::vbios_image::{Shape, Table, VbiosError, VbiosImage};
 use crate::le::idx::{u16 as le16, u32 as le32};
 
 mod control;
+pub mod host;
 pub mod switch;
 use control::{Entries, Kind, Used};
 
@@ -602,15 +603,13 @@ struct Source {
     lines: [Option<Word>; 2],
 }
 
-/// [`memory_clock_words`], with the entries of the clock row and of the used rows in the caller's room.
-fn words_of<R: FnMut(u32) -> Option<u32>>(
+/// What the strap selects, and the Memory Clock Table and the Memory Tweak Table, if they have a form that the rules
+/// were read for.
+fn strap_tables<R: FnMut(u32) -> Option<u32>>(
     image: &mut VbiosImage<R>,
-    chip: BootId,
+    family: Family,
     (strap, mhz): (u32, u32),
-    (entries, used): (&mut Entries, &mut Used),
-    out: &mut MemClockWords,
-) -> Result<Source, Refusal> {
-    let family = family(chip).ok_or(Refusal::Chip)?;
+) -> Result<(Config, (Table, Table)), Refusal> {
     if strap > family.strap_mask {
         return Err(Refusal::StrapRange);
     }
@@ -634,12 +633,22 @@ fn words_of<R: FnMut(u32) -> Option<u32>>(
     if clock.sub_size < 9 || config.index >= clock.sub_count {
         return Err(Refusal::StrapIndex);
     }
-    let row = clock_row(image, clock, mhz)?;
-    if image.u8(clock.sub(row, config.index)?)? == 0xff {
+    Ok((config, (clock, tweak)))
+}
+
+/// Reads the clock row for `mhz` with its strap and timing entry, and what the used rows of the strap have.
+fn read_rows<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+    tables: (Table, Table),
+    index: u8,
+    mhz: u32,
+    (entries, used): (&mut Entries, &mut Used),
+) -> Result<(), Refusal> {
+    let row = clock_row(image, tables.0, mhz)?;
+    if image.u8(tables.0.sub(row, index)?)? == 0xff {
         return Err(Refusal::NoTiming);
     }
-    let tables = (clock, tweak);
-    if !entries.read(image, tables, row, config.index)? {
+    if !entries.read(image, tables, row, index)? {
         return Err(Refusal::TimingIndex);
     }
     // stock divergence SD-5463: some boards have an empty timing entry. Stock `_nv045776rm` stops the switch when the row
@@ -648,7 +657,21 @@ fn words_of<R: FnMut(u32) -> Option<u32>>(
     if entries.timing[4] & 0x7f == 0 {
         return Err(Refusal::NoTiming);
     }
-    used.read(image, tables, config.index, entries)?;
+    used.read(image, tables, index, entries)?;
+    Ok(())
+}
+
+/// [`memory_clock_words`], with the entries of the clock row and of the used rows in the caller's room.
+fn words_of<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+    chip: BootId,
+    (strap, mhz): (u32, u32),
+    (entries, used): (&mut Entries, &mut Used),
+    out: &mut MemClockWords,
+) -> Result<Source, Refusal> {
+    let family = family(chip).ok_or(Refusal::Chip)?;
+    let (config, tables) = strap_tables(image, family, (strap, mhz))?;
+    read_rows(image, tables, config.index, mhz, (entries, used))?;
     let pll = pll_words(
         image,
         &entries.row,
@@ -745,7 +768,7 @@ fn words_of<R: FnMut(u32) -> Option<u32>>(
     }
     Ok(Source {
         config,
-        clock,
+        clock: tables.0,
         dram: pll.dram.is_some(),
         lines,
     })
