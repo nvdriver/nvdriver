@@ -1,0 +1,70 @@
+/* SPDX-License-Identifier: MIT */
+/* What nvidia_rs.ko offers for the Kepler GK104 display: the Rust calls behind
+ * it and the auxiliary device nvidia_rs_kepler_drm.ko binds to. */
+#ifndef NV_RS_KEPLER_DISPLAY_H
+#define NV_RS_KEPLER_DISPLAY_H
+
+#include <linux/auxiliary_bus.h>
+#include <linux/build_bug.h>
+#include <linux/types.h>
+
+#define NV_RS_KEPLER_AUX_NAME "kepler_disp"
+#define NV_RS_KEPLER_OUTPUT_DP 0
+#define NV_RS_KEPLER_OUTPUT_DVI 1
+
+struct nv_rs_kepler_aux {
+    struct auxiliary_device adev;
+    u32 gpu_id;
+};
+
+/* What a mode switch did. Stages count from 1; the lane status, scan lines and
+ * core channel pointers are sampled once the picture is up. */
+struct nv_rs_kepler_modeset_result {
+    u32 stage, status;
+    u32 channel_method, channel_data, channel_code;
+    u32 sor, link, aux_port;
+    u32 width, height, pixel_khz;
+    u32 lanes, link_bw;
+    u32 off_stage, off_status;
+    u32 lane_status, line_first, line_second, core_get, core_put;
+};
+static_assert(sizeof(struct nv_rs_kepler_modeset_result) == 80);
+
+struct nv_rs_kepler_monitor {
+    u32 width, height, pixel_khz;
+    u8 edid[128];
+};
+static_assert(sizeof(struct nv_rs_kepler_monitor) == 140);
+
+/* From the next nv_rs_kepler_init_display on: whether screen copies may go through BAR1. */
+void nv_rs_kepler_display_set_bar1_copy(bool enabled);
+int nv_rs_kepler_display_set_rom(u32 gpu_id, const u8 *rom, size_t len);
+/* kind: which output, NV_RS_KEPLER_OUTPUT_DP or NV_RS_KEPLER_OUTPUT_DVI. */
+int nv_rs_kepler_display_detect(u32 gpu_id, u32 kind, struct nv_rs_kepler_monitor *out);
+int nv_rs_kepler_display_enable(u32 gpu_id, u32 kind, struct nv_rs_kepler_modeset_result *out);
+int nv_rs_kepler_display_blit(u32 gpu_id, const u8 *source, size_t len, u32 pitch,
+                              u32 x, u32 y, u32 width, u32 height);
+/* Experiment: flips the lit screen between two buffers aimed at scanline `target_line`; writes
+ * forty result words to `out`. See plan/12-kepler_vblank_flip.md. */
+int nv_rs_kepler_display_flip_probe(u32 gpu_id, u32 target_line, u32 kicks,
+                                   u32 gap_frames, u32 crc, u32 deadline, u32 *out);
+/* Beam position of the lit head without any lock (atomic context is fine): six words, scanline,
+ * pixel, total lines, blank start, blank end, total pixels. -ENODEV while dark. */
+int nv_rs_kepler_display_scanout(u32 gpu_id, u32 *out);
+/* Double buffering: how many framebuffers the lit screen has (2: pictures are drawn into a hidden one
+ * and flipped in at vblank), begin a picture (damage in; the rectangle to copy into the hidden buffer
+ * out, four words), and finish it (the flip). -ENODEV while dark. */
+int nv_rs_kepler_display_buffers(u32 gpu_id);
+int nv_rs_kepler_display_frame_begin(u32 gpu_id, u32 x, u32 y, u32 width, u32 height, u32 *out);
+int nv_rs_kepler_display_frame_end(u32 gpu_id);
+/* Head CRC capture, for tests: start (1) writes one CRC per frame; stop (0) fills eighteen words
+ * (entries, distinct, four most common value/count pairs, first eight in order). */
+int nv_rs_kepler_display_crc(u32 gpu_id, u32 start, u32 *out);
+int nv_rs_kepler_display_disable(u32 gpu_id, struct nv_rs_kepler_modeset_result *out);
+
+/* Offers the display of one GPU to a display driver, and withdraws it. Removal
+ * unbinds that driver, which turns the output off. */
+void nv_rs_kepler_aux_add(struct device *parent, u32 gpu_id);
+void nv_rs_kepler_aux_remove(u32 gpu_id);
+
+#endif
