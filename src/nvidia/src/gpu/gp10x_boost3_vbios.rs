@@ -353,6 +353,12 @@ fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<Option<u32>, Boost3
     Ok(Some(u32::from(raw >> 5)))
 }
 
+/// Strict GP102 Boost 3.0 INA3221 admission parser over an assembled `&[u8]` ROM slice.
+///
+/// Separate from `rmapi::nvml_ctrl::read_prom_vbios_ina3221` (which streams 32-bit words from
+/// `PROM_BASE` and returns the first <=100 mOhm sensor for NVML telemetry): Boost 3.0 admission
+/// must walk the full declared table extents, fail closed on duplicate INA3221 records, dangling
+/// `0xff` EXTDEV slots, fractional UFXP8.8 shunts, and shunts > 20 mOhm (`SD-5596`).
 fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3Refusal> {
     // DCB 4.1 header -> I2C table (+0x04) and EXTDEV table (+0x12) (Nouveau bios/{i2c,extdev}.c).
     let dcb_tail = required_dcb_subtable(rom, rom, 0x36, Boost3Refusal::Ina3221Vbios)?;
@@ -947,9 +953,29 @@ mod tests {
             let e1 = 0x0408 + 21;
             dup_ina[e1] = 1;
             dup_ina[e1 + 1] = 0; // same INA3221 EXTDEV 0
+            dup_ina[e1 + 2] = 1; // UFXP8.8 unit bit so record 1 is independently valid
             dup_ina[e1 + 6] = shunt1;
             dup_ina[e1 + 8] = shunt1;
             dup_ina[e1 + 10] = shunt1;
+            // Prove entry 0 alone and entry 1 alone are each independently valid before testing the pair.
+            let mut only0 = dup_ina.clone();
+            only0[e1] = 0;
+            assert_eq!(
+                Boost3VbiosConfig::from_rom(&only0, GP102_BOOT0, PCI_ID_GTX_1080_TI)
+                    .unwrap()
+                    .ina3221
+                    .shunt_mohm,
+                [u32::from(shunt0); 3]
+            );
+            let mut only1 = dup_ina.clone();
+            only1[0x0408] = 0;
+            assert_eq!(
+                Boost3VbiosConfig::from_rom(&only1, GP102_BOOT0, PCI_ID_GTX_1080_TI)
+                    .unwrap()
+                    .ina3221
+                    .shunt_mohm,
+                [u32::from(shunt1); 3]
+            );
             assert_eq!(
                 Boost3VbiosConfig::from_rom(&dup_ina, GP102_BOOT0, PCI_ID_GTX_1080_TI),
                 Err(Boost3Refusal::Ina3221Vbios)
