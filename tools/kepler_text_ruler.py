@@ -11,7 +11,6 @@ last column of every line is '#'.
 """
 import fcntl
 import os
-import stat
 import struct
 import sys
 import termios
@@ -53,21 +52,6 @@ def ruler(cols: int, rows: int) -> str:
     return "\n".join(lines)
 
 
-def _same_terminal(fd_a: int, fd_b: int) -> bool:
-    st_a, st_b = os.fstat(fd_a), os.fstat(fd_b)
-    if not (stat.S_ISCHR(st_a.st_mode) and stat.S_ISCHR(st_b.st_mode)):
-        return False
-    if st_a.st_rdev == st_b.st_rdev:
-        return True
-    if not (os.isatty(fd_a) and os.isatty(fd_b)):
-        return False
-    try:
-        return os.path.realpath(os.ttyname(fd_a)) == os.path.realpath(os.ttyname(fd_b))
-    except OSError:
-        # Suppress when both are TTYs and identity cannot be established (e.g. /dev/tty alias).
-        return True
-
-
 def main() -> int:
     if len(sys.argv) == 3 and sys.argv[1] == "--size":
         cols, rows = (int(v) for v in sys.argv[2].split("x"))
@@ -85,9 +69,10 @@ def main() -> int:
         print(f"invalid terminal size {cols}x{rows} on {sys.argv[1]}", file=sys.stderr)
         return 1
     os.write(fd, b"\033[2J\033[H" + ruler(cols, rows).encode())
-    # Print the status line only when stderr is not the target console itself,
-    # otherwise writing after a full-screen ruler scrolls away the top row.
-    if not _same_terminal(fd, 2):
+    # Print the status line only when stderr is not a terminal; on a tty it
+    # could point at the drawn console (including via /dev/tty) and scroll
+    # away the top row.
+    if not os.isatty(2):
         print(f"drew a {cols}x{rows} ruler on {sys.argv[1]}", file=sys.stderr)
     return 0
 

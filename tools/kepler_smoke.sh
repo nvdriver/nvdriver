@@ -98,7 +98,17 @@ card_ok || die "preflight: card does not answer on PCI"
 case "${CYCLES:-1}" in
     ''|*[!0-9]*) die "preflight: CYCLES must be a positive integer" ;;
 esac
-[ "${CYCLES:-1}" -ge 1 ] || die "preflight: CYCLES must be a positive integer"
+CYCLES=$((10#${CYCLES:-1}))
+[ "$CYCLES" -ge 1 ] || die "preflight: CYCLES must be a positive integer"
+for _v in MODESET_TEST FLIP_TEST CONSOLE DISPLAY_CYCLES; do
+    eval "_val=\${$_v-}"
+    if [ -n "$_val" ]; then
+        case "$_val" in
+            *[!0-9]*) die "preflight: $_v must be a nonnegative integer" ;;
+        esac
+        eval "$_v=\$((10#\$_val))"
+    fi
+done
 for g in cuda_probe.py device_query.py bandwidth_test.py; do
     [ -f "$GOLDEN/$g" ] || die "preflight: $GOLDEN/$g not found"
 done
