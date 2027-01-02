@@ -786,6 +786,7 @@ static inline u32 readl(const volatile void *addr) { return *(const volatile u32
 #define NVDISP_WIN_SET_CONTROL 0x012cU
 #define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE 0x10U
 #define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x01U
+#define NVDISP_WIN_UPDATE 0x0200U
 
 struct mutex { bool held; };
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }

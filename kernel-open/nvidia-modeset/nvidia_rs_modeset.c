@@ -10295,7 +10295,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	u32 crop_xy = 0U, crop_wh = 0U, hw_fmt = 0U;
 	struct nv_rs_surface_resolved surf = { 0 };
 	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off;
-	bool have_backing, have_surface, audio_returns;
+	bool have_backing, have_surface, audio_returns, win_surface_unchanged = false;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
@@ -10945,6 +10945,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			 * one the window keeps scanning out the previous surface. */
 			const struct nv_rs_kms_memory *m = commit->primary_mem;
 
+			win_surface_unchanged = true;
 			kms_fail(0, "head %u: flip without ContextDma (vidmem %d, no_scanout %d, pages %d, rm_mem 0x%x, dma 0x%llx): old surface stays",
 				 head, is_vid, m ? m->no_scanout : -1, m ? m->pages != NULL : -1,
 				 m ? m->rm_mem_handle : 0, (unsigned long long)commit->primary_dma_addr);
@@ -10969,7 +10970,16 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		kms_hw_push_window_off(dev, head);
 	}
 	if (will_flip || win_off) {
-		kms_hw_kick_window_update(dev, head, win_ctrl, win_off);
+		if (win_surface_unchanged) {
+			/* Pre-C9 flip without a ContextDma leaves the previous surface armed:
+			 * kick UPDATE without changing hw_win_has_surface/hw_win_off or
+			 * emitting Turing MCLK transition bookends. */
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					NVDISP_WIN_UPDATE, 0x1U);
+			nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+		} else {
+			kms_hw_kick_window_update(dev, head, win_ctrl, win_off);
+		}
 		/* For immediate tearing flips, defer the window-channel idle wait until
 		 * after dev->commit_lock is released so a slow flip on one head does not
 		 * block commits on other heads (#1650). A window-off waits there too. */

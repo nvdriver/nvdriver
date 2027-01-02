@@ -129,7 +129,7 @@ struct nv_rs_dp_dsc_plan {
 struct nv_rs_kms_head_state {
     u8 active;
     u32 dpy_id, flip_seq;
-    bool hw_win_off, hw_win_off_unconfirmed;
+    bool hw_win_off, hw_win_has_surface, hw_win_off_unconfirmed;
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending;
     bool hw_dsc_enabled, hw_10bpc, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto;
@@ -246,11 +246,6 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {
 static void kms_hw_push_window_off(struct nv_rs_kms_device *d, u32 h) {
     (void)d; (void)h;
     win_off_calls++;
-}
-static void kms_hw_kick_window_update(struct nv_rs_kms_device *d, u32 h, void *ctrl, bool off) {
-    d->heads[h].hw_win_off = off;
-    nvdisp_pb_push1(&d->win_pb[h], &d->win_put[h], NVDISP_WIN_UPDATE, 1U);
-    nvdisp_pb_kickoff(ctrl, d->win_put[h]);
 }
 __KMS_HW_DETACH_HEAD_CORE_STUB__
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre) {
@@ -889,7 +884,38 @@ int main(void) {
         assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
         assert(win_off_calls == 1U);
         assert(win_kickoffs == 1U);
-        assert(dev.heads[0].hw_win_off);
+        assert(dev.heads[0].hw_win_off && !dev.heads[0].hw_win_has_surface);
+
+        /* 3i. Pre-C9 flip without a ContextDma leaves the old surface (here: none) armed,
+         *     so Turing emits no MCLK bookends and keeps hw_win_has_surface false; the next
+         *     valid flip then performs the real off->surface transition with both bookends. */
+        if (classes[i].win_cls < 0xc97eU) {
+            struct nv_rs_kms_mem_entry nodma_entry = fb_entry;
+
+            nodma_entry.mem.rm_ctxdma_handle = 0U;
+            c = make_commit(&nodma_entry.mem);
+            reset_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(win_kickoffs == 1U && win_off_calls == 0U);
+            assert(dev.heads[0].hw_win_off && !dev.heads[0].hw_win_has_surface);
+            assert(!win_log_find(NVC57E_SW_SET_MCLK_SWITCH, &val));
+
+            c = make_commit(&fb_entry.mem);
+            reset_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(win_kickoffs == 1U && !dev.heads[0].hw_win_off && dev.heads[0].hw_win_has_surface);
+            if (classes[i].win_cls == 0xc57eU) {
+                assert(win_log_n >= 3U);
+                assert(win_log[win_log_n - 3U].m == NVC57E_SW_SET_MCLK_SWITCH &&
+                       win_log[win_log_n - 3U].d == 0x0U);
+                assert(win_log[win_log_n - 2U].m == NVDISP_WIN_UPDATE &&
+                       win_log[win_log_n - 2U].d == 0x1U);
+                assert(win_log[win_log_n - 1U].m == NVC57E_SW_SET_MCLK_SWITCH &&
+                       win_log[win_log_n - 1U].d == 0x1U);
+            } else {
+                assert(!win_log_find(NVC57E_SW_SET_MCLK_SWITCH, &val));
+            }
+        }
     }
 
     return 0;
@@ -922,6 +948,7 @@ class TestModesetWinSurfaceValidation(unittest.TestCase):
                 extract_function(source, "static int nvdisp_win_resolve_src_rect("),
                 extract_function(source, "static bool kms_audio_returns("),
                 extract_function(source, "static u32 kms_win_commit_bytes("),
+                extract_function(source, "static void kms_hw_kick_window_update("),
                 extract_function(source, "static int kms_hw_commit_head("),
             ]
         )
