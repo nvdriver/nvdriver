@@ -312,6 +312,8 @@ unsafe extern "C" {
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn nv_rs_test_last_power_cap_mw() -> u32;
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn nv_rs_test_last_hwmon_cap_mw() -> u32;
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn nv_rs_test_rom_acpi_image_set(img: *const u8);
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn nv_rs_test_rom_acpi_set_image(image: *const u8, image_len: usize);
@@ -1568,6 +1570,7 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     gpu_util_pct: Option<u32>,
     mem_util_pct: Option<u32>,
     power_cap_mw: u32,
+    mirror_boot_cap: bool,
     temp_max_mc: i32,
     temp_crit_mc: i32,
 ) {
@@ -1575,11 +1578,13 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     if power_cap_mw != 0 {
         publish_gsp_power_cap_mw(gpu_id, power_cap_mw);
     }
+    // Procfs follows the boot TGP even when hwmon discovered a different policy.
+    let procfs_power_cap_mw = if mirror_boot_cap { power_cap_mw } else { 0 };
     // SAFETY: The caller holds the node lock. The adapters copy all readings synchronously.
     unsafe {
         // Only the power cap uses the adapter that takes whole degrees.
-        if power_cap_mw != 0 {
-            nv_rs_hwmon_set_limits(gpu_id, power_cap_mw, 0, 0);
+        if power_cap_mw != 0 || temp_max_mc != 0 || temp_crit_mc != 0 {
+            nv_rs_hwmon_set_limits(gpu_id, procfs_power_cap_mw, 0, 0);
         }
         let valid_temp_c = temp_c.and_then(ht::gsp_valid_temp_c);
         let mut sample = ht::HwmonSample::from_optional_readings(
@@ -11635,7 +11640,7 @@ fn gp100_gp102_hwmon_poll_admits_pascal_boards_and_fails_closed() {
 
         // GA10x publish path: a rejected temperature (0 or 151) clears prior known_temp_celsius
         // and omits VALID_TEMP, whereas an absent temperature (None) leaves prior facts intact.
-        ga10x_publish_telemetry(p40_gpu, Some(65), None, None, None, None, None, 0, 0, 0);
+        ga10x_publish_telemetry(p40_gpu, Some(65), None, None, None, None, None, 0, false, 0, 0);
         assert_eq!(
             (*node).gpus.facts(p40_gpu).unwrap().known_temp_celsius(),
             Some(65)
@@ -11653,7 +11658,7 @@ fn gp100_gp102_hwmon_poll_admits_pascal_boards_and_fails_closed() {
         );
         // Absent reading (None) keeps prior facts intact and neither publishes nor invalidates temp.
         TEST_HWMON_TEMP_INVALIDATED.with(|last| last.set(None));
-        ga10x_publish_telemetry(p40_gpu, None, None, None, None, None, None, 0, 0, 0);
+        ga10x_publish_telemetry(p40_gpu, None, None, None, None, None, None, 0, false, 0, 0);
         assert_eq!(
             (*node).gpus.facts(p40_gpu).unwrap().known_temp_celsius(),
             Some(65)
@@ -11677,6 +11682,7 @@ fn gp100_gp102_hwmon_poll_admits_pascal_boards_and_fails_closed() {
                 None,
                 None,
                 0,
+                false,
                 0,
                 0,
             );
@@ -20546,11 +20552,20 @@ fn ga10x_facts_publishes_vbios_facts_from_prom() {
     );
 
     // The cap GSP-RM reports replaces the default; a poll that read no cap keeps the last one.
-    for (reported, expected) in [(200_000, 200_000), (0, 200_000)] {
-        // SAFETY: the test holds the engine pool lock and is the only user of the node.
+    // A different hwmon policy leaves the boot reading in procfs only. Its thermal
+    // update still reaches the adapter, with zero meaning leave power1_cap alone.
+    for (reported, mirror, expected, hwmon) in [
+        (200_000, true, 200_000, 200_000),
+        (195_000, false, 195_000, 0),
+        (0, true, 195_000, 0),
+    ] {
+        // SAFETY: the test holds the engine pool lock and is the only user of the node and fixture.
         unsafe {
-            ga10x_publish_telemetry(gpu_id, None, None, None, None, None, None, reported, 0, 0)
-        };
+            ga10x_publish_telemetry(
+                gpu_id, None, None, None, None, None, None, reported, mirror, 91, 0,
+            );
+            assert_eq!(nv_rs_test_last_hwmon_cap_mw(), hwmon);
+        }
         assert_eq!(published_cap(), expected);
     }
 

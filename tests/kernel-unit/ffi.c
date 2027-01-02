@@ -954,6 +954,9 @@ int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *destination, u32
     return 0;
 }
 static int32_t stored_max_mc, stored_crit_mc;
+static u32 last_hwmon_cap_mw;
+
+u32 nv_rs_test_last_hwmon_cap_mw(void) { return last_hwmon_cap_mw; }
 
 void fixture_hwmon_stored_limits(int32_t *max_mc, int32_t *crit_mc)
 {
@@ -963,7 +966,8 @@ void fixture_hwmon_stored_limits(int32_t *max_mc, int32_t *crit_mc)
 
 void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
 {
-    (void)gpu_id; (void)power_cap_mw;
+    (void)gpu_id;
+    last_hwmon_cap_mw = power_cap_mw;
     if (temp_max_c)
         stored_max_mc = temp_max_c * 1000;
     if (temp_crit_c)

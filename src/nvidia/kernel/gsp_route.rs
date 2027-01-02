@@ -2460,7 +2460,9 @@ fn sync_hwmon_after_power_limit_set(
             g.pwr_tgp_policy_idx = eff_policy_idx;
             g.pwr_tgp_valid = true;
         }
-        sync_hwmon_from_gsp_reply(node, gpu_id, 0x2080_a61f, &cap);
+        if g.hwmon_power_policy() == Some(eff_policy_idx) {
+            sync_hwmon_from_gsp_reply(node, gpu_id, 0x2080_a61f, &cap);
+        }
         if g.pwr_tgp_valid && g.pwr_tgp_policy_idx == eff_policy_idx {
             if let Some(mw) = nv_rs_core::rmapi::nvml_ctrl::parse_pmgr_pwr_limit_mw(&cap) {
                 crate::rmapi_node::publish_gsp_power_cap_mw(gpu_id, mw);
@@ -6200,6 +6202,9 @@ pub(crate) fn pre_for_file(
     if cmd == nv_rs_core::rmapi::gpu::CMD_THERMAL_SYSTEM_EXECUTE_V2 && m.class == 0x2080 {
         nv_rs_core::rmapi::nvml_ctrl::thermal_system_execute_v2_clear_executed(params);
     }
+    // Capture the policy from the request before copyback replaces the parameter buffer.
+    let mirror_policy = hwmon_reply_allowed(cmd, params, g.hwmon_power_policy());
+    let requested_policy_idx = params.first().copied().unwrap_or(0xff);
     use nv_rs_core::rmapi::gpu::ControlWait;
     let collected = match node.classes.control_wait {
         ControlWait::Owed { gpu, ticket } => {
@@ -6280,8 +6285,7 @@ pub(crate) fn pre_for_file(
     }
     if cmd == 0x2080_e61e && m.class == 0x2080 && control_reply_may_mutate(r) {
         let from_remap = remapped_policy_idx.is_some();
-        let eff_idx =
-            remapped_policy_idx.unwrap_or_else(|| params.first().copied().unwrap_or(0xff));
+        let eff_idx = remapped_policy_idx.unwrap_or(requested_policy_idx);
         let client_idx = params.get(1).copied().unwrap_or(0xff);
         let confirmed = matches!(r, Ok((0, _)));
         g.on_external_power_limit_set(eff_idx, client_idx, tgp_gen_before, confirmed, tgp_ext_mw);
@@ -6396,7 +6400,7 @@ pub(crate) fn pre_for_file(
     }
     // the hwmon parsers read 580.178.04 reply layouts (0x2080a613 grew from 16916 to 79936 bytes in 615): in 615
     // mode the replies go to the caller untouched and nothing is mirrored into hwmon
-    let mirror_hwmon = copied_back && !g.gmc();
+    let mirror_hwmon = copied_back && !g.gmc() && mirror_policy;
     if cmd == 0x2080_0170 || cmd == 0x2080_2a0a {
         // answers NVIDIA's kernel side shapes from GSP-RM's (the engines it exposes, CE roles)
         objs::kernel_view(g, cmd, params);
@@ -6452,12 +6456,7 @@ pub(crate) fn pre_for_file(
         if let Some(sizes) = g.mig_partition_mem_sizes() {
             sizes.patch_describe_partitions_reply(params);
         }
-    } else if mirror_hwmon
-        && matches!(
-            cmd,
-            0x2080_0513 | 0x2080_8546 | 0x2080_9004 | 0x2080_a097 | 0x2080_a613 | 0x2080_a61f
-        )
-    {
+    } else if mirror_hwmon && syncs_hwmon_facts(cmd) {
         sync_hwmon_from_gsp_reply(node, m.gpu, cmd, params);
     }
     // Zero-extra-RPC hwmon mirroring: forward any telemetry reply already fetched by NVML
@@ -6681,6 +6680,7 @@ fn forward_r620_resized_gsp(
     };
     // The hwmon sniffer below runs while `g` is borrowed by the in-scratch RPC; take the
     // maps it needs first (a 853a/a612 map recorded by the previous call is already in place).
+    let mirror_policy = hwmon_reply_allowed(cmd, params, g.hwmon_power_policy());
     let mirror_therm_map = g.hwmon_therm_map();
     let mirror_volt_rail = g.primary_hwmon_volt_rail();
     let pwr_bindings = g.hwmon_pwr_bindings();
@@ -6716,11 +6716,8 @@ fn forward_r620_resized_gsp(
             if st == 0 && cmd == r620::CMD_CLK_CLIENT_DOMAINS_GET_INFO {
                 r620::clk_client_domains_info_set_client_path(params, clk_client_path);
             }
-            if st == 0 {
-                if matches!(
-                    cmd,
-                    0x2080_0513 | 0x2080_8546 | 0x2080_9004 | 0x2080_a097 | 0x2080_a613 | 0x2080_a61f
-                ) {
+            if st == 0 && mirror_policy {
+                if syncs_hwmon_facts(cmd) {
                     sync_hwmon_from_gsp_reply(node, gpu_id, cmd, v580);
                 }
                 // As the non-translated route does after copying a GSP-RM reply back:
@@ -7449,6 +7446,21 @@ fn mirror_thermal_event(params: &[u8], sample: &mut nv_rs_core::gpu::hwmon_telem
         return;
     };
     sample.set_thermal_limit_mc(params[0], mc);
+}
+
+/// A client can query any policy. Only the selected one owns power1_cap.
+fn hwmon_reply_allowed(cmd: u32, params: &[u8], policy: Option<u8>) -> bool {
+    cmd != nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_POLICY_LIMIT_GET
+        || policy.is_some_and(|idx| params.first() == Some(&idx))
+}
+
+/// Limit GET replies have no GpuFacts update. The generic mirror publishes them once.
+/// The explicit post-SET readback still uses the narrower NVML limit decoder below.
+fn syncs_hwmon_facts(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        0x2080_0513 | 0x2080_8546 | 0x2080_9004 | 0x2080_a097 | 0x2080_a613
+    )
 }
 
 /// Mirrors live GSP-RM thermal, power, clock, utilization, and limit replies into `GpuFacts`
@@ -27883,6 +27895,99 @@ mod tests {
         reply
     }
 
+    fn add_test_subdevice(gpu: u32, owner: u64, client: u32, subdev: u32) {
+        for (parent, object, class) in [(0, client, 0), (client, subdev, 0x2080)] {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client,
+                parent,
+                object,
+                class,
+                ..EMPTY
+            }));
+        }
+    }
+
+    #[test]
+    fn mirrored_power_limits_follow_verified_policy() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let (gpu, owner, client, subdev) = (0x580c_a006, 0x580c_0026, 0xc1e5_8026, 0x2080_8001);
+        let cmd = ht::CMD_PMGR_PWR_POLICY_LIMIT_GET;
+        // A client's unrelated limit is still returned to that client, but cannot seed or
+        // replace power1_cap. A verified index zero is distinct from no boot policy.
+        for (boot, idx, returned, updates) in [
+            (Some(8), 1, 1, 0),
+            (None, 0, 0, 0),
+            (Some(0), 0, 0, 1),
+            (Some(8), 8, 8, 1),
+            // Copyback can replace the input byte. The request identifies the policy.
+            (Some(8), 1, 8, 0),
+            (Some(8), 8, 0, 1),
+        ] {
+            let mut cap = [0u8; ht::LEN_PMGR_PWR_POLICY_LIMIT_GET];
+            assert!(ht::encode_pwr_policy_limit_req(&mut cap, idx));
+            let mut params = cap;
+            cap[0] = returned;
+            wr(&mut cap, 4, 250_000);
+            let reply = control_reply(cmd, 0, &cap);
+            let mut set = [0u8; 12];
+            set[0] = idx;
+            wr(&mut set, 4, 250_000);
+            let mut set_reply = set;
+            set_reply[0] = returned;
+            let set_cmd = 0x2080_e61e;
+            let written = control_reply(set_cmd, 0, &set_reply);
+            let rpc = fw::function::GSP_RM_CONTROL;
+            let replies = [(rpc, &reply[..]), (rpc, &written[..]), (rpc, &reply[..])];
+            crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    g.pwr_tgp_valid = boot.is_some();
+                    g.pwr_tgp_policy_idx = boot.unwrap_or_default();
+                    add_test_subdevice(gpu, owner, client, subdev);
+                    // SAFETY: The serial kernel fixture owns the sample counter for this test.
+                    let calls =
+                        || unsafe { crate::rmapi_node::fixture_hwmon_update_sample_calls() };
+                    let before = calls();
+                    let mut node = Node::new();
+                    let r = control_through_pre(
+                        &mut node,
+                        (client, owner),
+                        subdev,
+                        cmd,
+                        &mut params,
+                        &mut [],
+                    );
+                    assert_eq!(r, (Some(0), 0));
+                    assert_eq!(params, cap);
+                    assert_eq!(calls() - before, updates, "boot {boot:?}, reply {idx}");
+
+                    let set_client = client + 1;
+                    add_test_subdevice(gpu, KERNEL_MODESET_OWNER, set_client, subdev);
+                    let r = control_through_pre(
+                        &mut node,
+                        (set_client, KERNEL_MODESET_OWNER),
+                        subdev,
+                        set_cmd,
+                        &mut set,
+                        &mut [],
+                    );
+                    assert_eq!(r, (Some(0), 0));
+                    assert_eq!(set, set_reply);
+                    drop_client(gpu, set_client);
+                    drop_client(gpu, client);
+                    assert_eq!(calls() - before, updates * 2, "boot {boot:?}, SET {idx}");
+                });
+                assert_eq!(gsp.test_cmdq_writes(), 3);
+                let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+                let readback = gsp.test_cmdq_payload(2, h + cap.len());
+                assert_eq!(rd(&readback, 8), cmd);
+                assert_eq!(readback[h], idx);
+            });
+        }
+    }
+
     /// Runs one client's RM control through [`pre`]: what `pre` returned and the RM status.
     fn control_through_pre(
         node: &mut Node,
@@ -30845,17 +30950,7 @@ mod tests {
         assert!(node.classes.client_has_smc_monitor(client));
         crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
-                for (parent, object, class) in [(0, client, 0), (client, subdev, 0x2080)] {
-                    assert!(add(Mirror {
-                        gpu,
-                        owner,
-                        client,
-                        parent,
-                        object,
-                        class,
-                        ..EMPTY
-                    }));
-                }
+                add_test_subdevice(gpu, owner, client, subdev);
                 for (mode, open) in modes {
                     let mut count = [0xaau8; 4];
                     let who = (client, owner);
